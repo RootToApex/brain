@@ -1,6 +1,6 @@
 """새 추출 계약. brain audit 와 별개.
 
-추출 다이어트(사용량 줄이기): 기본 mode='slim'
+추출 방식(재현율 우선 → 기본 mode='full' + sonnet). mode='slim' 은 선택지로 남김:
 - 결정·할 일: 구간 전체 대신 '오너 발화 중심 조각'(오너 메시지 + 바로 앞 허브 응답 꼬리 + 직전 미해결)만 넣는다.
   오너 메시지가 없는 구간은 모델을 부르지 않는다(허브 혼자 낸 제안·조사·질문은 뽑지 않음).
 - 트러블슈팅: 허브 응답에 '문제' 신호와 '원인·해결' 신호가 함께 있는 구간만 따로 한 번(증상+원인 없는 항목은 버림).
@@ -272,7 +272,7 @@ def extract_segment(con, c, seg, mode=None):
     mode = mode or c.get("extract_mode", "slim")
     hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
     axes = " / ".join(c["axes"] + ["미정"])
-    model = c["extract_model"]
+    model = c["extract_model"] if mode == "full" else c.get("slim_model", c["extract_model"])
     if mode == "full":
         body, idmap = render(con, seg)
         jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), session=seg["session_id"],

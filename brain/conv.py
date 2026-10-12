@@ -203,12 +203,22 @@ def _result(pc, score, via, meta):
             "text": pc["text"], "score": score, "via": via, "indexed_at": meta.get("built_at")}
 
 
-def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None):
-    """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인)."""
+COMPACT = "This session is being continued from a previous conversation"
+OWNER_BOOST = 1.3  # 오너 메시지 가중. BM25 는 질문 낱말만 쓴다
+
+
+def _skip(pc):
+    """대화 압축 요약(전 대화를 다시 적은 긴 글)·서브에이전트 보고는 결과에서 뺀다 — 같은 내용을 다시 말해 원문 자리를 밀어냄."""
+    return pc["role"] == "agent" or (pc["start"] == 0 and pc["text"].startswith(COMPACT))
+
+
+def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False):
+    """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인).
+    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배."""
     corpus = corpus or Corpus()
     cfg = cfg or load_config()
     topn = cfg.get("embed", {}).get("topn", 100)
-    ranked = corpus.bm25(query, topn=max(topn, 200))
+    ranked = corpus.bm25(" ".join(keywords(query)) or query, topn=max(topn, 200))
     via = "bm25"
     if mode in ("hybrid", "vec"):
         vr = None
@@ -229,10 +239,12 @@ def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=No
             ranked = vr if mode == "vec" else rrf([[i for _, i in ranked[:topn]], [i for _, i in vr[:topn]]],
                                                    cfg.get("embed", {}).get("rrf_k", 60),
                                                    weights or cfg.get("embed", {}).get("weights", [1, 1]))
+    ranked = sorted(((sc * (OWNER_BOOST if corpus.pieces[i]["role"] == "user" else 1.0), i) for sc, i in ranked),
+                    key=lambda x: -x[0])
     out, seen = [], set()
     for s, i in ranked:
         pc = corpus.pieces[i]
-        if pc["uuid"] in seen:
+        if pc["uuid"] in seen or (not include_all and _skip(pc)):
             continue
         seen.add(pc["uuid"])
         out.append(_result(pc, s, via, corpus.meta))

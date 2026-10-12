@@ -143,15 +143,18 @@ def summarize(rows, modes):
         out[g] = {"n": len(sel)}
         for m in modes:
             have = [r for r in sel if m in r["res"]]
-            out[g][m] = ("%d/%d (창 %d)" % (sum(1 for r in have if r["res"][m]["pos"]), len(have),
-                                             sum(1 for r in have if r["res"][m].get("win")))) if have else "-"
+            out[g][m] = ("%d/%d (창 %d · 답 문구까지 %d)" % (
+                sum(1 for r in have if r["res"][m]["pos"]), len(have),
+                sum(1 for r in have if r["res"][m]["pos"] or r["res"][m].get("win")),
+                sum(1 for r in have if r["res"][m]["pos"] or r["res"][m].get("win") or r["res"][m].get("loose")))) if have else "-"
     return out
 
 
 def render(rep):
     modes = [m for m in ("rg", "bm25", "hybrid", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
-    L = ["# 검색 시험 %s (상위 %d, 대화 색인 %s · 최근 %s일 · 조각 %d)" % (
-        rep["made_at"], rep["k"], rep["corpus"]["built_at"], rep["days"], rep["corpus"]["pieces"]), "",
+    L = ["# 검색 시험 %s (상위 %d, 대화 색인 %s · 범위 %s · 조각 %d · rg 는 최근 %s일)" % (
+        rep["made_at"], rep["k"], rep["corpus"]["built_at"],
+        ("최근 %s일" % rep["corpus"]["days"]) if rep["corpus"].get("days") else "남은 대화 전부", rep["corpus"]["pieces"], rep["days"]), "",
         "| 갈래 | 문항 | " + " | ".join(modes) + " |", "|---|---|" + "---|" * len(modes)]
     for g, v in rep["summary"].items():
         L.append("| %s | %d | %s |" % (g, v["n"], " | ".join(str(v.get(m, "-")) for m in modes)))
@@ -166,9 +169,11 @@ def render(rep):
                 cells.append("%d위" % x["pos"])
             elif x.get("win"):
                 cells.append("창 %d위" % x["win"])
+            elif x.get("loose"):
+                cells.append("답 문구")
             else:
-                cells.append("✗(답 문구 있음)" if x.get("loose") else "✗")
+                cells.append("✗")
         L.append("| %s | %s·%s·%s | %s | %s |" % (r["id"], r["src"], r["when"], r["style"], r["q"], " | ".join(cells)))
-    L += ["", "적중 = 정답 메시지 UUID 가 상위 5 안. (창 n) = 정답 메시지와 같은 세션 앞뒤 %d분(같은 논의) 메시지가 상위 5 안 — 참고." % WINDOW_MIN,
+    L += ["", "적중 = 정답 메시지 UUID 가 상위 5 안. 창 = 정답 메시지와 같은 세션 앞뒤 %d분(같은 논의) 메시지까지. 답 문구 = 상위 5 원문에 정답 문구(answer_rx)까지 — 참고." % WINDOW_MIN,
           "bm25_all = 남아 있는 대화 전부(참고). 과거 문항은 최근 30일 색인에 원문이 없어 30일 방식에선 못 찾는 게 정상이다."]
     return "\n".join(L) + "\n"

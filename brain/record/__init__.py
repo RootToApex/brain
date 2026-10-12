@@ -25,8 +25,9 @@ DEFAULTS = {
     "max_attempts": 5,
     "retry_sec": 600,
     "run_max_sec": 1500,                               # 한 번 실행 최대 시간
-    "extract_model": "haiku",                          # slim 에서는 haiku·sonnet 의 놓침이 같아 사용량이 적은 haiku
-    "extract_mode": "slim",                            # slim = 오너 발화 중심 조각 + 트러블슈팅 따로 / full = 구간 전체, 모든 종류
+    "extract_model": "sonnet",                         # 놓침 가장 적은 것 = 전체 구간 + sonnet
+    "slim_model": "haiku",                             # extract_mode=slim 일 때(사용량을 줄여야 할 때의 선택지)
+    "extract_mode": "full",                            # full = 구간 전체(재현율 기준) / slim = 오너 발화 중심 + 트러블슈팅 따로(놓침이 더 많음)
     "slim_hub_chars": 1500,                            # 오너 말 앞 허브 응답에서 넣는 끝부분 길이
     "ts_path": True,
     "ts_max_chars": 6000,
@@ -71,7 +72,8 @@ DEFAULTS = {
                "full_max_hours": 36, "body_cap": 30, "body_batch": 5},
     "backup": {"dir": "~/.local/state/brain/backup", "keep": {"keep_daily": 7, "keep_weekly": 5, "keep_monthly": 12}},
     "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet"},
-    "conv_days": 30,
+    "conv_days": None,                                 # 대화 색인 범위(None = 남은 대화 전부)
+    "conv_embed": True,                                # 야간 대화 색인 뒤 새 조각만 bge-m3 임베딩
     "review_model": "haiku",                           # 주간 검토 판정 모델
 }
 

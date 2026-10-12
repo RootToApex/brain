@@ -208,8 +208,11 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 stage_err(con, "백업", "백업", e)
             try:
                 from .. import conv
-                m = conv.build(days=c.get("conv_days", 30))
+                m = conv.build(days=c.get("conv_days"))
                 res["conv_index"] = {"pieces": m["pieces"], "messages": m["messages"]}
+                if c.get("conv_embed", True):  # 새 조각만 임베딩(해시 같으면 재사용)
+                    e = conv.embed_sync()
+                    res["conv_index"].update({"embed_new": e["new"], "embed_sec": round(e["sec"])})
             except Exception as e:
                 log(c, "대화 색인 실패 %s" % e)
             meta_set(con, "last_sync", now_iso())

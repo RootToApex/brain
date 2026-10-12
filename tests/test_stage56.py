@@ -463,7 +463,7 @@ class TSlim(Base):
         seg = self._seg([line("a1", "assistant", "진행 보고만 " * 50), line("a2", "assistant", "계속 " * 50)])
         from brain.record import extract
         with mock.patch.object(extract, "run_extract") as rx:
-            k, m = extract.extract_segment(self.con, self.c, seg)
+            k, m = extract.extract_segment(self.con, self.c, seg, mode="slim")
         rx.assert_not_called()
         self.assertEqual((k, m["calls"]), (0, 0))
         self.assertIn("모델 안 부름", self.con.execute("SELECT reason FROM segments WHERE id=?", (seg["id"],)).fetchone()[0])
@@ -497,7 +497,7 @@ class TSlim(Base):
                                "speaker": "오너", "decider": "오너", "certainty": "승인", "axis": "ACME", "title": "폴더 이름",
                                "content": "Demotool"}], "unresolved": []}, {"cost": 0.002, "in_tokens": 20, "out_tokens": 7}
         with mock.patch.object(extract, "run_extract", fake):
-            k, m = extract.extract_segment(self.con, dict(self.c, slim_hub_chars=200), seg)
+            k, m = extract.extract_segment(self.con, dict(self.c, slim_hub_chars=200), seg, mode="slim")
         self.assertEqual((m["calls"], m["in_tokens"], k), (2, 30, 2))  # 원인 없는 트러블슈팅은 버림
         kinds = sorted(r[0] for r in self.con.execute("SELECT kind FROM candidates"))
         self.assertEqual(kinds, ["결정", "지식"])
