@@ -1,0 +1,210 @@
+"""새 추출 계약. brain audit 와 별개.
+
+- 생략 없음(긴 메시지는 collect 에서 나눔). 겹침은 맥락 전용(c 번호) — 항목 귀속 금지.
+- 개수 상한 없음. 번복·철회도 항목. UUID·범위 보존. 직전 미해결 맥락 입력. --json-schema.
+- 실패(모델·스키마·파싱·잘림·맥락 귀속)는 '실패'(0건 아님). 처리 지점 그대로.
+- 성공: 후보 저장 + 구간 성공(처리 지점 전진)을 한 트랜잭션으로.
+"""
+import hashlib
+import json
+
+from . import KINDS, now_iso, today
+from .claude import ClaudeError, run_extract
+from .db import bump, tx
+
+SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["items", "unresolved"],
+    "properties": {
+        "items": {"type": "array", "items": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["kind", "msg", "quote", "speaker", "decider", "certainty", "axis", "title", "content"],
+            "properties": {
+                "kind": {"type": "string", "enum": KINDS},
+                "msg": {"type": "string", "description": "항목의 근거가 되는 본문 메시지 번호(m로 시작). c 번호(맥락 전용) 금지"},
+                "quote": {"type": "string", "description": "그 메시지에서 그대로 복사한 인용(전문, 줄이지 말 것)"},
+                "proposal_msg": {"type": "string", "description": "승인 대상인 직전 제안 메시지 번호(m 또는 c 또는 u), 없으면 빈 문자열"},
+                "proposal_quote": {"type": "string"},
+                "speaker": {"type": "string", "enum": ["오너", "허브", "서브에이전트", "타인 인용"]},
+                "decider": {"type": "string", "enum": ["오너", "허브", "없음"]},
+                "certainty": {"type": "string", "enum": ["승인", "소감", "제안", "미응답"]},
+                "axis": {"type": "string"},
+                "title": {"type": "string"},
+                "content": {"type": "string"},
+                "scope": {"type": "string"},
+                "reason": {"type": "string"},
+                "alternatives": {"type": "string"},
+                "related": {"type": "string", "description": "번복·철회 대상 기존 결정의 표시 ID 또는 설명"},
+                "remaining_scope": {"type": "string"},
+                "withdraw_reason": {"type": "string"},
+                "partial": {"type": "boolean", "description": "번복이 일부만 바꾸면 true"},
+                "next_action": {"type": "string"},
+                "done_criteria": {"type": "string"},
+                "knowledge_type": {"type": "string", "enum": ["트러블슈팅", "TIL", "방법·운영법", "조사", "정책", ""]},
+                "symptom": {"type": "string"}, "cause": {"type": "string"},
+                "fix": {"type": "string"}, "result": {"type": "string"},
+            }}},
+        "unresolved": {"type": "array", "items": {
+            "type": "object", "additionalProperties": False, "required": ["msg", "text"],
+            "properties": {"msg": {"type": "string"}, "text": {"type": "string"}}}},
+    },
+}
+
+PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없이 뽑는 추출기다. 판단·요약으로 줄이지 말고 아래 계약을 지켜라.
+
+계약
+1. [m..] 은 본문, [c..] 는 앞 구간 꼬리(맥락 전용), [u..] 는 직전 미해결 제안·질문(맥락 전용)이다. 항목의 msg 는 반드시 m 번호. c·u 는 '응, 그걸로' 같은 답을 이해하는 데만 쓴다.
+2. 개수 상한 없음. 생략 없음. 같은 메시지에 결정이 여럿이면 각각 따로.
+3. kind: 결정 / 번복(이전 결정을 바꿈, 무엇을 바꿨는지 related·content 에) / 철회(이전 결정을 거둠, withdraw_reason) / 할 일 / 지식(문제 해결 경위·배운 것) / 미결 논의(정하지 못하고 남은 것) / 허브 질문(허브가 오너에게 정해 달라고 물은 것).
+4. certainty: 승인 = 오너가 확정·지시(짧은 '해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인) / 소감 = '괜찮을 것 같은데?' 같은 느낌 / 제안 = 허브·서브에이전트의 제안 / 미응답 = 물었는데 답이 없음.
+5. speaker: [오너] 메시지라도 남의 지시를 붙여 넣은 인용이면 '타인 인용'. decider 는 실제로 정한 사람(제안만 했으면 없음).
+6. quote 는 해당 메시지에서 글자 그대로 복사(줄이지 말 것). 승인이면 proposal_msg·proposal_quote 에 승인 대상 제안을 그대로.
+7. axis 는 {axes} 중 하나. 판단이 안 되면 '미정'. 모든 축 공통 규칙이면 '전역'.
+8. 이미 있는 관련 결정(아래 목록)을 바꾸는 말이면 번복/철회로, related 에 그 표시 ID.
+9. 끝에 아직 답을 못 받은 허브 제안·질문을 unresolved 로(다음 구간의 맥락).
+10. 단순 진행 보고·도구 출력 해석·잡담은 뽑지 않는다. 오너 발언의 결정·지적·할 일은 놓치지 않는다.{hints}
+
+관련 기존 결정(사본, 참고):
+{related}
+
+대화 ({session}):
+{body}
+"""
+
+
+def render(con, seg):
+    """구간을 번호 붙은 텍스트로. 반환 (본문 문자열, 번호→단위 dict)."""
+    units = json.loads(seg["units"])
+    ctx = json.loads(seg["context"] or "[]")
+    idmap, lines = {}, []
+    texts = {}
+
+    def text_of(uuid):
+        if uuid not in texts:
+            r = con.execute("SELECT text FROM messages WHERE uuid=?", (uuid,)).fetchone()
+            texts[uuid] = r["text"] if r else ""
+        return texts[uuid]
+
+    from .collect import LABEL
+    unres = con.execute("SELECT items FROM unresolved WHERE session_id=?", (seg["session_id"],)).fetchone()
+    for i, u in enumerate(json.loads(unres["items"]) if unres else [], 1):
+        k = "u%d" % i
+        idmap[k] = {"uuid": u.get("uuid"), "start": 0, "end": 0, "context": True}
+        lines.append("[%s · 미해결 · 맥락 전용] %s" % (k, u.get("text", "")))
+    for i, u in enumerate(ctx, 1):
+        k = "c%d" % i
+        idmap[k] = dict(u, context=True)
+        lines.append("[%s · %s · %s · 맥락 전용] …%s" % (k, LABEL.get(u["role"], u["role"]), u["ts"][:16],
+                                                    text_of(u["uuid"])[u["start"]:u["end"]]))
+    for i, u in enumerate(units, 1):
+        k = "m%d" % i
+        idmap[k] = dict(u, context=False)
+        t = text_of(u["uuid"])[u["start"]:u["end"]]
+        part = "" if (u["start"] == 0 and u["end"] >= len(text_of(u["uuid"]))) else " · 조각 %d-%d" % (u["start"], u["end"])
+        lines.append("[%s · %s · %s%s] %s" % (k, LABEL.get(u["role"], u["role"]), u["ts"][:16], part, t))
+    return "\n\n".join(lines), idmap
+
+
+def locate(con, unit, quote):
+    """인용의 메시지 안 범위. 못 찾으면 단위 전체 + 표시."""
+    r = con.execute("SELECT text FROM messages WHERE uuid=?", (unit["uuid"],)).fetchone()
+    full = r["text"] if r else ""
+    q = (quote or "").strip()
+    i = full.find(q, unit["start"]) if q else -1
+    if i >= 0 and i < unit["end"]:
+        return i, i + len(q), True
+    head = q[:40]
+    i = full.find(head, unit["start"]) if head else -1
+    if i >= 0 and i < unit["end"]:
+        return i, min(len(full), i + len(q)), False
+    return unit["start"], unit["end"], False
+
+
+def req_key(src_uuid, a, b, kind, n):
+    """요청 키 = 메시지 UUID + 원문 범위 + 항목 순번(세션 ID 제외)."""
+    return hashlib.sha1(("%s:%d-%d:%s:%d" % (src_uuid, a, b, kind, n)).encode()).hexdigest()[:20]
+
+
+def related_rows(con, text, k=8):
+    from ..search import bm25_rank
+    from ..text import tokenize
+    rows = [dict(r) for r in con.execute(
+        "SELECT page_id, display_id, title, status, axis, props FROM notion_copy WHERE db='decision'")]
+    if not rows:
+        return "(없음)"
+    docs = []
+    for r in rows:
+        p = json.loads(r["props"] or "{}")
+        docs.append(tokenize("%s %s" % (r["title"], p.get("내용", ""))))
+    rank = bm25_rank(text[:4000], docs)[:k]
+    if not rank:
+        return "(없음)"
+    return "\n".join("- %s [%s · %s] %s" % (rows[i]["display_id"] or rows[i]["page_id"][:8], rows[i]["status"],
+                                            rows[i]["axis"], rows[i]["title"]) for _, i in rank)
+
+
+def hints_for(con, seg, idmap):
+    """훅이 잡은 승인 신호·선택지 답이 이 구간에 있으면 놓치지 말라고 알려 준다."""
+    uu = {v["uuid"]: k for k, v in idmap.items() if not v.get("context")}
+    hs = []
+    for r in con.execute("SELECT path, answer_uuid FROM captures WHERE session_id=? AND status='대기' AND answer_uuid IS NOT NULL",
+                         (seg["session_id"],)):
+        if r["answer_uuid"] in uu:
+            hs.append("%s 는 %s 로 포착된 오너 답이다 — 직전 제안과 함께 반드시 판단해 항목으로" % (uu[r["answer_uuid"]], r["path"]))
+    return ("\n11. " + "; ".join(hs)) if hs else ""
+
+
+def extract_segment(con, c, seg):
+    """구간 하나 추출. 성공이면 후보 수, 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로."""
+    body, idmap = render(con, seg)
+    prompt = PROMPT.format(axes=" / ".join(c["axes"] + ["미정"]), related=related_rows(con, body),
+                           session=seg["session_id"], body=body, hints=hints_for(con, seg, idmap))
+    with tx(con):
+        con.execute("UPDATE segments SET status='추출 중', attempts=attempts+1, updated_at=? WHERE id=?", (now_iso(), seg["id"]))
+        bump(con, today(), "extract_calls")
+    out, meta = run_extract(prompt, SCHEMA, c["extract_model"], c["claude_timeout_sec"])
+    items = out.get("items")
+    if not isinstance(items, list):
+        raise ClaudeError("스키마 실패", "items 없음")
+    rows, seen, meta_drop = [], {}, []
+    for it in items:
+        u = idmap.get(it.get("msg", ""))
+        if not u:
+            raise ClaudeError("파싱 실패", "모르는 메시지 번호 %r" % it.get("msg"))
+        if u.get("context"):  # 겹침 영역은 맥락 전용 — 귀속하지 않고 버린다(앞 구간에서 본문으로 처리됨)
+            meta_drop.append(it.get("msg"))
+            continue
+        a, b, exact = locate(con, u, it.get("quote"))
+        pu = idmap.get(it.get("proposal_msg") or "")
+        n = seen.get((u["uuid"], a, b, it["kind"]), 0)
+        seen[(u["uuid"], a, b, it["kind"])] = n + 1
+        rows.append((it, u, a, b, exact, pu, n))
+    unres = []
+    for x in out.get("unresolved") or []:
+        uu = idmap.get(x.get("msg", ""))
+        unres.append({"uuid": uu["uuid"] if uu else None, "text": x.get("text", "")})
+    with tx(con):
+        for it, u, a, b, exact, pu, n in rows:
+            axis = it.get("axis") if it.get("axis") in c["axes"] else "미정"
+            data = {k: v for k, v in it.items() if k not in ("kind", "msg", "quote", "proposal_msg", "proposal_quote",
+                                                             "speaker", "decider", "certainty", "axis")}
+            if not exact:
+                data["_quote_mismatch"] = True
+            if it.get("axis") not in c["axes"]:
+                data["_axis_raw"] = it.get("axis")
+            con.execute("""INSERT OR IGNORE INTO candidates(seg_id,req_key,kind,quote,src_uuid,src_start,src_end,proposal_uuid,
+              proposal_quote,speaker,decider,certainty,axis,data,paths,session_id,ts,status,created_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (seg["id"], req_key(u["uuid"], a, b, it["kind"], n), it["kind"], it.get("quote", ""),
+                         u["uuid"], a, b, pu["uuid"] if pu else None, it.get("proposal_quote") or "",
+                         it.get("speaker"), it.get("decider"), it.get("certainty"), axis,
+                         json.dumps(data, ensure_ascii=False), json.dumps(["정산"]), seg["session_id"], u["ts"],
+                         "대기", now_iso()))
+        con.execute("INSERT INTO unresolved(session_id,items,updated_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET items=excluded.items, updated_at=excluded.updated_at",
+                    (seg["session_id"], json.dumps(unres, ensure_ascii=False), now_iso()))
+        con.execute("UPDATE segments SET status='성공', reason=NULL, updated_at=?, cost=cost+? WHERE id=?",
+                    (now_iso(), meta["cost"], seg["id"]))
+    meta["context_dropped"] = len(meta_drop)
+    return len(rows), meta

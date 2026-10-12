@@ -1,0 +1,106 @@
+"""claude -p 호출 두 종류. 기존 run_claude 는 그대로 두고 여기서 공식 플래그로 부른다.
+
+추출용: --safe-mode + 훅 끔 + 도구 없음 + MCP 금지 + --json-schema + --no-session-persistence
+노션용: 훅 끔 + 내장 도구 없음 + --allowedTools(그 호출의 노션 도구만) + --permission-mode dontAsk
+       + --no-session-persistence. --safe-mode 금지(MCP 를 끈다). 모델은 페이로드를 그대로 호출만.
+두 호출 모두 자식 환경에서 ANTHROPIC_API_KEY·ANTHROPIC_AUTH_TOKEN 을 뺀다(구독 인증만).
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+
+NO_HOOKS = '{"disableAllHooks":true}'
+STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
+
+
+class ClaudeError(Exception):
+    def __init__(self, kind, msg):
+        super().__init__("%s: %s" % (kind, msg))
+        self.kind = kind
+
+
+def child_env():
+    return {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+
+
+def extract_cmd(model, schema):
+    return ["claude", "-p", "--model", model, "--safe-mode", "--settings", NO_HOOKS,
+            "--no-session-persistence", "--tools", "", "--disallowedTools", "mcp__*",
+            "--output-format", "json", "--json-schema", json.dumps(schema, ensure_ascii=False)]
+
+
+def notion_cmd(model, tools):
+    return ["claude", "-p", "--model", model, "--settings", NO_HOOKS, "--no-session-persistence",
+            "--tools", "", "--allowedTools", ",".join(tools), "--permission-mode", "dontAsk",
+            "--output-format", "stream-json", "--verbose"]
+
+
+def _run(cmd, prompt, timeout):
+    cwd = tempfile.mkdtemp(prefix="brain-rec-")
+    try:
+        p = subprocess.run(cmd, input=prompt, cwd=cwd, env=child_env(), capture_output=True,
+                           text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise ClaudeError("시간 초과", "%ds" % timeout)
+    except OSError as e:
+        raise ClaudeError("실행 실패", str(e))
+    finally:
+        shutil.rmtree(cwd, ignore_errors=True)
+    return p
+
+
+def run_extract(prompt, schema, model, timeout):
+    """→ (structured dict, meta). 실패는 예외(0건이 아니다)."""
+    p = _run(extract_cmd(model, schema), prompt, timeout)
+    try:
+        d = json.loads(p.stdout)
+    except ValueError:
+        raise ClaudeError("모델 출력 파싱 실패", (p.stderr or p.stdout)[:300])
+    if p.returncode != 0 or d.get("is_error"):
+        raise ClaudeError("모델 실패", (d.get("result") or p.stderr or "")[:300])
+    if d.get("stop_reason") == "max_tokens" or d.get("terminal_reason") not in (None, "completed"):
+        raise ClaudeError("출력 잘림", str(d.get("stop_reason")) + "/" + str(d.get("terminal_reason")))
+    so = d.get("structured_output")
+    if not isinstance(so, dict):
+        raise ClaudeError("스키마 실패", "structured_output 없음")
+    return so, {"cost": d.get("total_cost_usd") or 0, "session_id": d.get("session_id")}
+
+
+def run_notion(tool, args, model, timeout, paginate=False):
+    """노션 MCP 도구 하나를 페이로드 그대로 호출시키고, 모델 말이 아니라 실제 tool_use 입력·tool_result 를 돌려준다.
+    → {"calls": [(input, result_text, is_error)], "cost": x}"""
+    prompt = ("You are a relay. Call the tool `%s` with EXACTLY the JSON arguments below — do not change, "
+              "translate, reorder or add anything. %s Do not call any other tool. After the tool returns, reply only DONE.\n\n"
+              "ARGUMENTS:\n%s") % (
+        tool,
+        "If the result has has_more=true, call the same tool again with the same arguments plus start_cursor=next_cursor until has_more is false." if paginate else "Call it once.",
+        json.dumps(args, ensure_ascii=False))
+    p = _run(notion_cmd(model, [tool]), prompt, timeout)
+    calls, pending, cost, final = [], {}, 0, None
+    for ln in p.stdout.splitlines():
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        t = ev.get("type")
+        if t == "assistant":
+            for b in (ev.get("message") or {}).get("content", []):
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    pending[b.get("id")] = (b.get("name"), b.get("input"))
+        elif t == "user":
+            for b in (ev.get("message") or {}).get("content", []):
+                if isinstance(b, dict) and b.get("type") == "tool_result":
+                    name, inp = pending.get(b.get("tool_use_id"), (None, None))
+                    c = b.get("content")
+                    if isinstance(c, list):
+                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                    calls.append({"name": name, "input": inp, "result": c or "", "is_error": bool(b.get("is_error"))})
+        elif t == "result":
+            final = ev
+            cost = ev.get("total_cost_usd") or 0
+    if final is None:
+        raise ClaudeError("노션 호출 결과 없음", (p.stderr or p.stdout)[-300:])
+    return {"calls": calls, "cost": cost, "denials": final.get("permission_denials") or [],
+            "is_error": final.get("is_error")}

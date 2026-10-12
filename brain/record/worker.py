@@ -1,0 +1,159 @@
+"""작업자 하나: 실행 잠금 · 단계별 상태 · 하루 처리 상한 · 새 구간 없으면 모델 호출 0.
+
+순서: 설정 git → 수집 → 구간 → 추출 → 훅 후보 묶기 → 후보→행(쓰기 직전 검사) → 결과 미확인 해소 → 전송 → (하루 1회) 결정·GitHub 사본.
+"""
+import fcntl
+import os
+import time
+
+from . import cfg, log, now_iso, parse_ts, today
+from .claude import ClaudeError
+from .db import connect, counter, meta_get, meta_set, stage_err, stage_ok, tx
+
+
+class Locked(Exception):
+    pass
+
+
+def acquire(c):
+    os.makedirs(os.path.dirname(c["lock"]), exist_ok=True)
+    fd = os.open(c["lock"], os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Locked()
+    os.ftruncate(fd, 0)
+    os.write(fd, ("%d %s\n" % (os.getpid(), now_iso())).encode())
+    return fd
+
+
+def _due(con, key, hours):
+    t = parse_ts(meta_get(con, key))
+    return (not t) or (time.time() - t.timestamp() > hours * 3600)
+
+
+def run(c=None, no_sync=False, extract=True, send=True):
+    c = c or cfg()
+    try:
+        fd = acquire(c)
+    except Locked:
+        return {"skip": "이미 실행 중"}
+    t0 = time.time()
+    stop_at = t0 + c["run_max_sec"]
+    con = connect(c["db"])
+    res = {"cost": 0.0}
+    cost_box = []
+    try:
+        since = meta_get(con, "since") or c.get("since")
+        if not since:
+            since = now_iso()
+        meta_set(con, "since", since)
+        from .send import allow_ids
+        ids = allow_ids(con, c)
+        # 설정 git(로컬, 모델 호출 없음)
+        try:
+            from . import cfggit
+            res["config_git"] = cfggit.run(con, c, ids)
+            stage_ok(con, "설정 git", str(res["config_git"])[:200])
+        except Exception as e:
+            stage_err(con, "설정 git", "git", e)
+        # 수집
+        try:
+            from .collect import collect, segment
+            n, errs, bad = collect(con, c, since)
+            made = segment(con, c)
+            res.update({"new_messages": n, "parse_errors": errs, "segments_made": made})
+            if errs:
+                stage_err(con, "수집", "파서 실패", "%d줄(건수 미확인) %s" % (errs, bad[:3]))
+            else:
+                stage_ok(con, "수집", "새 메시지 %d · 새 구간 %d" % (n, made))
+        except Exception as e:
+            stage_err(con, "수집", "작업자", e)
+        # 추출
+        if extract:
+            from .extract import extract_segment
+            cap = c["daily_extract_cap"]
+            ok = fail = 0
+            segs = [dict(r) for r in con.execute(
+                "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
+            for seg in segs:
+                if time.time() > stop_at:
+                    break
+                if counter(con, today(), "extract_calls") >= cap:
+                    res["backlog"] = "하루 상한 %d 도달" % cap
+                    break
+                if seg["status"] == "실패" and parse_ts(seg["updated_at"]) and \
+                        time.time() - parse_ts(seg["updated_at"]).timestamp() < c["retry_sec"]:
+                    continue
+                try:
+                    k, meta = extract_segment(con, c, seg)
+                    ok += 1
+                    cost_box.append(meta["cost"])
+                except (ClaudeError, ValueError, KeyError, TypeError) as e:
+                    fail += 1
+                    kind = getattr(e, "kind", "파싱 실패")
+                    with tx(con):
+                        con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
+                                    ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
+                    stage_err(con, "추출", kind, "구간 %d: %s" % (seg["id"], str(e)[:200]))
+            res.update({"extracted": ok, "extract_failed": fail})
+            if ok and not fail:
+                stage_ok(con, "추출", "구간 %d" % ok)
+        # 훅 후보 묶기 + 후보→행
+        try:
+            from .rows import merge_captures, plan_rows
+            res["captures"] = merge_captures(con, c)
+            res["rows"] = plan_rows(con, c, ids)
+            stage_ok(con, "행", str(res["rows"]))
+        except Exception as e:
+            stage_err(con, "행", "작업자", e)
+        # 전송
+        if send:
+            from .send import mark_stale_sent, resolve_uncertain, send_creates, send_updates
+            try:
+                mark_stale_sent(con, c)
+                res["uncertain"] = resolve_uncertain(con, c, cost_box)
+                stage_ok(con, "결과 미확인", str(res["uncertain"]))
+            except Exception as e:
+                stage_err(con, "결과 미확인", "노션", e)
+            try:
+                s1, f1 = send_creates(con, c, cost_box, stop_at)
+                s2, f2 = send_updates(con, c, cost_box, stop_at)
+                res["sent"], res["send_failed"] = s1 + s2, f1 + f2
+                if f1 + f2:
+                    stage_err(con, "전송", "노션", "실패 %d" % (f1 + f2))
+                else:
+                    stage_ok(con, "전송", "보냄 %d" % (s1 + s2))
+            except Exception as e:
+                stage_err(con, "전송", "노션", e)
+        # 하루 1회 사본(새 대화와 무관한 유일한 모델 호출)
+        if send and not no_sync and _due(con, "last_sync", c["sync_every_hours"]):
+            try:
+                from .send import sync_decisions
+                n, complete = sync_decisions(con, c, cost_box)
+                stage_ok(con, "결정 사본", "%d행 완결=%s" % (n, complete))
+            except Exception as e:
+                stage_err(con, "결정 사본", "노션", e)
+            try:
+                from .github import sync_github
+                from .send import sync_todos
+                sync_todos(con, c, cost_box)
+                res["github"] = sync_github(con, c)
+                if res["github"]["실패"]:
+                    stage_err(con, "GitHub", "GitHub", "조회 실패 %d" % res["github"]["실패"])
+                else:
+                    stage_ok(con, "GitHub", str(res["github"]))
+                s, f = send_updates(con, c, cost_box, stop_at)
+            except Exception as e:
+                stage_err(con, "GitHub", "GitHub", e)
+            meta_set(con, "last_sync", now_iso())
+        res["cost"] = round(sum(cost_box), 4)
+        res["model_calls"] = len(cost_box) + res.get("extract_failed", 0)
+        res["sec"] = round(time.time() - t0, 1)
+        meta_set(con, "last_run", now_iso())
+        log(c, "worker %s" % res)
+        return res
+    finally:
+        con.close()
+        os.close(fd)

@@ -1,0 +1,178 @@
+"""쓰기 직전 검사 — 한 곳. 정산 후보·rec·설정 변경·GitHub 갱신 모두 여기를 거친다.
+
+시크릿: 노션에 안 보냄. 원문은 로컬에만, 행에 '원문 생략(시크릿)' + 원문 위치.
+단어(codex|코덱스): 바꾼 문장을 '요약'으로 표시 + '원문 생략(단어)' + 원문 위치.
+필수 칸: 저장 거부.
+허용 목록: 대상 ID 가 목록 밖이면 '대상 거부'(호출 안 함).
+"""
+import json
+import os
+import re
+
+# 비밀 탐지 패턴 일부는 gitleaks(https://github.com/gitleaks/gitleaks)의 기본 규칙에서 옮겼다. 허가 고지:
+#
+# MIT License
+#
+# Copyright (c) 2019 Zachary Rice
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+SECRET_PATTERNS = [
+    ("aws-access-key", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
+    ("github-pat", r"\bghp_[0-9A-Za-z]{36}\b"),
+    ("github-fine-grained", r"\bgithub_pat_[0-9A-Za-z_]{82}\b"),
+    ("github-oauth", r"\bgh[ousr]_[0-9A-Za-z]{36}\b"),
+    ("slack-token", r"\bxox[baprs]-[0-9A-Za-z-]{10,}"),
+    ("slack-webhook", r"https://hooks\.slack\.com/services/[A-Za-z0-9+/]{40,}"),
+    ("anthropic-key", r"\bsk-ant-(?:api|admin)\d{2}-[A-Za-z0-9_-]{80,}"),
+    ("openai-key", r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}"),
+    ("openai-key-generic", r"\bsk-(?:proj-)?[A-Za-z0-9]{32,}\b"),
+    ("gcp-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("stripe-key", r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}\b"),
+    ("notion-token", r"\b(?:secret_[A-Za-z0-9]{43}|ntn_[A-Za-z0-9]{40,})\b"),
+    ("private-key", r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"),
+    ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+    ("generic-assignment", r"(?i)\b(?:api[_-]?key|secret|token|passw(?:or)?d|access[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/=]{16,}"),
+]
+_SECRET_RX = [(n, re.compile(p)) for n, p in SECRET_PATTERNS]
+WORD_RX = re.compile(r"codex|코덱스", re.I)  # 밖으로 나가는 사본에는 검토 도구 이름 대신 역할을 적는다
+
+TEXT_PROPS_SKIP = {"기록 키"}
+
+
+def find_secrets(text):
+    if not text:
+        return []
+    return [n for n, rx in _SECRET_RX if rx.search(text)]
+
+
+def _norm_id(s):
+    return re.sub(r"[^0-9a-f]", "", (s or "").lower().split("#")[0])
+
+
+def load_allowlist(path, extra=()):
+    ids = set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                ln = ln.split("#", 1)[0].strip()
+                if ln:
+                    ids.add(_norm_id(ln))
+    except OSError:
+        pass
+    ids.update(_norm_id(x) for x in extra)
+    return ids
+
+
+def allowed(target, allow_ids):
+    return _norm_id(target) in allow_ids
+
+
+REQUIRED = {
+    # db → [(조건 함수, 칸 이름)]
+    "decision": [
+        (lambda p: True, "근거"),
+        (lambda p: p.get("상태") == "일부 대체", "남은 범위"),
+        (lambda p: p.get("상태") == "철회됨" and p.get("_new_row"), "철회 근거"),
+    ],
+    "todo": [
+        (lambda p: True, "근거"),
+        (lambda p: p.get("상태") == "끝남", "끝남 근거"),
+        (lambda p: p.get("상태") in ("미실행 종결", "중복", "대체됨"), "종결 사유"),
+    ],
+    "knowledge": [(lambda p: True, "근거")],
+}
+REVIEW_REQ = ["검토 담당", "검토 다음 행동"]
+
+
+def missing_fields(db, props, op="create"):
+    miss = []
+    if op == "create":
+        for cond, name in REQUIRED.get(db, []):
+            if cond(props) and not (props.get(name) or "").strip():
+                miss.append(name)
+    else:  # 갱신: 바꾸는 값에 따라
+        if props.get("상태") == "끝남" and not (props.get("끝남 근거") or "").strip():
+            miss.append("끝남 근거")
+        if props.get("상태") in ("미실행 종결", "중복") and not (props.get("종결 사유") or "").strip():
+            miss.append("종결 사유")
+        if props.get("상태") == "일부 대체" and not (props.get("남은 범위") or "").strip():
+            miss.append("남은 범위")
+    if props.get("검토") == "확인 필요":
+        for n in REVIEW_REQ:
+            if not (props.get(n) or "").strip():
+                miss.append(n)
+    return miss
+
+
+def _summarize_word(text):
+    """단어가 든 문장을 바꿔 '요약' 표시. 원문은 로컬에만."""
+    out = []
+    for sent in re.split(r"(?<=[.!?。\n])", text):
+        if WORD_RX.search(sent):
+            out.append("(요약) " + WORD_RX.sub("외부 검토", sent).strip())
+        else:
+            out.append(sent)
+    return "".join(out)
+
+
+def scrub(props, content, location):
+    """(props, content, flags) — 시크릿·단어 처리 후. flags = {'secret': [...], 'word': bool}."""
+    flags = {"secret": [], "word": False}
+    texts = [v for k, v in props.items() if isinstance(v, str) and k not in TEXT_PROPS_SKIP] + [content or ""]
+    sec = sorted({n for t in texts for n in find_secrets(t)})
+    if sec:
+        flags["secret"] = sec
+        for k, v in list(props.items()):
+            if isinstance(v, str) and k not in TEXT_PROPS_SKIP and find_secrets(v):
+                for _, rx in _SECRET_RX:
+                    v = rx.sub("[시크릿 가림]", v)
+                props[k] = v
+        content = "원문 생략(시크릿 의심: %s). 원문은 로컬에만 있다.\n\n원문 위치: %s" % (", ".join(sec), location)
+    if any(WORD_RX.search(t) for t in [v for v in props.values() if isinstance(v, str)] + [content or ""]):
+        flags["word"] = True
+        for k, v in list(props.items()):
+            if isinstance(v, str) and k not in TEXT_PROPS_SKIP and WORD_RX.search(v):
+                props[k] = _summarize_word(v)
+        if content and WORD_RX.search(content):
+            content = "원문 생략(단어). 아래는 바꾼 요약이다. 원문 위치: %s\n\n%s" % (location, _summarize_word(content))
+    reasons = []
+    if flags["secret"]:
+        reasons.append("시크릿")
+    if flags["word"]:
+        reasons.append("단어")
+    if reasons:
+        props["원문 생략"] = "__YES__"
+        props["원문 생략 사유"] = "%s · 원문 위치 %s" % ("·".join(reasons), location)
+    return props, content, flags
+
+
+def check_payload(db, props, content, location, op="create"):
+    """쓰기 직전 검사. 반환 (ok, props, content, flags, missing)."""
+    props = dict(props)
+    props, content, flags = scrub(props, content, location)
+    miss = missing_fields(db, props, op)
+    # 내부 표시는 내보내지 않는다
+    props = {k: v for k, v in props.items() if not k.startswith("_")}
+    # 마지막 방어: 남은 시크릿이 있으면 거부
+    rest = [n for v in list(props.values()) + [content or ""] if isinstance(v, str) for n in find_secrets(v)]
+    if rest:
+        miss.append("시크릿 잔존:" + ",".join(sorted(set(rest))))
+    if any(WORD_RX.search(v) for v in list(props.values()) + [content or ""] if isinstance(v, str)):
+        miss.append("단어 잔존")
+    return (not miss), props, content, flags, miss

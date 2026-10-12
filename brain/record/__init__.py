@@ -1,0 +1,104 @@
+"""기록 체계 작업자 — SQLite 하나 + 작업자 하나 + 입구(rec·recall) + 훅.
+
+설정: config.json 의 "record" 키. 환경변수 BRAIN_REC_CONFIG 가 가리키는 JSON 이 있으면 그 위에 덮는다(시험용).
+"""
+import datetime
+import json
+import os
+
+from .. import ROOT, load_config
+
+DEFAULTS = {
+    "db": "~/.local/state/brain/record.db",
+    "lock": "~/.local/state/brain/record.lock",
+    "log": "~/.local/state/brain/record.log",
+    "projects_glob": "~/.claude/projects/*/*.jsonl",   # 서브에이전트(<세션>/subagents/*.jsonl)는 이 glob 에 안 걸린다
+    "exclude_project_regex": "^-private-",             # 임시 폴더에서 돈 claude -p(기존 brain 호출 등)
+    "since": None,                                     # 수집 시작 기준 시각(전역 하나, ISO). 없으면 첫 실행 시각으로 정함
+    "segment_chars": 24000,
+    "overlap_chars": 1500,                             # 겹침 = 맥락 전용
+    "daily_extract_cap": 48,                           # 하루 추출 호출 상한(초과분은 밀린 분량)
+    "max_attempts": 5,
+    "retry_sec": 600,
+    "run_max_sec": 1500,                               # 한 번 실행 최대 시간
+    "extract_model": "sonnet",
+    "notion_model": "haiku",
+    "claude_timeout_sec": 600,
+    "notion_batch": 20,
+    "uncertain_wait_sec": 20,
+    "sent_stale_sec": 900,                             # '보냄' 이 이보다 오래면 결과 미확인
+    "axes": ["전역", "ACME"],
+    "title_prefix": "",                                # 시험 때 "[시험] "
+    "test_only_prefix": "",                            # 비어 있지 않으면 이 접두어로 시작하는 행만 갱신(시험용)
+    "allowlist": "~/.claude/hooks/notion-allow-permanent.txt",
+    "allowlist_append": True,
+    "notion": {
+        "decision_ds": "00000000-0000-4000-8000-0000000000a1",
+        "todo_ds": "00000000-0000-4000-8000-0000000000c1",
+        "knowledge_ds": "00000000-0000-4000-8000-0000000000b1",
+        "decision_view": "view://00000000-0000-4000-8000-0000000000a2",
+    },
+    "sync_every_hours": 24,                            # 결정 사본·GitHub 사본 갱신 주기(새 대화와 무관한 유일한 호출)
+    "approval_signals": os.path.join(ROOT, "ops", "approval-signals.txt"),
+    "approval_max_chars": 60,
+    "inject_max": 5,
+    "inject_min_score": 3.0,
+    "start_inject_chars": 6000,
+    "copy_stale_hours": 48,
+    "review_overdue_days": 7,
+    "config_git": {
+        "dir": "~/.claude",
+        "window_min": 30,
+        "author": "brain-record <brain-record@localhost>",
+    },
+    "launchd_label": "com.dev.brain-record",
+}
+
+KINDS = ["결정", "번복", "철회", "할 일", "지식", "미결 논의", "허브 질문"]
+
+
+def cfg():
+    c = json.loads(json.dumps(DEFAULTS))
+    try:
+        c.update(load_config().get("record", {}))
+    except (OSError, ValueError):
+        pass
+    over = os.environ.get("BRAIN_REC_CONFIG")
+    if over and os.path.exists(over):
+        with open(over, encoding="utf-8") as f:
+            o = json.load(f)
+        for k, v in o.items():
+            if isinstance(v, dict) and isinstance(c.get(k), dict):
+                c[k].update(v)
+            else:
+                c[k] = v
+    for k in ("db", "lock", "log", "projects_glob", "allowlist", "approval_signals"):
+        c[k] = os.path.expanduser(c[k])
+    c["config_git"]["dir"] = os.path.expanduser(c["config_git"]["dir"])
+    return c
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def today():
+    return datetime.datetime.now().strftime("%Y-%m-%d")
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    try:
+        return datetime.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def log(c, msg):
+    try:
+        os.makedirs(os.path.dirname(c["log"]), exist_ok=True)
+        with open(c["log"], "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (now_iso(), msg))
+    except OSError:
+        pass

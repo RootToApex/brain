@@ -1,0 +1,266 @@
+"""대화 수집: 전역 기준 시각 + 파일별 처리 지점 + 전역 메시지 UUID. 서브에이전트 대화 제외.
+
+메시지 UUID·원문 범위를 보존한다. 모르는 형식 줄은 숨기지 않고 '파서 실패'로 센다.
+"""
+import glob
+import json
+import os
+import re
+import textwrap
+import time
+
+from . import now_iso, parse_ts
+from .db import tx
+
+_SR = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+_FRAME = re.compile(r"The report follows:\n(.*?)(?:\n</agent-message>|\Z)", re.S)
+LABEL = {"user": "오너", "assistant": "허브", "agent": "서브에이전트 보고", "meta": "스킬 호출 인자"}
+SHELL_MAX = 1500
+
+
+def _skill_args(txt):
+    best, tag = -1, ""
+    for mk in ("## User Request", "ARGUMENTS:"):
+        i = txt.rfind(mk)
+        if i > best:
+            best, tag = i, mk
+    return txt[best + len(tag):].strip() if best >= 0 else ""
+
+
+def _ask_text(inp):
+    out = []
+    for q in (inp or {}).get("questions", []):
+        opts = " / ".join(o.get("label", "") for o in q.get("options", []))
+        out.append("%s (선택지: %s)" % (q.get("question", ""), opts))
+    return "[선택지 질문] " + " | ".join(out)
+
+
+class ParseError(Exception):
+    pass
+
+
+def parse_line(o):
+    """jsonl 객체 하나 → dict(uuid, role, text, ts, session_id, extra) 또는 None(수집 대상 아님).
+    user/assistant 인데 형식을 모르면 ParseError."""
+    typ = o.get("type")
+    if typ not in ("user", "assistant") or o.get("isSidechain"):
+        return None
+    uuid = o.get("uuid")
+    msg = o.get("message")
+    if not uuid or not isinstance(msg, dict):
+        raise ParseError("uuid/message 없음")
+    c = msg.get("content")
+    extra = {}
+    if isinstance(c, str):
+        txt = c
+    elif isinstance(c, list):
+        parts = []
+        for b in c:
+            if not isinstance(b, dict):
+                raise ParseError("블록 형식")
+            bt = b.get("type")
+            if bt == "text":
+                parts.append(b.get("text", ""))
+            elif bt == "tool_use" and b.get("name") == "AskUserQuestion":
+                parts.append(_ask_text(b.get("input")))
+                extra["ask_tool_use_id"] = b.get("id")
+            elif bt == "tool_result":
+                tur = o.get("toolUseResult")
+                if isinstance(tur, dict) and "answers" in tur:
+                    ans = tur.get("answers")
+                    parts.append("[선택지 답] " + json.dumps(ans, ensure_ascii=False))
+                    extra["ask_result_id"] = b.get("tool_use_id")
+        txt = "\n".join(p for p in parts if p)
+    else:
+        raise ParseError("content 형식")
+    txt = _SR.sub("", txt).strip()
+    if not txt:
+        return None
+    role = typ
+    kind = (o.get("origin") or {}).get("kind")
+    if typ == "user":
+        if kind == "task-notification" or txt.startswith("<task-notification>"):
+            return None
+        if kind == "peer" or txt.startswith("Another Claude session sent a message"):
+            m = _FRAME.search(txt)
+            txt, role = textwrap.dedent(m.group(1) if m else txt).strip(), "agent"
+        elif o.get("isMeta"):
+            txt, role = _skill_args(txt), "meta"
+        elif txt.startswith(("<bash-stdout>", "<bash-stderr>")):
+            txt = txt[:SHELL_MAX]
+        elif txt.startswith("<command-name>") or txt.startswith("<local-command"):
+            return None
+    if not txt:
+        return None
+    return {"uuid": uuid, "role": role, "text": txt, "ts": o.get("timestamp") or "",
+            "session_id": o.get("sessionId") or "", "extra": extra}
+
+
+def _project_dir(path):
+    return os.path.basename(os.path.dirname(path))
+
+
+def list_files(c):
+    rx = re.compile(c["exclude_project_regex"]) if c.get("exclude_project_regex") else None
+    out = []
+    for p in glob.glob(c["projects_glob"]):
+        if rx and rx.search(_project_dir(p)):
+            continue
+        out.append(p)
+    return sorted(out)
+
+
+def scan_file(con, c, path, since):
+    """새 줄을 읽어 messages 에 넣는다. 반환 (새 메시지 수, 파서 실패 수)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return 0, 0
+    row = con.execute("SELECT offset FROM files WHERE path=?", (path,)).fetchone()
+    since_dt = parse_ts(since)
+    if row is None and since_dt and st.st_mtime < since_dt.timestamp():
+        con.execute("INSERT INTO files(path,offset,size,updated_at) VALUES(?,?,?,?)", (path, st.st_size, st.st_size, now_iso()))
+        return 0, 0
+    off = row["offset"] if row else 0
+    if off > st.st_size:  # 파일이 줄었다(재작성) — 처음부터. 이미 본 UUID 는 전역 표가 막는다
+        off = 0
+    if off == st.st_size:
+        return 0, 0
+    with open(path, "rb") as f:
+        f.seek(off)
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return 0, 0
+    chunk = data[:end + 1]
+    new, errs, last = 0, 0, None
+    pos = off  # 줄 시작 바이트 위치 = 원문 위치
+    with tx(con):
+        for raw in chunk.split(b"\n"):
+            lineno = pos
+            pos += len(raw) + 1
+            if not raw.strip():
+                continue
+            try:
+                o = json.loads(raw.decode("utf-8", "replace"))
+                m = parse_line(o)
+            except (ValueError, ParseError):
+                errs += 1
+                continue
+            if not m:
+                continue
+            if since and m["ts"] and m["ts"] < since:
+                continue
+            cur = con.execute("INSERT OR IGNORE INTO messages(uuid,file,line,session_id,ts,role,text,extra) VALUES(?,?,?,?,?,?,?,?)",
+                              (m["uuid"], path, lineno, m["session_id"], m["ts"], m["role"], m["text"],
+                               json.dumps(m["extra"], ensure_ascii=False) if m["extra"] else None))
+            if cur.rowcount:
+                new += 1
+                last = m["uuid"]
+                link_captures(con, m)
+        con.execute("""INSERT INTO files(path,offset,last_uuid,size,parse_errors,updated_at) VALUES(?,?,?,?,?,?)
+          ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, last_uuid=COALESCE(excluded.last_uuid, files.last_uuid),
+          size=excluded.size, parse_errors=files.parse_errors+excluded.parse_errors, updated_at=excluded.updated_at""",
+                    (path, off + len(chunk), last, st.st_size, errs, now_iso()))
+    return new, errs
+
+
+def link_captures(con, m):
+    """훅이 잡은 승인 신호·선택지 답을 실제 메시지 UUID 와 잇는다(원문 위치로 묶기 위해)."""
+    ex = m["extra"]
+    if ex.get("ask_tool_use_id"):
+        con.execute("UPDATE captures SET proposal_uuid=? WHERE tool_use_id=? AND proposal_uuid IS NULL",
+                    (m["uuid"], ex["ask_tool_use_id"]))
+    if ex.get("ask_result_id"):
+        con.execute("UPDATE captures SET answer_uuid=? WHERE tool_use_id=? AND answer_uuid IS NULL",
+                    (m["uuid"], ex["ask_result_id"]))
+    if m["role"] == "user":
+        con.execute("""UPDATE captures SET answer_uuid=? WHERE id=(SELECT id FROM captures WHERE session_id=? AND
+          path='승인 신호' AND answer_uuid IS NULL AND trim(answer_text)=trim(?) ORDER BY id LIMIT 1)""",
+                    (m["uuid"], m["session_id"], m["text"]))
+
+
+def collect(con, c, since):
+    tot_new = tot_err = 0
+    bad = []
+    for p in list_files(c):
+        n, e = scan_file(con, c, p, since)
+        tot_new += n
+        tot_err += e
+        if e:
+            bad.append((p, e))
+    return tot_new, tot_err, bad
+
+
+# ---------- 구간 나누기 ----------
+
+def _units_for(msg, size, overlap):
+    """긴 메시지는 나눈다(생략 없음). 겹침은 다음 조각의 맥락으로만 간다."""
+    t = msg["text"]
+    if len(t) <= size:
+        return [(0, len(t))]
+    out, s = [], 0
+    while s < len(t):
+        out.append((s, min(len(t), s + size)))
+        s += size
+    return out
+
+
+def segment(con, c, settle_sec=600, min_chars=1500):
+    """세그먼트 안 된 메시지를 파일·세션별로 구간에 넣는다. 활동 중인 짧은 꼬리는 잠시 기다린다."""
+    size, overlap = c["segment_chars"], c["overlap_chars"]
+    made = 0
+    files = [r["file"] for r in con.execute("SELECT DISTINCT file FROM messages WHERE seg_id IS NULL")]
+    for path in files:
+        msgs = [dict(r) for r in con.execute(
+            "SELECT uuid,session_id,ts,role,text,line FROM messages WHERE file=? AND seg_id IS NULL ORDER BY line", (path,))]
+        if not msgs:
+            continue
+        total = sum(len(m["text"]) for m in msgs)
+        try:
+            idle = time.time() - os.path.getmtime(path)
+        except OSError:
+            idle = settle_sec + 1
+        if total < min_chars and idle < settle_sec:
+            continue
+        # 앞 구간 꼬리(맥락 전용)
+        prev = [dict(r) for r in con.execute(
+            "SELECT uuid,role,ts,text FROM messages WHERE file=? AND seg_id IS NOT NULL ORDER BY line DESC LIMIT 6", (path,))]
+        ctx, n = [], 0
+        for p in prev:
+            if n >= overlap:
+                break
+            tail = p["text"][-(overlap - n):]
+            ctx.insert(0, {"uuid": p["uuid"], "role": p["role"], "ts": p["ts"],
+                           "start": len(p["text"]) - len(tail), "end": len(p["text"])})
+            n += len(tail)
+        cur, cur_n, segs = [], 0, []
+        for m in msgs:
+            for (a, b) in _units_for(m, size, overlap):
+                u = {"uuid": m["uuid"], "role": m["role"], "ts": m["ts"], "start": a, "end": b}
+                if cur and cur_n + (b - a) > size:
+                    segs.append(cur)
+                    cur, cur_n = [], 0
+                cur.append(u)
+                cur_n += b - a
+        if cur:
+            segs.append(cur)
+        with tx(con):
+            sid = msgs[0]["session_id"]
+            for units in segs:
+                # 조각난 긴 메시지의 앞 조각 꼬리를 맥락으로
+                u0 = units[0]
+                seg_ctx = ctx
+                if u0["start"] > 0:
+                    a = max(0, u0["start"] - overlap)
+                    seg_ctx = [{"uuid": u0["uuid"], "role": u0["role"], "ts": u0["ts"], "start": a, "end": u0["start"]}]
+                cur_ = con.execute("INSERT INTO segments(file,session_id,units,context,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                                   (path, sid, json.dumps(units), json.dumps(seg_ctx), "대기", now_iso(), now_iso()))
+                seg_id = cur_.lastrowid
+                for u in units:
+                    con.execute("UPDATE messages SET seg_id=? WHERE uuid=? AND seg_id IS NULL", (seg_id, u["uuid"]))
+                made += 1
+                last = units[-1]
+                ctx = [{"uuid": last["uuid"], "role": last["role"], "ts": last["ts"],
+                        "start": max(last["start"], last["end"] - overlap), "end": last["end"]}]
+    return made

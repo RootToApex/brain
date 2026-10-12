@@ -1,0 +1,146 @@
+"""대화 없이 바뀐 설정 추적: ~/.claude 로컬 git(원격 없음) 자동 커밋 + 결정 DB '설정 변경' 행.
+
+etckeeper 방식. 커밋 전에 바뀐 파일을 시크릿 패턴으로 검사해 걸린 파일은 커밋하지 않는다.
+같은 세션·시각대(±window) 오너 결정이 있으면 관련 결정으로 잇고, 없으면 확인 필요("이유 기록 없음").
+"""
+import datetime
+import hashlib
+import json
+import os
+import subprocess
+
+from . import now_iso, parse_ts, today
+from .check import find_secrets
+from .db import tx
+
+GITIGNORE = """# brain-record: ~/.claude 설정 추적. 허용 목록 방식 — 아래에 적은 것만 추적한다.
+/*
+!/.gitignore
+!/settings.json
+!/CLAUDE.md
+!/review-notes.md
+!/hooks/
+!/skills/
+!/rules/
+# 훅 state·백업·작업자가 자주 쓰는 허용 목록은 제외
+/hooks/state/
+/hooks/**/*.bak*
+/hooks/notion-allow-permanent.txt
+/skills/_bak-*/
+*.bak*
+.DS_Store
+# 시크릿류
+*.pem
+*.key
+.env*
+*credentials*
+*secret*
+"""
+
+
+def git(d, *args, check=True):
+    p = subprocess.run(["git", "-C", d] + list(args), capture_output=True, text=True, timeout=60)
+    if check and p.returncode != 0:
+        raise RuntimeError("git %s: %s" % (" ".join(args[:2]), p.stderr.strip()[:300]))
+    return p.stdout
+
+
+def is_repo(d):
+    return os.path.isdir(os.path.join(d, ".git"))
+
+
+def init_repo(d, author):
+    """등록 스크립트가 부른다. 이미 있으면 아무것도 안 함."""
+    if is_repo(d):
+        return False
+    git(d, "init", "-q")
+    with open(os.path.join(d, ".gitignore"), "w", encoding="utf-8") as f:
+        f.write(GITIGNORE)
+    autocommit(d, author, msg="설정 추적 시작(초기 스냅샷)")
+    return True
+
+
+def autocommit(d, author, msg=None):
+    """→ dict(commit, files, excluded) 또는 None(변경 없음)."""
+    git(d, "add", "-A")
+    files = [f for f in git(d, "diff", "--cached", "--name-only").splitlines() if f]
+    if not files:
+        return None
+    excluded = []
+    for f in files:
+        p = os.path.join(d, f)
+        try:
+            if os.path.isfile(p) and os.path.getsize(p) < 2_000_000:
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    if find_secrets(fh.read()):
+                        excluded.append(f)
+        except OSError:
+            pass
+    for f in excluded:
+        git(d, "reset", "-q", "--", f, check=False)
+    files = [f for f in files if f not in excluded]
+    if not files:
+        return {"commit": None, "files": [], "excluded": excluded}
+    name, _, email = author.partition(" <")
+    stat = git(d, "diff", "--cached", "--stat").strip().splitlines()
+    git(d, "-c", "user.name=%s" % name, "-c", "user.email=%s" % email.rstrip(">"), "commit", "-q", "-m",
+        msg or "설정 자동 기록 %s" % now_iso()[:16])
+    h = git(d, "rev-parse", "HEAD").strip()
+    return {"commit": h, "files": files, "excluded": excluded, "stat": stat[-1] if stat else ""}
+
+
+def _window(con, t0, t1):
+    """시각대 안의 ConfigChange 기록(세션)과 오너 결정 후보."""
+    chg = [dict(r) for r in con.execute("SELECT * FROM config_changes WHERE ts>=? AND ts<=? AND commit_hash IS NULL",
+                                        (t0, t1))]
+    sessions = sorted({r["session_id"] for r in chg if r["session_id"]})
+    q = "SELECT c.*, q.notion_id, q.req_key AS qkey FROM candidates c LEFT JOIN queue q ON q.req_key=c.req_key " \
+        "WHERE c.kind IN ('결정','번복','철회') AND c.decider='오너' AND c.ts>=? AND c.ts<=?"
+    decs = [dict(r) for r in con.execute(q, (t0, t1))]
+    if sessions:
+        same = [d for d in decs if d["session_id"] in sessions]
+        decs = same or decs
+    return chg, sessions, decs
+
+
+def run(con, c, allowed_ids):
+    """정산 주기마다: 변경 있으면 커밋 + '설정 변경' 행 대기열. → 결과 dict."""
+    from .rows import enqueue, review
+    g = c["config_git"]
+    d = g["dir"]
+    if not is_repo(d):
+        return {"skip": "설정 git 없음(등록 스크립트에서 초기화)"}
+    r = autocommit(d, g["author"])
+    if not r or not r.get("commit"):
+        return {"commit": None, "excluded": (r or {}).get("excluded", [])}
+    now = datetime.datetime.now(datetime.timezone.utc)
+    w = datetime.timedelta(minutes=g["window_min"])
+    prev = con.execute("SELECT v FROM meta WHERE k='cfg_last_commit_ts'").fetchone()
+    t0 = prev["v"] if prev else (now - w).strftime("%Y-%m-%dT%H:%M:%S")
+    t0 = min(t0, (now - w).strftime("%Y-%m-%dT%H:%M:%S"))
+    t1 = now.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+    chg, sessions, decs = _window(con, t0, t1)
+    files = r["files"]
+    title = (c.get("title_prefix") or "") + "설정 변경: " + ", ".join(files[:4]) + (" 외 %d" % (len(files) - 4) if len(files) > 4 else "")
+    props = {"제목": title[:200], "종류": "설정 변경", "상태": "유효", "축": "전역", "출처": "정산",
+             "date:날짜:start": today(), "date:날짜:is_datetime": 0,
+             "내용": "바뀐 파일: %s\n요약: %s\n커밋: %s (~/.claude 로컬 git)" % (", ".join(files), r.get("stat", ""), r["commit"][:10]),
+             "근거": "커밋 %s · %s · 세션 %s" % (r["commit"][:10], now_iso()[:16], ", ".join(s[:8] for s in sessions) or "기록 없음"),
+             "기록 키": "cfg:" + r["commit"][:20], "포착 경로": ["정산"]}
+    linked = [x for x in decs if x.get("notion_id") or x.get("qkey")]
+    if linked:
+        props["관련 결정"] = [x["notion_id"] if x.get("notion_id") else "@q:" + x["qkey"] for x in linked[:10]]
+    else:
+        review(props, "이유 기록 없음 — 같은 시각대 오너 결정 없음")
+    body = "## 바뀐 파일\n" + "\n".join("- %s" % f for f in files)
+    if r["excluded"]:
+        body += "\n\n## 시크릿 의심으로 커밋에서 뺀 파일\n" + "\n".join("- %s" % f for f in r["excluded"])
+        props["원문 생략"] = "__YES__"
+        props["원문 생략 사유"] = "시크릿 의심 파일 커밋 제외: " + ", ".join(r["excluded"])
+    body += "\n\n## ConfigChange 기록\n" + ("\n".join("- %s %s %s" % (x["ts"][:19], x["source"] or "", x["file_path"] or "") for x in chg) or "- 없음")
+    with tx(con):
+        st = enqueue(con, c, props["기록 키"], "create", "decision", c["notion"]["decision_ds"], props, body, None,
+                     "~/.claude git %s" % r["commit"][:10], allowed_ids)
+        con.execute("UPDATE config_changes SET commit_hash=? WHERE ts>=? AND ts<=? AND commit_hash IS NULL", (r["commit"], t0, t1))
+        con.execute("INSERT INTO meta(k,v) VALUES('cfg_last_commit_ts',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (t1[:19],))
+    return {"commit": r["commit"], "files": files, "excluded": r["excluded"], "queue": st, "linked": len(linked)}
