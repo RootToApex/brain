@@ -31,6 +31,8 @@ def add_allowed(con, c, page_id, note):
 
 
 def copy_upsert(con, db, page_id, props, ai_written=None, display_id=None):
+    if display_id is not None:
+        display_id = "".join(ch for ch in str(display_id) if ch.isdigit()) or None
     title = unescape(props.get("제목") or "")
     old = con.execute("SELECT ai_last, props FROM notion_copy WHERE page_id=?", (page_id,)).fetchone()
     ai_last = json.loads(old["ai_last"]) if old and old["ai_last"] else {}
@@ -75,12 +77,11 @@ def resolve_uncertain(con, c, cost_box, wait=None):
         by_db.setdefault(it["db"], []).append(it)
     res = {"완료": 0, "재전송": 0}
     for db, its in by_db.items():
-        ds = c["notion"]["%s_ds" % db]
         found = {}
         for attempt in range(2):
             if attempt:
                 time.sleep(c["uncertain_wait_sec"] if wait is None else wait)
-            rows = rows_by_keys(c, ds, [i["req_key"] for i in its if i["req_key"] not in found], cost_box)
+            rows = rows_by_keys(c, db, [i["req_key"] for i in its if i["req_key"] not in found], cost_box)
             for r in rows:
                 if r.get("기록 키"):
                     found[r["기록 키"]] = r
@@ -119,6 +120,17 @@ def _resolve_refs(con, props):
                     ids.append(x)
             out[k] = ids
     return out
+
+
+def retry_failed(con, c):
+    """실패는 간격을 두고 상한까지 다시 대기로(모델·노션 장애 회복)."""
+    n = 0
+    for r in con.execute("SELECT id, updated_at, attempts FROM queue WHERE status='실패' AND attempts<?", (c["max_attempts"],)).fetchall():
+        t = parse_ts(r["updated_at"])
+        if not t or time.time() - t.timestamp() > c["retry_sec"]:
+            con.execute("UPDATE queue SET status='대기' WHERE id=?", (r["id"],))
+            n += 1
+    return n
 
 
 def send_creates(con, c, cost_box, stop_at=None):
@@ -188,6 +200,13 @@ def send_updates(con, c, cost_box, stop_at=None):
         if stop_at and time.time() > stop_at:
             break
         target = it["target"]
+        if target.startswith("@q:"):  # 같은 대화 앞 결정 — 생성이 끝나야 대상이 정해진다
+            r = con.execute("SELECT notion_id FROM queue WHERE req_key=? AND status='완료'", (target[3:],)).fetchone()
+            if not r:
+                continue
+            target = r["notion_id"]
+            con.execute("UPDATE queue SET target=? WHERE id=?", (target, it["id"]))
+            ids = allow_ids(con, c)
         if not allowed(target, ids):
             con.execute("UPDATE queue SET status='대상 거부', last_error=? WHERE id=?", ("허용 목록 밖: " + target, it["id"]))
             continue
@@ -264,14 +283,12 @@ def sync_decisions(con, c, cost_box):
 
 
 def sync_todos(con, c, cost_box):
-    """GitHub 링크가 있는 열린 할 일만 사본에(GitHub 사본용). 100행 넘으면 부분으로 표시."""
-    flt = {"type": "group", "operator": "and", "filters": [
-        {"type": "property", "property": "GitHub 이슈·PR", "propertyType": "url", "operator": "is_not_empty"}]}
+    """GitHub 링크가 있는 할 일만 사본에(GitHub 사본용). view 모드로 끝까지 읽는다."""
+    rows, complete = read_view(c, c["notion"]["todo_view"], cost_box)
+    more = not complete
+    rows = [r for r in rows if r.get("GitHub 이슈·PR")]
     if c.get("test_only_prefix"):
-        flt["filters"].append({"type": "property", "property": "제목", "propertyType": "title",
-                               "operator": "string_contains", "value": {"type": "exact", "value": c["test_only_prefix"].strip()}})
-    from .notion import rows_query
-    rows, more = rows_query(c, c["notion"]["todo_ds"], flt, 100, cost_box)
+        rows = [r for r in rows if unescape(r.get("제목") or "").startswith(c["test_only_prefix"])]
     with tx(con):
         for r in rows:
             props = {k: v for k, v in r.items() if k != "url"}

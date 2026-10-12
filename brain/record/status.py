@@ -6,7 +6,7 @@ import time
 from . import parse_ts, today
 from .db import counter
 
-STAGES = ["수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "결정 사본"]
+STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "결정 사본"]
 
 
 def _age_days(d):

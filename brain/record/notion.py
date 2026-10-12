@@ -107,13 +107,14 @@ def fetch_page(c, page_id, cost_box=None):
     return {"title": d.get("title"), "props": props, "edited": d.get("page_last_edited_at")}
 
 
-def rows_by_keys(c, ds, keys, cost_box=None):
-    flt = {"type": "group", "operator": "or", "filters": [
-        {"type": "property", "property": "기록 키", "propertyType": "text", "operator": "string_is",
-         "value": {"type": "exact", "value": k}} for k in keys]}
-    args = {"data": {"mode": "rows", "data_source_url": "collection://" + ds, "filter": flt, "limit": 100}}
-    calls = relay(c, T_QUERY, args, cost_box=cost_box)
-    return jresult(calls[0]["result"]).get("results", [])
+def rows_by_keys(c, db, keys, cost_box=None):
+    """기록 키로 행 찾기. rows/SQL 모드는 무료 워크스페이스 사용 한도가 있어 view 모드로 끝까지 읽고 거른다.
+    끝까지 못 읽었으면 NotionError(부분 응답을 '없음'으로 보지 않는다)."""
+    rows, complete = read_view(c, c["notion"]["%s_view" % db], cost_box)
+    if not complete:
+        raise NotionError("부분 응답", "보기를 끝까지 못 읽음")
+    ks = set(keys)
+    return [r for r in rows if r.get("기록 키") in ks]
 
 
 def rows_query(c, ds, flt, limit=100, cost_box=None):
@@ -125,12 +126,14 @@ def rows_query(c, ds, flt, limit=100, cost_box=None):
 
 def read_view(c, view_url, cost_box=None):
     """view 모드로 끝까지(has_more 따라). → (행 목록, 완결 여부)."""
-    args = {"data": {"mode": "view", "view_url": view_url, "page_size": 100}}
+    args = {"data": {"mode": "view", "view_url": view_url, "page_size": 50}}
     calls = relay(c, T_QUERY, args, paginate=True, cost_box=cost_box)
     rows, complete = [], False
     for x in calls:
         if x["is_error"]:
             continue
+        if "exceeds maximum allowed tokens" in (x["result"] or "")[:300]:
+            raise NotionError("응답 잘림", "MCP 출력 상한 초과 — page_size 를 줄일 것")
         d = jresult(x["result"])
         rows.extend(d.get("results", []))
         complete = not d.get("has_more")

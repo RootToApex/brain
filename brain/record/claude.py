@@ -7,9 +7,7 @@
 """
 import json
 import os
-import shutil
 import subprocess
-import tempfile
 
 NO_HOOKS = '{"disableAllHooks":true}'
 STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
@@ -21,8 +19,22 @@ class ClaudeError(Exception):
         self.kind = kind
 
 
+CWD = os.path.expanduser("~/.local/state/brain/claude-cwd")  # 고정 작업 폴더 — 호출마다 ~/.claude/projects 에 빈 폴더가 생기지 않게
+
+
 def child_env():
-    return {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
+    env["MAX_MCP_OUTPUT_TOKENS"] = env.get("BRAIN_REC_MCP_TOKENS", "120000")  # 큰 보기 응답이 파일로 잘려 나가지 않게
+    return env
+
+
+def auth_method():
+    """구독 인증인지(launchd 환경 확인용). 실패면 None."""
+    try:
+        p = subprocess.run(["claude", "auth", "status"], capture_output=True, text=True, timeout=20, env=child_env())
+        return json.loads(p.stdout).get("authMethod")
+    except Exception:
+        return None
 
 
 def extract_cmd(model, schema):
@@ -38,16 +50,14 @@ def notion_cmd(model, tools):
 
 
 def _run(cmd, prompt, timeout):
-    cwd = tempfile.mkdtemp(prefix="brain-rec-")
+    os.makedirs(CWD, exist_ok=True)
     try:
-        p = subprocess.run(cmd, input=prompt, cwd=cwd, env=child_env(), capture_output=True,
+        p = subprocess.run(cmd, input=prompt, cwd=CWD, env=child_env(), capture_output=True,
                            text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ClaudeError("시간 초과", "%ds" % timeout)
     except OSError as e:
         raise ClaudeError("실행 실패", str(e))
-    finally:
-        shutil.rmtree(cwd, ignore_errors=True)
     return p
 
 

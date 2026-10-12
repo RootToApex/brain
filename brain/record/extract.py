@@ -58,11 +58,11 @@ PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없�
 1. [m..] 은 본문, [c..] 는 앞 구간 꼬리(맥락 전용), [u..] 는 직전 미해결 제안·질문(맥락 전용)이다. 항목의 msg 는 반드시 m 번호. c·u 는 '응, 그걸로' 같은 답을 이해하는 데만 쓴다.
 2. 개수 상한 없음. 생략 없음. 같은 메시지에 결정이 여럿이면 각각 따로.
 3. kind: 결정 / 번복(이전 결정을 바꿈, 무엇을 바꿨는지 related·content 에) / 철회(이전 결정을 거둠, withdraw_reason) / 할 일 / 지식(문제 해결 경위·배운 것) / 미결 논의(정하지 못하고 남은 것) / 허브 질문(허브가 오너에게 정해 달라고 물은 것).
-4. certainty: 승인 = 오너가 확정·지시(짧은 '해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인) / 소감 = '괜찮을 것 같은데?' 같은 느낌 / 제안 = 허브·서브에이전트의 제안 / 미응답 = 물었는데 답이 없음.
+4. certainty: 승인 = 오너가 확정·지시(짧은 '해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 허브 제안을 이유를 대며 반박·거절하고 '그건 이렇게 둔다/안 한다'로 정리한 것도 오너 확정이므로 승인) / 소감 = '괜찮을 것 같은데?' 같은 느낌 / 제안 = 허브·서브에이전트의 제안 / 미응답 = 물었는데 답이 없음.
 5. speaker: [오너] 메시지라도 남의 지시를 붙여 넣은 인용이면 '타인 인용'. decider 는 실제로 정한 사람(제안만 했으면 없음).
 6. quote 는 해당 메시지에서 글자 그대로 복사(줄이지 말 것). 승인이면 proposal_msg·proposal_quote 에 승인 대상 제안을 그대로.
-7. axis 는 {axes} 중 하나. 판단이 안 되면 '미정'. 모든 축 공통 규칙이면 '전역'.
-8. 이미 있는 관련 결정(아래 목록)을 바꾸는 말이면 번복/철회로, related 에 그 표시 ID.
+7. axis 는 {axes} 중 하나. 판단이 안 되면 '미정'. 모든 축 공통 규칙이면 '전역'. 축 설명: {axis_hints}
+8. 이미 있는 관련 결정(아래 목록)을 바꾸는 말이면 번복/철회로, related 에 그 표시 ID. 이 대화 안의 앞 결정을 바꾸면 related 에 그 m 번호와 바뀐 결정 제목.
 9. 끝에 아직 답을 못 받은 허브 제안·질문을 unresolved 로(다음 구간의 맥락).
 10. 단순 진행 보고·도구 출력 해석·잡담은 뽑지 않는다. 오너 발언의 결정·지적·할 일은 놓치지 않는다.{hints}
 
@@ -141,7 +141,7 @@ def related_rows(con, text, k=8):
     rank = bm25_rank(text[:4000], docs)[:k]
     if not rank:
         return "(없음)"
-    return "\n".join("- %s [%s · %s] %s" % (rows[i]["display_id"] or rows[i]["page_id"][:8], rows[i]["status"],
+    return "\n".join("- %s [%s · %s] %s" % (("D-" + rows[i]["display_id"]) if rows[i]["display_id"] else "P-" + rows[i]["page_id"].replace("-", "")[-8:], rows[i]["status"],
                                             rows[i]["axis"], rows[i]["title"]) for _, i in rank)
 
 
@@ -159,7 +159,8 @@ def hints_for(con, seg, idmap):
 def extract_segment(con, c, seg):
     """구간 하나 추출. 성공이면 후보 수, 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로."""
     body, idmap = render(con, seg)
-    prompt = PROMPT.format(axes=" / ".join(c["axes"] + ["미정"]), related=related_rows(con, body),
+    hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
+    prompt = PROMPT.format(axes=" / ".join(c["axes"] + ["미정"]), axis_hints=hints_ax, related=related_rows(con, body),
                            session=seg["session_id"], body=body, hints=hints_for(con, seg, idmap))
     with tx(con):
         con.execute("UPDATE segments SET status='추출 중', attempts=attempts+1, updated_at=? WHERE id=?", (now_iso(), seg["id"]))
@@ -192,6 +193,10 @@ def extract_segment(con, c, seg):
                                                              "speaker", "decider", "certainty", "axis")}
             if not exact:
                 data["_quote_mismatch"] = True
+            import re as _re
+            rm = _re.search(r"\bm(\d+)\b", it.get("related") or "")
+            if rm and idmap.get("m" + rm.group(1)):
+                data["_related_uuid"] = idmap["m" + rm.group(1)]["uuid"]
             if it.get("axis") not in c["axes"]:
                 data["_axis_raw"] = it.get("axis")
             con.execute("""INSERT OR IGNORE INTO candidates(seg_id,req_key,kind,quote,src_uuid,src_start,src_end,proposal_uuid,

@@ -19,6 +19,7 @@ SINCE = "2026-10-01T00:00:00Z"
 
 def mk_cfg(tmp):
     c = json.loads(json.dumps(DEFAULTS))
+    c["require_subscription"] = False
     c.update({"db": os.path.join(tmp, "rec.db"), "lock": os.path.join(tmp, "rec.lock"), "log": os.path.join(tmp, "rec.log"),
               "projects_glob": os.path.join(tmp, "projects", "*", "*.jsonl"),
               "allowlist": os.path.join(tmp, "allow.txt"), "allowlist_append": True,
@@ -102,6 +103,22 @@ class TParse(Base):
         write_tr(self.tmp, "c.jsonl", [line("z2", "user", "임시")], proj="-private-var-folders-x")
         n, _ = self.collect_all()
         self.assertEqual(n, 0)
+
+    def test_crash_before_checkpoint_rolls_back(self):
+        p = write_tr(self.tmp, "a.jsonl", [line("u1", "user", "하나"), line("u2", "user", "둘")])
+        calls = []
+
+        def boom(con, m):
+            calls.append(m["uuid"])
+            if len(calls) == 2:
+                raise RuntimeError("처리 지점 저장 전 중단")
+        with mock.patch.object(collect, "link_captures", boom):
+            with self.assertRaises(RuntimeError):
+                collect.collect(self.con, self.c, SINCE)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 0)
+        self.assertIsNone(self.con.execute("SELECT offset FROM files WHERE path=?", (p,)).fetchone())
+        n, _ = self.collect_all()
+        self.assertEqual(n, 2)  # 누락 0
 
     def test_parse_error_counted(self):
         write_tr(self.tmp, "a.jsonl", ["{not json\n", line("u1", "user", "정상")])
@@ -189,13 +206,21 @@ class TCheck(unittest.TestCase):
         self.assertIn("시크릿", props["원문 생략 사유"])
         self.assertIn("원문 위치", content)
 
+    def test_secret_in_source_even_if_quote_skips_it(self):
+        key = "ghp_" + "b" * 36
+        ok, props, content, flags, miss = check.check_payload(
+            "decision", {"제목": "키 사용", "근거": "x"}, "> 키는", "loc", source_text="키는 %s 이거 써" % key)
+        self.assertTrue(ok)
+        self.assertEqual(flags["secret"], ["github-pat"])
+        self.assertIn("원문 생략(시크릿", content)
+
     def test_word_summary(self):
         ok, props, content, flags, miss = check.check_payload(
             "decision", {"제목": "코덱스 검토 반영", "근거": "x"}, "Codex 가 말했다.", "loc")
         self.assertTrue(ok)
         self.assertTrue(flags["word"])
         self.assertNotRegex(json.dumps(props, ensure_ascii=False) + content, "(?i)codex|코덱스")
-        self.assertIn("(요약)", props["제목"])
+        self.assertTrue(props["제목"].endswith("(요약)"))
         self.assertIn("단어", props["원문 생략 사유"])
 
     def test_required(self):
@@ -454,6 +479,23 @@ class TWorker(Base):
             self.assertEqual(worker.run(self.c), {"skip": "이미 실행 중"})
         finally:
             os.close(fd)
+
+    def test_no_subscription_no_calls(self):
+        self.c["require_subscription"] = True
+        write_tr(self.tmp, "a.jsonl", [line("u1", "user", "새 대화 " * 400)])
+        os.utime(os.path.join(self.tmp, "projects", "-Users-x-proj", "a.jsonl"), (time.time() - 3600,) * 2)
+        with mock.patch("brain.record.claude.auth_method", return_value="api_key"), \
+                mock.patch.object(extract, "run_extract", side_effect=AssertionError("호출하면 안 됨")):
+            r = worker.run(self.c, no_sync=True)
+        self.assertEqual(r["auth"], "api_key")
+        self.assertEqual(self.con.execute("SELECT err_kind FROM worker_state WHERE stage='작업자'").fetchone()[0], "인증")
+
+    def test_interrupted_run_is_visible(self):
+        from brain.record.db import meta_set, connect as cn
+        meta_set(self.con, "run_open", "999 2026-10-12T00:00:00Z")
+        worker.run(self.c, no_sync=True, send=False)
+        r = dict(self.con.execute("SELECT * FROM worker_state WHERE stage='작업자'").fetchone())
+        self.assertEqual(r["err_kind"], "중단")
 
     def test_daily_cap_backlog(self):
         self.c["daily_extract_cap"] = 1

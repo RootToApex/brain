@@ -45,6 +45,10 @@ def run(c=None, no_sync=False, extract=True, send=True):
     res = {"cost": 0.0}
     cost_box = []
     try:
+        prev = meta_get(con, "run_open")
+        if prev:  # 직전 실행이 끝 표시 없이 멈췄다(강제 종료·잠자기 중 종료 등)
+            stage_err(con, "작업자", "중단", "직전 실행 %s 이 끝나지 않음" % prev)
+        meta_set(con, "run_open", "%d %s" % (os.getpid(), now_iso()))
         since = meta_get(con, "since") or c.get("since")
         if not since:
             since = now_iso()
@@ -70,6 +74,17 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 stage_ok(con, "수집", "새 메시지 %d · 새 구간 %d" % (n, made))
         except Exception as e:
             stage_err(con, "수집", "작업자", e)
+        # 모델을 부를 일이 있을 때만 인증 확인 — 구독(claude.ai)이 아니면 모델 호출 0(API 과금 경로 차단)
+        need = con.execute("SELECT (SELECT COUNT(*) FROM segments WHERE status IN ('대기','실패','추출 중')) + "
+                           "(SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄'))").fetchone()[0]
+        if need and c.get("require_subscription", True):
+            from .claude import auth_method
+            am = auth_method()
+            res["auth"] = am
+            if am != "claude.ai":
+                prev = prev or "인증"
+                stage_err(con, "작업자", "인증", "authMethod=%s — 모델 호출 안 함" % am)
+                extract = send = False
         # 추출
         if extract:
             from .extract import extract_segment
@@ -110,9 +125,10 @@ def run(c=None, no_sync=False, extract=True, send=True):
             stage_err(con, "행", "작업자", e)
         # 전송
         if send:
-            from .send import mark_stale_sent, resolve_uncertain, send_creates, send_updates
+            from .send import mark_stale_sent, resolve_uncertain, retry_failed, send_creates, send_updates
             try:
                 mark_stale_sent(con, c)
+                retry_failed(con, c)
                 res["uncertain"] = resolve_uncertain(con, c, cost_box)
                 stage_ok(con, "결과 미확인", str(res["uncertain"]))
             except Exception as e:
@@ -136,9 +152,12 @@ def run(c=None, no_sync=False, extract=True, send=True):
             except Exception as e:
                 stage_err(con, "결정 사본", "노션", e)
             try:
-                from .github import sync_github
                 from .send import sync_todos
                 sync_todos(con, c, cost_box)
+            except Exception as e:  # 할 일 사본을 못 읽어도 있는 사본으로 GitHub 는 본다
+                stage_err(con, "결정 사본", "노션", "할 일 사본: %s" % e)
+            try:
+                from .github import sync_github
                 res["github"] = sync_github(con, c)
                 if res["github"]["실패"]:
                     stage_err(con, "GitHub", "GitHub", "조회 실패 %d" % res["github"]["실패"])
@@ -152,6 +171,9 @@ def run(c=None, no_sync=False, extract=True, send=True):
         res["model_calls"] = len(cost_box) + res.get("extract_failed", 0)
         res["sec"] = round(time.time() - t0, 1)
         meta_set(con, "last_run", now_iso())
+        con.execute("DELETE FROM meta WHERE k='run_open'")
+        if not prev:
+            stage_ok(con, "작업자", "정상 종료")
         log(c, "worker %s" % res)
         return res
     finally:

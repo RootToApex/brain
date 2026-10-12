@@ -125,16 +125,17 @@ def _summarize_word(text):
     out = []
     for sent in re.split(r"(?<=[.!?。\n])", text):
         if WORD_RX.search(sent):
-            out.append("(요약) " + WORD_RX.sub("외부 검토", sent).strip())
+            out.append(WORD_RX.sub("외부 검토", sent).rstrip() + " (요약)" + ("\n" if sent.endswith("\n") else ""))
         else:
             out.append(sent)
     return "".join(out)
 
 
-def scrub(props, content, location):
-    """(props, content, flags) — 시크릿·단어 처리 후. flags = {'secret': [...], 'word': bool}."""
+def scrub(props, content, location, source_text=None):
+    """(props, content, flags) — 시크릿·단어 처리 후. flags = {'secret': [...], 'word': bool}.
+    source_text: 원문 메시지 전체. 인용이 키를 빼먹었어도 원문에 시크릿이 있으면 원문 생략(시크릿)으로 본다."""
     flags = {"secret": [], "word": False}
-    texts = [v for k, v in props.items() if isinstance(v, str) and k not in TEXT_PROPS_SKIP] + [content or ""]
+    texts = [v for k, v in props.items() if isinstance(v, str) and k not in TEXT_PROPS_SKIP] + [content or "", source_text or ""]
     sec = sorted({n for t in texts for n in find_secrets(t)})
     if sec:
         flags["secret"] = sec
@@ -162,10 +163,10 @@ def scrub(props, content, location):
     return props, content, flags
 
 
-def check_payload(db, props, content, location, op="create"):
+def check_payload(db, props, content, location, op="create", source_text=None):
     """쓰기 직전 검사. 반환 (ok, props, content, flags, missing)."""
     props = dict(props)
-    props, content, flags = scrub(props, content, location)
+    props, content, flags = scrub(props, content, location, source_text)
     miss = missing_fields(db, props, op)
     # 내부 표시는 내보내지 않는다
     props = {k: v for k, v in props.items() if not k.startswith("_")}

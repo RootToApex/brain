@@ -13,7 +13,7 @@ DEFAULTS = {
     "lock": "~/.local/state/brain/record.lock",
     "log": "~/.local/state/brain/record.log",
     "projects_glob": "~/.claude/projects/*/*.jsonl",   # 서브에이전트(<세션>/subagents/*.jsonl)는 이 glob 에 안 걸린다
-    "exclude_project_regex": "^-private-",             # 임시 폴더에서 돈 claude -p(기존 brain 호출 등)
+    "exclude_project_regex": "^-private-|brain-claude-cwd$",           # 임시 폴더에서 돈 claude -p(기존 brain 호출 등)
     "since": None,                                     # 수집 시작 기준 시각(전역 하나, ISO). 없으면 첫 실행 시각으로 정함
     "segment_chars": 24000,
     "overlap_chars": 1500,                             # 겹침 = 맥락 전용
@@ -28,6 +28,7 @@ DEFAULTS = {
     "uncertain_wait_sec": 20,
     "sent_stale_sec": 900,                             # '보냄' 이 이보다 오래면 결과 미확인
     "axes": ["전역", "ACME"],
+    "axis_hints": {"ACME": "예시 제품 ACME(화면·API·배포)", "전역": "모든 프로젝트·세션 공통 작업 규칙(커밋·훅·보고 방식 등)"},
     "title_prefix": "",                                # 시험 때 "[시험] "
     "test_only_prefix": "",                            # 비어 있지 않으면 이 접두어로 시작하는 행만 갱신(시험용)
     "allowlist": "~/.claude/hooks/notion-allow-permanent.txt",
@@ -36,7 +37,9 @@ DEFAULTS = {
         "decision_ds": "00000000-0000-4000-8000-0000000000a1",
         "todo_ds": "00000000-0000-4000-8000-0000000000c1",
         "knowledge_ds": "00000000-0000-4000-8000-0000000000b1",
-        "decision_view": "view://00000000-0000-4000-8000-0000000000a2",
+        "decision_view": "view://00000000-0000-4000-8000-0000000000a2",   # 각 DB 기본 보기(필터 없음)
+        "todo_view": "view://00000000-0000-4000-8000-0000000000c2",
+        "knowledge_view": "view://00000000-0000-4000-8000-0000000000b2",
     },
     "sync_every_hours": 24,                            # 결정 사본·GitHub 사본 갱신 주기(새 대화와 무관한 유일한 호출)
     "approval_signals": os.path.join(ROOT, "ops", "approval-signals.txt"),

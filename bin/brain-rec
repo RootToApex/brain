@@ -1,0 +1,3 @@
+#!/bin/sh
+cd /Users/dev/Developer/projects/brain || exit 1
+PYTHONPATH=/Users/dev/Developer/projects/brain exec /usr/bin/python3 -m brain.record "$@"

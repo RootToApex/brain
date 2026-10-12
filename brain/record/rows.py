@@ -74,7 +74,7 @@ def build_props(c, cand, data, paths, source="정산"):
     """후보 하나 → (db, props). 상태도 여기서 판정한다."""
     kind = cand["kind"]
     db = DB_OF[kind]
-    title = (c.get("title_prefix") or "") + (data.get("title") or cand.get("quote", "")[:60]).strip()
+    title = (c.get("title_prefix") or "") + _strip_prefix(c, data.get("title") or cand.get("quote", "")[:60])
     p = {"제목": title[:200], "근거": evidence(cand), "축": cand.get("axis") or "미정",
          "출처": source, "기록 키": cand["req_key"]}
     if p["축"] == "미정":
@@ -122,8 +122,13 @@ def find_target(con, related):
     """번복·철회 대상: 표시 ID(D-12 / 12) 또는 제목 일치 하나일 때만."""
     if not related:
         return None
-    m = re.search(r"(?:D-?)?(\d+)", related)
     rows = _copy_rows(con, "decision")
+    pm = re.search(r"P-([0-9a-f]{8})", related)
+    if pm:
+        hit = [r for r in rows if r["page_id"].replace("-", "").endswith(pm.group(1))]
+        if len(hit) == 1:
+            return hit[0]
+    m = re.search(r"D-*(\d+)", related) or re.fullmatch(r"\s*(\d+)\s*", related)
     if m:
         hit = [r for r in rows if (r.get("display_id") or "").lstrip("D-") == m.group(1)]
         if len(hit) == 1:
@@ -132,26 +137,51 @@ def find_target(con, related):
     return hit[0] if len(hit) == 1 else None
 
 
-def similar(con, db, text, thr=0.6):
+def local_target(con, uuid, related):
+    """같은 대화 앞 결정(아직 노션에 없을 수 있음) → 대기열 참조 '@q:<요청 키>'. 여럿이면 제목이 가장 닮은 것."""
+    cands = [dict(r) for r in con.execute(
+        "SELECT * FROM candidates WHERE src_uuid=? AND kind IN ('결정','번복') AND status='행됨'", (uuid,))]
+    if not cands:
+        return None
+    tg = trigrams(related)
+    best = max(cands, key=lambda x: jaccard(tg, trigrams(json.loads(x["data"] or "{}").get("title", ""))))
+    q = con.execute("SELECT notion_id, status FROM queue WHERE req_key=?", (best["req_key"],)).fetchone()
+    if not q:
+        return None
+    pid = q["notion_id"] if q["status"] == "완료" else "@q:" + best["req_key"]
+    return {"page_id": pid, "status": "유효", "display_id": None, "title": json.loads(best["data"] or "{}").get("title")}
+
+
+def _strip_prefix(c, t):
+    pre = (c.get("title_prefix") or "").strip()
+    t = (t or "").strip()
+    return t[len(pre):].strip() if pre and t.startswith(pre) else t
+
+
+def similar(con, db, text, thr=0.6, title=None, c=None):
+    """제목끼리·제목+내용끼리 trigram Jaccard 중 큰 값."""
     tg = trigrams(text)
+    tt = trigrams(title or "")
     best = (0, None)
     for r in _copy_rows(con, db):
         p = json.loads(r["props"] or "{}")
         s = jaccard(tg, trigrams("%s %s" % (r["title"], p.get("내용", "") or p.get("다음 행동", ""))))
+        if title:
+            s = max(s, jaccard(tt, trigrams(_strip_prefix(c or {}, r["title"]))))
         if s > best[0]:
             best = (s, r)
     return best[1] if best[0] >= thr else None
 
 
-def enqueue(con, c, key, op, db, target, props, content, cand_id, location_s, allowed_ids):
+def enqueue(con, c, key, op, db, target, props, content, cand_id, location_s, allowed_ids, source_text=None):
     """쓰기 직전 검사 → 대기열. 반환 상태."""
     from .check import allowed
-    ok, props, content, flags, miss = check_payload(db, props, content, location_s, op)
+    ok, props, content, flags, miss = check_payload(db, props, content, location_s, op, source_text)
     status = "대기"
     err = None
     if not ok:
         status, err = "검사 거부", "필수 칸 없음: " + ", ".join(miss)
-    elif not allowed(target, allowed_ids):
+    elif not target.startswith("@q:") and not allowed(target, allowed_ids):  # @q: 는 보낼 때 검사
         status, err = "대상 거부", "허용 목록 밖: %s" % target
     payload = {"props": props, "content": content}
     cur = con.execute("""INSERT OR IGNORE INTO queue(req_key,op,db,target,payload,status,last_error,cand_id,flags,created_at,updated_at)
@@ -242,8 +272,10 @@ def plan_rows(con, c, allowed_ids):
                 con.execute("UPDATE candidates SET status='질문 기록' WHERE id=?", (cand["id"],))
                 continue
             # 같은 원문 위치·같은 종류가 이미 행이 됐으면 하나로 묶는다
-            dup = con.execute("""SELECT * FROM candidates WHERE id<>? AND src_uuid=? AND kind=? AND status='행됨'
-              AND src_start<? AND src_end>?""", (cand["id"], cand["src_uuid"], cand["kind"], cand["src_end"] or 0, cand["src_start"] or 0)).fetchone()
+            # 단, 같은 경로(정산끼리)에서 나온 것은 한 메시지 안 여러 결정이므로 묶지 않는다
+            dups = con.execute("""SELECT * FROM candidates WHERE id<>? AND src_uuid=? AND kind=? AND status='행됨'
+              AND src_start<? AND src_end>?""", (cand["id"], cand["src_uuid"], cand["kind"], cand["src_end"] or 0, cand["src_start"] or 0)).fetchall()
+            dup = next((d for d in dups if set(json.loads(d["paths"] or "[]")) != set(paths)), None)
             if dup:
                 dp = json.loads(dup["paths"] or "[]")
                 for x in paths:
@@ -258,16 +290,18 @@ def plan_rows(con, c, allowed_ids):
             db, props = build_props(c, cand, data, paths, source)
             if data.get("_capture_only"):
                 review(props, "%s 포착, 정산 미추출 — 원문 대조 필요" % paths[0])
-            sim = similar(con, db, "%s %s" % (data.get("title", ""), data.get("content", "")))
+            sim = similar(con, db, "%s %s" % (data.get("title", ""), data.get("content", "")), title=data.get("title"), c=c)
             same = sim and json.loads(sim["props"] or "{}").get("내용", "") == data.get("content")
             if same:
                 con.execute("UPDATE candidates SET status='같은 행 있음', note=? WHERE id=?", (sim["page_id"], cand["id"]))
                 continue
             if sim:
                 review(props, "중복 의심: %s" % (sim.get("display_id") or sim["page_id"]))
-            target = None
+            target, new_state = None, None
             if cand["kind"] in ("번복", "철회"):
                 target = find_target(con, data.get("related"))
+                if not target and data.get("_related_uuid"):
+                    target = local_target(con, data["_related_uuid"], data.get("related") or "")
                 if not target:
                     review(props, "번복·철회 대상 모호(%s)" % (data.get("related") or "-"))
                 elif target["status"] in ("대체됨", "철회됨"):
@@ -276,9 +310,19 @@ def plan_rows(con, c, allowed_ids):
                 else:
                     props["대체한 결정"] = [target["page_id"]]
             content = body_md(con, cand, paths)
-            st = enqueue(con, c, cand["req_key"], "create", db, ds_of(c, db), props, content, cand["id"], loc, allowed_ids)
+            src = con.execute("SELECT text FROM messages WHERE uuid=?", (cand["src_uuid"],)).fetchone() if cand["src_uuid"] else None
+            st = enqueue(con, c, cand["req_key"], "create", db, ds_of(c, db), props, content, cand["id"], loc, allowed_ids,
+                         (src["text"] if src else "") + "\n" + (cand.get("proposal_quote") or ""))
             if target and st == "대기" and props.get("상태") == "유효":
                 new_state = "철회됨" if cand["kind"] == "철회" else ("일부 대체" if data.get("partial") else "대체됨")
+                if new_state == "일부 대체" and not (data.get("remaining_scope") or "").strip():
+                    # 남은 범위 없이 옛 행을 '일부 대체'로 못 바꾼다 — 새 행만 쓰고 검토로
+                    q = con.execute("SELECT payload FROM queue WHERE req_key=?", (cand["req_key"],)).fetchone()
+                    pl = json.loads(q["payload"])
+                    review(pl["props"], "일부 대체인데 남은 범위 없음 — 옛 행 상태 안 바꿈")
+                    con.execute("UPDATE queue SET payload=? WHERE req_key=?", (json.dumps(pl, ensure_ascii=False), cand["req_key"]))
+                    new_state = None
+            if target and st == "대기" and props.get("상태") == "유효" and new_state:
                 up = {"상태": new_state}
                 if new_state == "일부 대체":
                     up["남은 범위"] = data.get("remaining_scope", "")

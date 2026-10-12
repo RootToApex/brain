@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.dev.brain-record</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-m</string>
+    <string>brain.record</string>
+    <string>worker</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/dev/Developer/projects/brain</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/dev/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/dev</string>
+    <key>PYTHONPATH</key>
+    <string>/Users/dev/Developer/projects/brain</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>1800</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/dev/.local/state/brain/launchd-record.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/dev/.local/state/brain/launchd-record.log</string>
+</dict>
+</plist>
