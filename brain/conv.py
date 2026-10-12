@@ -24,6 +24,7 @@ from .text import tokenize
 
 CONV_DIR = os.path.join(DATA, "conv")
 PIECE_CHARS = 2000  # 임베딩 입력 상한(config embed.max_chars)과 같은 크기로 자른다 — 조각 수 = 임베딩 호출 단위
+CTX_CHARS = 400     # 오너 메시지 첫 조각의 임베딩에 붙이는 '바로 앞 허브 응답' 끝부분(짧은 승인·지시가 무엇에 대한 것인지)
 
 
 def _rec_cfg():
@@ -59,6 +60,7 @@ def iter_messages(files, since_iso=None):
         except OSError:
             continue
         with f:
+            prev_hub = ""
             for no, ln in enumerate(f, 1):
                 if not ln.strip():
                     continue
@@ -67,7 +69,12 @@ def iter_messages(files, since_iso=None):
                 except (ValueError, ParseError):
                     stats["parse_errors"] += 1
                     continue
-                if not m or m["uuid"] in seen:
+                if not m:
+                    continue
+                if m["role"] == "assistant":
+                    prev_hub = m["text"]
+                m["prev_hub"] = prev_hub if m["role"] == "user" else ""
+                if m["uuid"] in seen:
                     continue
                 if since_iso and m["ts"] and m["ts"] < since_iso:
                     continue
@@ -88,7 +95,7 @@ def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts))
 
 
-def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS):
+def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_chars=CTX_CHARS):
     """조각 목록 + BM25 역색인. days=None 이면 남아 있는 대화 전부."""
     out_dir = out_dir or CONV_DIR
     now = now or time.time()
@@ -100,8 +107,11 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS):
     for m in iter_messages(files, since_iso):
         n_msgs += 1
         for a, b in split_pieces(m["text"], size):
-            pieces.append({"uuid": m["uuid"], "session_id": m["session_id"], "file": m["file"], "line": m["line"],
-                           "ts": m["ts"], "role": m["role"], "start": a, "end": b, "text": m["text"][a:b]})
+            pc = {"uuid": m["uuid"], "session_id": m["session_id"], "file": m["file"], "line": m["line"],
+                  "ts": m["ts"], "role": m["role"], "start": a, "end": b, "text": m["text"][a:b]}
+            if m["role"] == "user" and a == 0 and ctx_chars and m.get("prev_hub"):
+                pc["ctx"] = m["prev_hub"][-ctx_chars:]
+            pieces.append(pc)
     perr = getattr(iter_messages, "stats", {}).get("parse_errors", 0)
     # 역색인: 용어 → [(조각, tf)]
     post, dl = {}, []
@@ -112,7 +122,7 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS):
             post.setdefault(w, []).append((i, n))
     os.makedirs(out_dir, exist_ok=True)
     meta = {"built_at": _iso(time.time()) + "Z", "days": days, "since": since_iso, "files": len(files),
-            "messages": n_msgs, "pieces": len(pieces), "piece_chars": size, "parse_errors": perr,
+            "messages": n_msgs, "pieces": len(pieces), "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr,
             "sec": round(time.time() - t0, 1)}
     _atomic(os.path.join(out_dir, "pieces.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pieces))
     tmp = os.path.join(out_dir, "bm25.pkl.tmp.%d" % os.getpid())
@@ -164,7 +174,10 @@ class Corpus:
 
 
 def piece_embed_text(pc, cfg=None):
+    """임베딩 입력. 오너 메시지 첫 조각은 '허브(앞 응답 끝): … / 오너: …' — 짧은 승인('해')도 무엇에 대한 것인지 담기게."""
     mx = (cfg or {}).get("embed", {}).get("max_chars", PIECE_CHARS)
+    if pc.get("ctx"):
+        return ("허브: %s\n오너: %s" % (pc["ctx"], pc["text"]))[:mx]
     return pc["text"][:mx]
 
 
@@ -179,10 +192,9 @@ def embed_sync(corpus=None, cfg=None, log=None, embed_fn=None):
     cfg = cfg or load_config()
     corpus = corpus or Corpus()
     vp, mp = corpus.vec_paths()
-    chunks = [{"path": pc["uuid"], "start": pc["start"], "end": pc["end"], "heading": "", "text": pc["text"]}
+    chunks = [{"path": pc["uuid"], "start": pc["start"], "end": pc["end"], "heading": "", "text": piece_embed_text(pc, cfg)}
               for pc in corpus.pieces]
-    return sync(chunks, cfg, embed_fn=embed_fn, vec_path=vp, meta_path=mp, log=log,
-                text_fn=lambda c: c["text"][:cfg.get("embed", {}).get("max_chars", PIECE_CHARS)])
+    return sync(chunks, cfg, embed_fn=embed_fn, vec_path=vp, meta_path=mp, log=log, text_fn=lambda c: c["text"])
 
 
 def estimate(corpus=None, rate=5.0):

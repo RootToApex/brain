@@ -20,7 +20,7 @@ def summary_lines(con, c, short=False):
     L = []
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
-        return ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"]
+        return ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c)
     parts = []
     for s in STAGES:
         r = st.get(s)
@@ -82,12 +82,11 @@ def retro_progress(con, c, now=None):
         elif row["updated_at"] and _age_days(row["updated_at"]) is not None and _age_days(row["updated_at"]) < 7:
             done7 += 1
     cap_rate = r["weekly_cap_pct"] / r["per_segment_w_pct"] if r["per_segment_w_pct"] else 0
-    per_week = done7 or cap_rate
-    basis = "지난 7일 실적" if done7 else "주간 상한 %.0f%%p ÷ 구간당 %.2f%%p" % (r["weekly_cap_pct"], r["per_segment_w_pct"])
     eta = None
-    if left and per_week:
-        eta = (datetime.date.today() + datetime.timedelta(days=7.0 * left / per_week)).isoformat()
-    return {"left": left, "per_week": round(per_week), "basis": basis, "eta": eta}
+    if left and cap_rate:  # 처리량은 주간 소급 상한이 정한다(밤 6시간 × 30분 회차면 상한보다 많이 돌 수 있음)
+        eta = (datetime.date.today() + datetime.timedelta(days=7.0 * left / cap_rate)).isoformat()
+    return {"left": left, "per_week": round(cap_rate), "done7": done7,
+            "basis": "주간 상한 %.0f%%p ÷ 구간당 %.2f%%p" % (r["weekly_cap_pct"], r["per_segment_w_pct"]), "eta": eta}
 
 
 def usage_lines(con, c):
@@ -102,6 +101,6 @@ def usage_lines(con, c):
             w["retro"]["used"], r["weekly_cap_pct"])]
     p = retro_progress(con, c)
     if p:
-        L.append("소급: 남은 구간 %d · 주당 %d구간(%s) · 예상 완료 %s · 밤 %02d~%02d시만" % (
-            p["left"], p["per_week"], p["basis"], p["eta"] or "-", r["hours"][0], r["hours"][1]))
+        L.append("소급: 남은 구간 %d · 주당 최대 %d구간(%s) · 지난 7일 처리 %d · 예상 완료 %s · 밤 %02d~%02d시만" % (
+            p["left"], p["per_week"], p["basis"], p["done7"], p["eta"] or "-", r["hours"][0], r["hours"][1]))
     return L
