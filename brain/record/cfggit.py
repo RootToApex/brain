@@ -27,6 +27,8 @@ GITIGNORE = """# brain-record: ~/.claude 설정 추적. 허용 목록 방식 —
 /hooks/**/*.bak*
 /hooks/notion-allow-permanent.txt
 /skills/_bak-*/
+# claude.ai 동기화 스킬의 진행 표시 파일(자동으로 자주 바뀜 — 설정 변경 아님)
+/skills/synced/**/.last-*
 *.bak*
 .DS_Store
 # 시크릿류
