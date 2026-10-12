@@ -28,6 +28,7 @@ def mk_cfg(tmp):
     c["config_git"] = dict(c["config_git"], dir=os.path.join(tmp, "dotclaude"))
     c["policy"] = {"enabled": False, "path": os.path.join(tmp, "POLICY.md")}  # 실제 POLICY.md·노션을 건드리지 않게
     c["backup"] = {"dir": os.path.join(tmp, "backup"), "keep": {}}
+    c["budget"] = {"enabled": False}  # 실제 사용량 파일에 시험 결과가 흔들리지 않게(예산 시험은 따로)
     with open(c["allowlist"], "w") as f:
         f.write("# test\n%s # 결정\n%s # 할 일\n%s # 지식\n" % (c["notion"]["decision_ds"], c["notion"]["todo_ds"], c["notion"]["knowledge_ds"]))
     return c
@@ -530,6 +531,7 @@ class TWorker(Base):
         self.assertEqual(r["err_kind"], "중단")
 
     def test_daily_cap_backlog(self):
+        self.c["cap_mode"] = "segments"
         self.c["daily_extract_cap"] = 1
         write_tr(self.tmp, "a.jsonl", [line("u%d" % i, "user", "말 %d " % i * 100) for i in range(4)])
         p = os.path.join(self.tmp, "projects", "-Users-x-proj", "a.jsonl")

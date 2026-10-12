@@ -17,12 +17,19 @@ DEFAULTS = {
     "since": None,                                     # 수집 시작 기준 시각(전역 하나, ISO). 없으면 첫 실행 시각으로 정함
     "segment_chars": 24000,
     "overlap_chars": 1500,                             # 겹침 = 맥락 전용
-    "daily_extract_cap": 48,                           # 하루 추출 호출 상한(초과분은 밀린 분량)
+    "daily_extract_cap": 48,                           # cap_mode=segments 일 때만: 하루 추출 호출 상한(초과분은 밀린 분량)
+    "cap_mode": "budget",                              # budget = 사용량 예산(usage.py, 5시간·주간 %)으로 / segments = 호출 수로
+    "budget": {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "max_age_min": 30, "retro_hours": [1, 7],
+               "probe_when_stale": False},
     "daily_update_cap": 60,                            # 하루 노션 갱신(GitHub 사본·번복 옛 행) 상한
     "max_attempts": 5,
     "retry_sec": 600,
     "run_max_sec": 1500,                               # 한 번 실행 최대 시간
-    "extract_model": "sonnet",
+    "extract_model": "haiku",                          # slim 에서는 haiku·sonnet 의 놓침이 같아 사용량이 적은 haiku
+    "extract_mode": "slim",                            # slim = 오너 발화 중심 조각 + 트러블슈팅 따로 / full = 구간 전체, 모든 종류
+    "slim_hub_chars": 1500,                            # 오너 말 앞 허브 응답에서 넣는 끝부분 길이
+    "ts_path": True,
+    "ts_max_chars": 6000,
     "notion_model": "haiku",
     "claude_timeout_sec": 600,
     "notion_batch": 20,

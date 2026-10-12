@@ -1,5 +1,11 @@
 """새 추출 계약. brain audit 와 별개.
 
+추출 다이어트(사용량 줄이기): 기본 mode='slim'
+- 결정·할 일: 구간 전체 대신 '오너 발화 중심 조각'(오너 메시지 + 바로 앞 허브 응답 꼬리 + 직전 미해결)만 넣는다.
+  오너 메시지가 없는 구간은 모델을 부르지 않는다(허브 혼자 낸 제안·조사·질문은 뽑지 않음).
+- 트러블슈팅: 허브 응답에 '문제' 신호와 '원인·해결' 신호가 함께 있는 구간만 따로 한 번(증상+원인 없는 항목은 버림).
+- mode='full' 은 구간 전체에서 모든 종류를 뽑는다.
+
 - 생략 없음(긴 메시지는 collect 에서 나눔). 겹침은 맥락 전용(c 번호) — 항목 귀속 금지.
 - 개수 상한 없음. 번복·철회도 항목. UUID·범위 보존. 직전 미해결 맥락 입력. --json-schema.
 - 실패(모델·스키마·파싱·잘림·맥락 귀속)는 '실패'(0건 아님). 처리 지점 그대로.
@@ -72,6 +78,110 @@ PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없�
 대화 ({session}):
 {body}
 """
+
+
+SLIM_KINDS = ["결정", "번복", "철회", "할 일", "미결 논의"]
+SCHEMA_SLIM = json.loads(json.dumps(SCHEMA))
+SCHEMA_SLIM["properties"]["items"]["items"]["properties"]["kind"]["enum"] = SLIM_KINDS
+SCHEMA_TS = json.loads(json.dumps(SCHEMA))
+SCHEMA_TS["properties"]["items"]["items"]["properties"]["kind"]["enum"] = ["지식"]
+SCHEMA_TS["properties"]["items"]["items"]["required"] = SCHEMA["properties"]["items"]["items"]["required"] + ["symptom", "cause", "fix"]
+
+PROMPT_SLIM = """너는 대화에서 '오너가 정한 것·시킨 것·남긴 논의'만 빠짐없이 뽑는 추출기다.
+
+입력은 오너 발화 중심 조각이다: [m..·오너] 는 오너 메시지(본문), [m..·허브 직전 응답] 은 그 오너 말 바로 앞 허브 응답의 끝부분(승인 대상 제안을 이해하는 용도), [u..] 는 직전 미해결 제안(맥락 전용).
+계약
+1. 항목의 msg 는 오너 메시지 번호. 허브 응답 번호는 proposal_msg 로만 쓴다. 허브가 혼자 낸 제안·조사·질문은 뽑지 않는다.
+2. kind: 결정 / 번복(이전 결정을 바꿈, related·content 에 무엇을) / 철회(withdraw_reason) / 할 일(오너가 시킨 일) / 미결 논의(오너가 낀 논의 중 정하지 못한 것).
+3. certainty: 승인 = 오너 확정·지시('해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 반박하며 '그건 이렇게 둔다/안 한다'로 정리한 것도 승인) / 소감 = 느낌 / 미응답 = 오너가 물었는데 답 없음.
+4. 같은 메시지에 결정이 여럿이면 각각. 개수 상한 없음. 단순 잡담·진행 확인('어디까지 했어')은 뽑지 않는다.
+5. speaker 는 오너(남의 지시를 붙여 넣은 인용이면 '타인 인용'). decider 는 실제로 정한 사람.
+6. quote 는 오너 메시지에서 글자 그대로. 승인이면 proposal_msg·proposal_quote 에 승인 대상 제안을 그대로(짧게 핵심 문장).
+7. axis 는 {axes} 중 하나, 모르면 '미정', 모든 축 공통 규칙이면 '전역'. 축 설명: {axis_hints}
+8. 이미 있는 결정(아래 목록)을 바꾸는 말이면 번복/철회, related 에 그 표시 ID.
+9. 끝에 오너가 아직 답하지 않은 허브 제안이 있으면 unresolved 로.{hints}
+
+관련 기존 결정(로컬 원본):
+{related}
+
+조각 ({session}):
+{body}
+"""
+
+PROMPT_TS = """너는 대화에서 '문제 해결 경위(트러블슈팅)'만 뽑는다. 증상(무엇이 안 됐나)·원인(왜)·해결법(어떻게 고쳤나)이
+모두 드러난 경우만 항목으로. 원인을 모르거나 추측뿐이면 뽑지 않는다. kind=지식, knowledge_type=트러블슈팅.
+msg 는 원인·해결이 적힌 메시지 번호. quote 는 그 메시지에서 그대로. speaker 는 그 메시지의 발화자.
+axis 는 {axes} 중 하나. unresolved 는 빈 목록.
+
+대화 ({session}):
+{body}
+"""
+
+# 트러블슈팅 신호(문제·원인·해결이 다 있는 응답만)
+TS_PROBLEM = r"(오류|에러|\berror\b|실패했|실패한|traceback|exception|버그|깨졌|멈췄|죽었)"
+TS_CAUSE = r"(원인은|원인이|원인:|\*\*원인|근본 원인)"
+TS_FIX = r"(고쳤|해결했|해결됨|수정했|바로잡았|고친 뒤|수정 후)"
+
+
+def _text(con, uuid, cache):
+    if uuid not in cache:
+        r = con.execute("SELECT text, role, ts FROM messages WHERE uuid=?", (uuid,)).fetchone()
+        cache[uuid] = (r["text"], r["role"], r["ts"]) if r else ("", "", "")
+    return cache[uuid]
+
+
+def render_slim(con, seg, hub_tail=1500):
+    """오너 메시지 + 바로 앞 허브 응답 꼬리만. → (본문, 번호→단위, 오너 메시지 수)."""
+    from .collect import LABEL
+    units = json.loads(seg["units"])
+    cache, idmap, lines = {}, {}, []
+    unres = con.execute("SELECT items FROM unresolved WHERE session_id=?", (seg["session_id"],)).fetchone()
+    for i, u in enumerate(json.loads(unres["items"]) if unres else [], 1):
+        k = "u%d" % i
+        idmap[k] = {"uuid": u.get("uuid"), "start": 0, "end": 0, "context": True}
+        lines.append("[%s · 미해결 · 맥락 전용] %s" % (k, u.get("text", "")[:hub_tail]))
+    n, owners = 0, 0
+    last_hub = None
+    for u in units:
+        if u["role"] == "assistant":
+            last_hub = u
+            continue
+        if u["role"] != "user":
+            continue
+        owners += 1
+        if last_hub is None:  # 구간 첫 오너 말 — 앞 구간의 마지막 허브 응답
+            r = con.execute("""SELECT uuid, ts, length(text) n FROM messages WHERE session_id=? AND role='assistant' AND ts<?
+                               ORDER BY ts DESC LIMIT 1""", (seg["session_id"], u["ts"])).fetchone()
+            if r:
+                last_hub = {"uuid": r["uuid"], "role": "assistant", "ts": r["ts"], "start": 0, "end": r["n"], "_ctx": True}
+        if last_hub is not None:
+            t = _text(con, last_hub["uuid"], cache)[0]
+            a = max(last_hub["start"], last_hub["end"] - hub_tail)
+            n += 1
+            k = "m%d" % n
+            idmap[k] = {"uuid": last_hub["uuid"], "role": "assistant", "ts": last_hub["ts"], "start": a,
+                        "end": last_hub["end"], "context": bool(last_hub.get("_ctx"))}
+            lines.append("[%s · 허브 직전 응답 · %s] …%s" % (k, (last_hub["ts"] or "")[:16], t[a:last_hub["end"]]))
+            last_hub = None
+        n += 1
+        k = "m%d" % n
+        idmap[k] = dict(u, context=False)
+        t = _text(con, u["uuid"], cache)[0][u["start"]:u["end"]]
+        lines.append("[%s · %s · %s] %s" % (k, LABEL.get("user"), (u["ts"] or "")[:16], t))
+    return "\n\n".join(lines), idmap, owners
+
+
+def ts_units(con, seg):
+    """트러블슈팅 신호가 있는 허브 응답(문제 + 원인 + 해결 신호가 한 응답에 다 있음)."""
+    import re as _re
+    cache, out = {}, []
+    for u in json.loads(seg["units"]):
+        if u["role"] not in ("assistant", "agent"):
+            continue
+        t = _text(con, u["uuid"], cache)[0][u["start"]:u["end"]]
+        if _re.search(TS_PROBLEM, t, _re.I) and _re.search(TS_CAUSE, t) and _re.search(TS_FIX, t):
+            out.append((u, t))
+    return out
 
 
 def render(con, seg):
@@ -156,21 +266,60 @@ def hints_for(con, seg, idmap):
     return ("\n11. " + "; ".join(hs)) if hs else ""
 
 
-def extract_segment(con, c, seg):
-    """구간 하나 추출. 성공이면 후보 수, 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로."""
-    body, idmap = render(con, seg)
+def extract_segment(con, c, seg, mode=None):
+    """구간 하나 추출. 성공이면 (후보 수, meta), 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로.
+    mode: slim(기본 — 오너 발화 중심 + 트러블슈팅 따로) / full(구간 전체, 모든 종류)."""
+    mode = mode or c.get("extract_mode", "slim")
     hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
-    prompt = PROMPT.format(axes=" / ".join(c["axes"] + ["미정"]), axis_hints=hints_ax, related=related_rows(con, body),
-                           session=seg["session_id"], body=body, hints=hints_for(con, seg, idmap))
+    axes = " / ".join(c["axes"] + ["미정"])
+    model = c["extract_model"]
+    if mode == "full":
+        body, idmap = render(con, seg)
+        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), session=seg["session_id"],
+                               body=body, hints=hints_for(con, seg, idmap)), SCHEMA, idmap)]
+    else:
+        body, idmap, owners = render_slim(con, seg, c.get("slim_hub_chars", 1500))
+        jobs = []
+        if owners:
+            jobs.append((PROMPT_SLIM.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body),
+                                            session=seg["session_id"], body=body, hints=hints_for(con, seg, idmap)),
+                         SCHEMA_SLIM, idmap))
+        tsu = ts_units(con, seg) if c.get("ts_path", True) else []
+        if tsu:
+            tmap, tl = {}, []
+            for i, (u, t) in enumerate(tsu, 1):
+                tmap["t%d" % i] = dict(u, context=False)
+                tl.append("[t%d · 허브 · %s] %s" % (i, (u["ts"] or "")[:16], t[:c.get("ts_max_chars", 6000)]))
+            jobs.append((PROMPT_TS.format(axes=axes, session=seg["session_id"], body="\n\n".join(tl)), SCHEMA_TS, tmap))
     with tx(con):
         con.execute("UPDATE segments SET status='추출 중', attempts=attempts+1, updated_at=? WHERE id=?", (now_iso(), seg["id"]))
-        bump(con, today(), "extract_calls")
-    out, meta = run_extract(prompt, SCHEMA, c["extract_model"], c["claude_timeout_sec"])
+        if jobs:
+            bump(con, today(), "extract_calls", len(jobs))
+    meta = {"cost": 0, "in_tokens": 0, "out_tokens": 0, "calls": len(jobs), "mode": mode}
+    items, unres_raw, allmap = [], [], {}
+    for prompt, schema, jm in jobs:
+        out, m = run_extract(prompt, schema, model, c["claude_timeout_sec"])
+        for k in ("cost", "in_tokens", "out_tokens"):
+            meta[k] += m.get(k) or 0
+        its = out.get("items")
+        if not isinstance(its, list):
+            raise ClaudeError("스키마 실패", "items 없음")
+        for it in its:
+            if schema is SCHEMA_TS and not ((it.get("symptom") or "").strip() and (it.get("cause") or "").strip()):
+                continue  # 증상+원인 없는 트러블슈팅은 버린다
+            if schema is SCHEMA_TS:
+                it["knowledge_type"] = "트러블슈팅"
+            it["_map"] = jm
+            items.append(it)
+        if schema is not SCHEMA_TS:
+            unres_raw += [dict(x, _map=jm) for x in (out.get("unresolved") or [])]
+    out = {"items": items, "unresolved": unres_raw}
     items = out.get("items")
     if not isinstance(items, list):
         raise ClaudeError("스키마 실패", "items 없음")
     rows, seen, meta_drop = [], {}, []
     for it in items:
+        idmap = it.pop("_map")
         u = idmap.get(it.get("msg", ""))
         if not u:
             raise ClaudeError("파싱 실패", "모르는 메시지 번호 %r" % it.get("msg"))
@@ -181,13 +330,13 @@ def extract_segment(con, c, seg):
         pu = idmap.get(it.get("proposal_msg") or "")
         n = seen.get((u["uuid"], a, b, it["kind"]), 0)
         seen[(u["uuid"], a, b, it["kind"])] = n + 1
-        rows.append((it, u, a, b, exact, pu, n))
+        rows.append((it, u, a, b, exact, pu, n, idmap))
     unres = []
     for x in out.get("unresolved") or []:
-        uu = idmap.get(x.get("msg", ""))
+        uu = x.pop("_map").get(x.get("msg", ""))
         unres.append({"uuid": uu["uuid"] if uu else None, "text": x.get("text", "")})
     with tx(con):
-        for it, u, a, b, exact, pu, n in rows:
+        for it, u, a, b, exact, pu, n, idmap in rows:
             axis = it.get("axis") if it.get("axis") in c["axes"] else "미정"
             data = {k: v for k, v in it.items() if k not in ("kind", "msg", "quote", "proposal_msg", "proposal_quote",
                                                              "speaker", "decider", "certainty", "axis")}
@@ -209,7 +358,7 @@ def extract_segment(con, c, seg):
                          "대기", now_iso()))
         con.execute("INSERT INTO unresolved(session_id,items,updated_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET items=excluded.items, updated_at=excluded.updated_at",
                     (seg["session_id"], json.dumps(unres, ensure_ascii=False), now_iso()))
-        con.execute("UPDATE segments SET status='성공', reason=NULL, updated_at=?, cost=cost+? WHERE id=?",
-                    (now_iso(), meta["cost"], seg["id"]))
+        con.execute("UPDATE segments SET status='성공', reason=?, updated_at=?, cost=cost+? WHERE id=?",
+                    (None if jobs else "오너 발화·문제 해결 신호 없음 — 모델 안 부름", now_iso(), meta["cost"], seg["id"]))
     meta["context_dropped"] = len(meta_drop)
     return len(rows), meta

@@ -111,9 +111,18 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 stage_err(con, "작업자", "인증", "authMethod=%s — 모델 호출 안 함" % am)
                 extract = send = False
         # 추출
+        if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
+            from .usage import bcfg, gate
+            okb, why = gate(c)
+            res["budget"] = why
+            if not okb:
+                extract = False
+                res["backlog"] = "사용량 예산: " + why
+                stage_err(con, "추출", "사용량 예산", why)
         if extract:
             from .extract import extract_segment
-            cap = c["daily_extract_cap"]
+            from .usage import bcfg
+            cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
             ok = fail = 0
             segs = [dict(r) for r in con.execute(
                 "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
@@ -130,6 +139,11 @@ def run(c=None, no_sync=False, extract=True, send=True):
                     k, meta = extract_segment(con, c, seg)
                     ok += 1
                     cost_box.append(meta["cost"])
+                    w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
+                    if bcfg(c)["enabled"] and w.get("utilization") is not None and \
+                            100 * w["utilization"] >= bcfg(c)["five_hour_max"]:
+                        res["backlog"] = "사용량 예산: 5시간 창 %d%% 도달 — 남은 구간은 다음 회차" % round(100 * w["utilization"])
+                        break
                 except (ClaudeError, ValueError, KeyError, TypeError) as e:
                     fail += 1
                     kind = getattr(e, "kind", "파싱 실패")

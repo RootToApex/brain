@@ -41,7 +41,7 @@ def auth_method():
 def extract_cmd(model, schema):
     return ["claude", "-p", "--model", model, "--safe-mode", "--settings", NO_HOOKS,
             "--no-session-persistence", "--tools", "", "--disallowedTools", "mcp__*",
-            "--output-format", "json", "--json-schema", json.dumps(schema, ensure_ascii=False)]
+            "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(schema, ensure_ascii=False)]
 
 
 def notion_cmd(model, tools):
@@ -73,13 +73,49 @@ def limit_hit(final, stdout):
             raise ClaudeError("사용 한도", m.group(0)[:120])
 
 
+RATE_FILE = os.path.expanduser("~/.local/state/brain/usage-last.json")
+
+
+def save_rate(info):
+    """stream-json 의 rate_limit_event(5시간·주간 사용률)를 남긴다 — 사용량 예산(worker)과 측정 스크립트가 읽는다."""
+    try:
+        w = (info or {}).get("unifiedWindows") or {}
+        d = {"f_pct": round(100 * (w.get("five_hour") or {}).get("utilization", -0.01)),
+             "f_rst": (w.get("five_hour") or {}).get("resetsAt"),
+             "w_pct": round(100 * (w.get("seven_day") or {}).get("utilization", -0.01)),
+             "w_rst": (w.get("seven_day") or {}).get("resetsAt"), "status": info.get("status"),
+             "saved_at": int(__import__("time").time())}
+        os.makedirs(os.path.dirname(RATE_FILE), exist_ok=True)
+        tmp = RATE_FILE + ".tmp.%d" % os.getpid()
+        with open(tmp, "w") as f:
+            json.dump(d, f)
+        os.replace(tmp, RATE_FILE)
+    except Exception:
+        pass
+
+
+def _stream(stdout):
+    final, rate = None, None
+    for ln in (stdout or "").splitlines():
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            continue
+        if ev.get("type") == "result":
+            final = ev
+        elif ev.get("type") == "rate_limit_event":
+            rate = ev.get("rate_limit_info")
+    if rate:
+        save_rate(rate)
+    return final, rate
+
+
 def run_extract(prompt, schema, model, timeout):
     """→ (structured dict, meta). 실패는 예외(0건이 아니다)."""
     p = _run(extract_cmd(model, schema), prompt, timeout)
-    try:
-        d = json.loads(p.stdout)
-    except ValueError:
-        raise ClaudeError("모델 출력 파싱 실패", (p.stderr or p.stdout)[:300])
+    d, rate = _stream(p.stdout)
+    if d is None:
+        raise ClaudeError("모델 출력 파싱 실패", (p.stderr or p.stdout)[-300:])
     limit_hit(d, p.stdout)
     if p.returncode != 0 or d.get("is_error"):
         raise ClaudeError("모델 실패", (d.get("result") or p.stderr or "")[:300])
@@ -88,7 +124,10 @@ def run_extract(prompt, schema, model, timeout):
     so = d.get("structured_output")
     if not isinstance(so, dict):
         raise ClaudeError("스키마 실패", "structured_output 없음")
-    return so, {"cost": d.get("total_cost_usd") or 0, "session_id": d.get("session_id")}
+    u = d.get("usage") or {}
+    return so, {"cost": d.get("total_cost_usd") or 0, "session_id": d.get("session_id"),
+                "in_tokens": (u.get("input_tokens") or 0) + (u.get("cache_creation_input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0),
+                "out_tokens": u.get("output_tokens") or 0, "rate": rate}
 
 
 def run_notion(tool, args, model, timeout, paginate=False):
@@ -137,6 +176,8 @@ def _relay_stream(p):
         elif t == "result":
             final = ev
             cost = ev.get("total_cost_usd") or 0
+        elif t == "rate_limit_event":
+            save_rate(ev.get("rate_limit_info"))
     if final is None:
         raise ClaudeError("노션 호출 결과 없음", (p.stderr or p.stdout)[-300:])
     limit_hit(final, p.stdout)

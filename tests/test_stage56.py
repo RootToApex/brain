@@ -378,6 +378,110 @@ class TWorker56(Base):
         gh.assert_not_called()  # 하루 1회
 
 
+class TSlim(Base):
+    def _seg(self, lines):
+        write_tr(self.tmp, "s.jsonl", lines)
+        self.collect_all()
+        return dict(self.con.execute("SELECT * FROM segments ORDER BY id DESC").fetchone())
+
+    def test_no_owner_message_no_call(self):
+        seg = self._seg([line("a1", "assistant", "진행 보고만 " * 50), line("a2", "assistant", "계속 " * 50)])
+        from brain.record import extract
+        with mock.patch.object(extract, "run_extract") as rx:
+            k, m = extract.extract_segment(self.con, self.c, seg)
+        rx.assert_not_called()
+        self.assertEqual((k, m["calls"]), (0, 0))
+        self.assertIn("모델 안 부름", self.con.execute("SELECT reason FROM segments WHERE id=?", (seg["id"],)).fetchone()[0])
+
+    def test_slim_render_owner_plus_hub_tail_and_ts_path(self):
+        from brain.record import extract
+        hub = "앞부분 " * 500 + "폴더 이름을 Demotool 로 할까요?"
+        fix = "빌드가 실패했다. 원인은 캐시 경로였다. 경로를 고쳤다."
+        seg = self._seg([line("a0", "assistant", "조사 " * 300), line("a1", "assistant", hub), line("u1", "user", "해"),
+                         line("a2", "assistant", fix)])
+        body, idmap, owners = extract.render_slim(self.con, seg, 200)
+        self.assertEqual(owners, 1)
+        self.assertNotIn("조사 조사", body)  # 오너 말과 무관한 허브 응답은 안 넣음
+        self.assertIn("Demotool", body)
+        self.assertLess(len(body), 600)
+        self.assertEqual([u["uuid"] for u, _ in extract.ts_units(self.con, seg)], ["a2"])
+        prompts = []
+
+        def fake(prompt, schema, model, timeout):
+            prompts.append(schema)
+            if schema is extract.SCHEMA_TS:
+                return {"items": [{"kind": "지식", "msg": "t1", "quote": "원인은 캐시 경로였다", "speaker": "허브", "decider": "없음",
+                                   "certainty": "제안", "axis": "전역", "title": "빌드 실패", "content": "c", "symptom": "빌드 실패",
+                                   "cause": "캐시 경로", "fix": "경로 고침"},
+                                  {"kind": "지식", "msg": "t1", "quote": "빌드가 실패했다", "speaker": "허브", "decider": "없음",
+                                   "certainty": "제안", "axis": "전역", "title": "원인 없음", "content": "c", "symptom": "s",
+                                   "cause": "", "fix": ""}], "unresolved": []}, {"cost": 0.001, "in_tokens": 10, "out_tokens": 5}
+            mm = [k for k, v in idmap.items() if v["uuid"] == "u1"][0]
+            pm = [k for k, v in idmap.items() if v["uuid"] == "a1"][0]
+            return {"items": [{"kind": "결정", "msg": mm, "quote": "해", "proposal_msg": pm, "proposal_quote": "Demotool",
+                               "speaker": "오너", "decider": "오너", "certainty": "승인", "axis": "ACME", "title": "폴더 이름",
+                               "content": "Demotool"}], "unresolved": []}, {"cost": 0.002, "in_tokens": 20, "out_tokens": 7}
+        with mock.patch.object(extract, "run_extract", fake):
+            k, m = extract.extract_segment(self.con, dict(self.c, slim_hub_chars=200), seg)
+        self.assertEqual((m["calls"], m["in_tokens"], k), (2, 30, 2))  # 원인 없는 트러블슈팅은 버림
+        kinds = sorted(r[0] for r in self.con.execute("SELECT kind FROM candidates"))
+        self.assertEqual(kinds, ["결정", "지식"])
+        cd = dict(self.con.execute("SELECT * FROM candidates WHERE kind='결정'").fetchone())
+        self.assertEqual((cd["src_uuid"], cd["proposal_uuid"]), ("u1", "a1"))
+
+
+class TBudget(Base):
+    def test_gate(self):
+        from brain.record import usage
+        c = dict(self.c, budget={"enabled": True, "five_hour_max": 60, "weekly_max": 85})
+        with mock.patch.object(usage, "current", return_value={"f_pct": 61, "w_pct": 10, "src": "x"}):
+            self.assertFalse(usage.gate(c)[0])
+        with mock.patch.object(usage, "current", return_value={"f_pct": 20, "w_pct": 90, "src": "x"}):
+            self.assertFalse(usage.gate(c)[0])
+        with mock.patch.object(usage, "current", return_value={"f_pct": 20, "w_pct": 30, "src": "x"}):
+            self.assertTrue(usage.gate(c)[0])
+        with mock.patch.object(usage, "current", return_value=None):
+            self.assertTrue(usage.gate(c)[0])  # 모르면 진행(설정으로 직접 조회 가능)
+        noon = time.mktime(time.strptime("2026-10-12 12:00", "%Y-%m-%d %H:%M"))
+        night = time.mktime(time.strptime("2026-10-13 03:00", "%Y-%m-%d %H:%M"))
+        with mock.patch.object(usage, "current", return_value=None):
+            self.assertFalse(usage.gate(dict(c, retro=True), now=noon)[0])
+            self.assertTrue(usage.gate(dict(c, retro=True), now=night)[0])
+
+    def test_current_ignores_stale_and_reset(self):
+        from brain.record import usage
+        now = 2000000000
+        d = os.path.join(self.tmp, "u.json")
+        with open(d, "w") as f:
+            json.dump({"f_pct": 50, "f_rst": now + 100, "w_pct": 30, "saved_at": now - 60}, f)
+        with mock.patch.object(usage, "LAST", d), mock.patch.object(usage, "STATUSLINE", "/nonexistent"):
+            self.assertEqual(usage.current(30, now)["f_pct"], 50)
+            self.assertIsNone(usage.current(30, now + 200))  # 5시간 창 리셋 지남
+            self.assertIsNone(usage.current(0.5, now))  # 오래됨
+
+    def test_worker_skips_extraction_over_budget(self):
+        from brain.record import usage
+        c = dict(self.c, budget={"enabled": True, "five_hour_max": 60}, since="2026-10-01T00:00:00Z")
+        p = write_tr(self.tmp, "a.jsonl", [line("u1", "user", "새 대화 " * 400)])
+        os.utime(p, (time.time() - 3600, time.time() - 3600))
+        with mock.patch.object(usage, "current", return_value={"f_pct": 75, "w_pct": 10, "src": "x"}), \
+                mock.patch("brain.record.extract.run_extract") as rx:
+            r = worker.run(c, no_sync=True)
+        rx.assert_not_called()
+        self.assertIn("사용량 예산", r["backlog"])
+        self.assertEqual(self.con.execute("SELECT status FROM segments").fetchone()[0], "대기")
+
+    def test_stream_rate_saved(self):
+        from brain.record import claude
+        d = os.path.join(self.tmp, "last.json")
+        ev = json.dumps({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "unifiedWindows": {
+            "five_hour": {"utilization": 0.15, "resetsAt": 1}, "seven_day": {"utilization": 0.37, "resetsAt": 2}}}})
+        with mock.patch.object(claude, "RATE_FILE", d):
+            final, rate = claude._stream(ev + "\n" + json.dumps({"type": "result", "x": 1}))
+        self.assertEqual(final["x"], 1)
+        self.assertEqual({k: json.load(open(d))[k] for k in ("f_pct", "w_pct")}, {"f_pct": 15, "w_pct": 37})
+
+
 class TLimit(unittest.TestCase):
     def test_session_limit_is_its_own_failure(self):
         with self.assertRaises(ClaudeError) as e:

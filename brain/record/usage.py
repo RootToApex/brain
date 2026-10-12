@@ -1,0 +1,162 @@
+"""구독 사용량(5시간 창·주간 %) 읽기 + 사용량 예산.
+
+어디서 오나:
+- `claude -p --output-format stream-json --verbose` 는 매 호출마다 `rate_limit_event` 를 낸다:
+  rate_limit_info.unifiedWindows.{five_hour,seven_day}.utilization(0~1)·resetsAt. 작업자의 추출·노션 호출이 이걸
+  ~/.local/state/brain/usage-last.json 에 남긴다(claude.save_rate).
+- ~/.claude/statusline/usage-cache.json(f_pct·w_pct)은 상태줄이 그릴 때만(대화 세션이 열려 있을 때) 갱신된다.
+- 둘 다 낡았으면 probe() 로 아주 작은 호출 한 번(haiku, 도구·훅 없음)을 해서 직접 잰다.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+from .claude import CWD, NO_HOOKS, _stream, child_env
+
+LAST = os.path.expanduser("~/.local/state/brain/usage-last.json")
+STATUSLINE = os.path.expanduser("~/.claude/statusline/usage-cache.json")
+DEFAULT = {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "max_age_min": 30, "retro_hours": [1, 7],
+           "probe_when_stale": False}
+
+
+def bcfg(c):
+    d = dict(DEFAULT)
+    d.update(c.get("budget") or {})
+    return d
+
+
+def _load(p):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def current(max_age_min=30, now=None):
+    """→ dict(f_pct, w_pct, src, age_min) 또는 None(믿을 값 없음). 리셋 시각이 지난 값·오래된 값은 버린다."""
+    now = now or time.time()
+    best = None
+    for p, src in ((LAST, "작업자 호출"), (STATUSLINE, "상태줄")):
+        d = _load(p)
+        if not d or d.get("f_pct") is None:
+            continue
+        age = (now - (d.get("saved_at") or 0)) / 60
+        if age > max_age_min:
+            continue
+        if d.get("f_rst") and now >= d["f_rst"]:
+            continue  # 5시간 창이 이미 새로 시작됨
+        if best is None or d["saved_at"] > best["saved_at"]:
+            best = dict(d, src=src, age_min=round(age, 1))
+    return best
+
+
+def probe(model="haiku", timeout=60):
+    """작은 호출로 직접 잰다. → dict 또는 None."""
+    cmd = ["claude", "-p", "--model", model, "--safe-mode", "--settings", NO_HOOKS, "--no-session-persistence",
+           "--tools", "", "--output-format", "stream-json", "--verbose"]
+    os.makedirs(CWD, exist_ok=True)
+    try:
+        p = subprocess.run(cmd, input="ok 라고만 답해", cwd=CWD, env=child_env(), capture_output=True, text=True,
+                           timeout=timeout)
+    except Exception:
+        return None
+    _, rate = _stream(p.stdout)
+    if not rate:
+        return None
+    w = rate.get("unifiedWindows") or {}
+    return {"f_pct": round(100 * (w.get("five_hour") or {}).get("utilization", 0)),
+            "w_pct": round(100 * (w.get("seven_day") or {}).get("utilization", 0)),
+            "f_util": (w.get("five_hour") or {}).get("utilization"), "w_util": (w.get("seven_day") or {}).get("utilization"),
+            "src": "직접 조회", "saved_at": int(time.time())}
+
+
+def gate(c, now=None):
+    """이번 회차에 추출해도 되나. → (허용, 사유). 값을 모르면 허용(설정으로 probe 가능)."""
+    b = bcfg(c)
+    if not b["enabled"]:
+        return True, "예산 꺼짐"
+    now = now or time.time()
+    if c.get("retro"):
+        lo, hi = b["retro_hours"]
+        h = time.localtime(now).tm_hour
+        if not (lo <= h < hi):
+            return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
+    u = current(b["max_age_min"], now)
+    if u is None and b["probe_when_stale"]:
+        u = probe()
+    if u is None:
+        return True, "사용량 모름(최근 값 없음) — 진행"
+    if u["f_pct"] >= b["five_hour_max"]:
+        return False, "5시간 창 %d%% ≥ %d%% (%s)" % (u["f_pct"], b["five_hour_max"], u["src"])
+    if u.get("w_pct") is not None and u["w_pct"] >= b["weekly_max"]:
+        return False, "주간 %d%% ≥ %d%% (%s)" % (u["w_pct"], b["weekly_max"], u["src"])
+    return True, "5시간 %d%% · 주간 %s%% (%s)" % (u["f_pct"], u.get("w_pct"), u["src"])
+
+
+def measure(db, n, model=None, mode=None, out=None):
+    """사용량 실측: 직접 조회 → 대기 구간 n개 추출 → 직접 조회. 정수 % 차이와 토큰 합계(구간당)를 낸다.
+    db 는 시험용 사본을 줄 것(운영 DB 를 주면 실제로 후보가 쌓인다)."""
+    from . import cfg
+    from .db import connect
+    from .extract import extract_segment
+    c = cfg()
+    c["db"] = os.path.abspath(db)
+    if model:
+        c["extract_model"] = model
+    con = connect(c["db"])
+    segs = [dict(r) for r in con.execute("SELECT * FROM segments WHERE status IN ('대기','실패') ORDER BY id LIMIT ?", (n,))]
+    before = probe()
+    t0 = time.time()
+    tot = {"segments": 0, "calls": 0, "in_tokens": 0, "out_tokens": 0, "cost": 0.0, "fail": 0}
+    for s in segs:
+        try:
+            k, m = extract_segment(con, c, s, mode=mode)
+            tot["segments"] += 1
+            for x in ("calls", "in_tokens", "out_tokens", "cost"):
+                tot[x] += m.get(x) or 0
+        except Exception as e:
+            tot["fail"] += 1
+            print("구간 %d 실패: %s" % (s["id"], e), file=sys.stderr)
+    after = probe()
+    res = {"before": before, "after": after, "sec": round(time.time() - t0), **tot}
+    if before and after:
+        res["five_hour_delta_pct"] = after["f_pct"] - before["f_pct"]
+        res["weekly_delta_pct"] = after["w_pct"] - before["w_pct"]
+        if before.get("f_util") is not None and after.get("f_util") is not None:
+            res["five_hour_delta_util"] = round(after["f_util"] - before["f_util"], 4)
+    if tot["segments"]:
+        res["per_segment"] = {x: round(tot[x] / tot["segments"], 4) for x in ("calls", "in_tokens", "out_tokens", "cost")}
+    print(json.dumps(res, ensure_ascii=False, indent=1))
+    if out:
+        with open(out, "a") as f:
+            f.write(json.dumps(res, ensure_ascii=False) + "\n")
+    return res
+
+
+def main(argv=None):
+    import argparse
+    ap = argparse.ArgumentParser(prog="brain.record.usage")
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("now", help="최근 값(작업자 호출·상태줄) — 호출 없음")
+    sp.add_parser("probe", help="작은 호출 한 번으로 직접 조회")
+    m = sp.add_parser("measure", help="직접 조회 → 구간 N개 추출 → 직접 조회")
+    m.add_argument("--db", required=True)
+    m.add_argument("--n", type=int, default=5)
+    m.add_argument("--model")
+    m.add_argument("--mode", choices=["slim", "full"])
+    m.add_argument("--out")
+    a = ap.parse_args(argv)
+    if a.cmd == "now":
+        print(json.dumps(current(10 ** 6), ensure_ascii=False))
+    elif a.cmd == "probe":
+        print(json.dumps(probe(), ensure_ascii=False))
+    else:
+        measure(a.db, a.n, a.model, a.mode, a.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
