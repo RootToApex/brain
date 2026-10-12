@@ -1,6 +1,7 @@
 """작업자 하나: 실행 잠금 · 단계별 상태 · 하루 처리 상한 · 새 구간 없으면 모델 호출 0.
 
-순서: 설정 git → 수집 → 구간 → 추출 → 훅 후보 묶기 → 후보→행(쓰기 직전 검사) → 결과 미확인 해소 → 전송 → (하루 1회) 결정·GitHub 사본.
+순서: 설정 git → 수집 → 구간 → 추출 → 훅 후보 묶기 → 후보→로컬 원본 행 → (노션 발행 대기열) 결과 미확인 해소·전송
+→ (하루 1회) GitHub 사본(로컬)·지식 발행·백업·대화 색인 → POLICY 사본(원본이 바뀌었을 때만).
 """
 import fcntl
 import os
@@ -31,6 +32,19 @@ def acquire(c):
 def _due(con, key, hours):
     t = parse_ts(meta_get(con, key))
     return (not t) or (time.time() - t.timestamp() > hours * 3600)
+
+
+def _brief(st):
+    if not isinstance(st, dict):
+        return str(st)
+    parts = []
+    for db, v in st.items():
+        if isinstance(v, dict):
+            parts.append("%s 새%d 바뀜%d 오너%d 삭제%d" % (db, v.get("new", 0), v.get("changed", 0), v.get("owner_edit", 0),
+                                                    v.get("deleted", 0)))
+        else:
+            parts.append("%s=%s" % (db, v))
+    return " · ".join(parts)
 
 
 def run(c=None, no_sync=False, extract=True, send=True):
@@ -77,6 +91,17 @@ def run(c=None, no_sync=False, extract=True, send=True):
         # 모델을 부를 일이 있을 때만 인증 확인 — 구독(claude.ai)이 아니면 모델 호출 0(API 과금 경로 차단)
         need = con.execute("SELECT (SELECT COUNT(*) FROM segments WHERE status IN ('대기','실패','추출 중')) + "
                            "(SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄'))").fetchone()[0]
+        # 야간 일(하루 1회): GitHub 사본(로컬 할 일) · 지식 발행 · 백업 보관본 · 대화 색인. 결정·할 일은 로컬 원본이라 노션 동기화 없음
+        from . import policy
+        night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"])
+        try:
+            if no_sync or not c.get("policy", {}).get("enabled", True):
+                raise OSError("끔")
+            src_sha = policy.source(c)[1]
+            pol = (meta_get(con, "policy_src_hash") != src_sha) or bool(meta_get(con, "policy_progress"))
+        except OSError:
+            pol = False
+        need = need or pol or bool(night and con.execute("SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
         if need and c.get("require_subscription", True):
             from .claude import auth_method
             am = auth_method()
@@ -125,7 +150,7 @@ def run(c=None, no_sync=False, extract=True, send=True):
             stage_err(con, "행", "작업자", e)
         # 전송
         if send:
-            from .send import mark_stale_sent, resolve_uncertain, retry_failed, send_creates, send_updates
+            from .send import mark_stale_sent, resolve_uncertain, retry_failed, send_creates
             try:
                 mark_stale_sent(con, c)
                 retry_failed(con, c)
@@ -135,27 +160,14 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 stage_err(con, "결과 미확인", "노션", e)
             try:
                 s1, f1 = send_creates(con, c, cost_box, stop_at)
-                s2, f2 = send_updates(con, c, cost_box, stop_at)
-                res["sent"], res["send_failed"] = s1 + s2, f1 + f2
-                if f1 + f2:
-                    stage_err(con, "전송", "노션", "실패 %d" % (f1 + f2))
+                res["sent"], res["send_failed"] = s1, f1
+                if f1:
+                    stage_err(con, "전송", "노션", "실패 %d" % f1)
                 else:
-                    stage_ok(con, "전송", "보냄 %d" % (s1 + s2))
+                    stage_ok(con, "전송", "보냄 %d" % s1)
             except Exception as e:
                 stage_err(con, "전송", "노션", e)
-        # 하루 1회 사본(새 대화와 무관한 유일한 모델 호출)
-        if send and not no_sync and _due(con, "last_sync", c["sync_every_hours"]):
-            try:
-                from .send import sync_decisions
-                n, complete = sync_decisions(con, c, cost_box)
-                stage_ok(con, "결정 사본", "%d행 완결=%s" % (n, complete))
-            except Exception as e:
-                stage_err(con, "결정 사본", "노션", e)
-            try:
-                from .send import sync_todos
-                sync_todos(con, c, cost_box)
-            except Exception as e:  # 할 일 사본을 못 읽어도 있는 사본으로 GitHub 는 본다
-                stage_err(con, "결정 사본", "노션", "할 일 사본: %s" % e)
+        if night:
             try:
                 from .github import sync_github
                 res["github"] = sync_github(con, c)
@@ -163,10 +175,42 @@ def run(c=None, no_sync=False, extract=True, send=True):
                     stage_err(con, "GitHub", "GitHub", "조회 실패 %d" % res["github"]["실패"])
                 else:
                     stage_ok(con, "GitHub", str(res["github"]))
-                s, f = send_updates(con, c, cost_box, stop_at)
             except Exception as e:
                 stage_err(con, "GitHub", "GitHub", e)
+            if send:
+                try:
+                    from .send import publish_verified, send_creates
+                    res["publish"] = publish_verified(con, c)
+                    s1, f1 = send_creates(con, c, cost_box, stop_at)
+                    (stage_err(con, "지식 발행", "노션", "실패 %d" % f1) if f1 else stage_ok(con, "지식 발행", "보냄 %d" % s1))
+                except Exception as e:
+                    stage_err(con, "지식 발행", "노션", e)
+            try:
+                from . import backup
+                d, man = backup.make(con, c)
+                kept, gone = backup.prune(backup.bdir(c), **(c.get("backup", {}).get("keep") or {}))
+                res["backup"] = {"dir": d, "counts": man["counts"], "pruned": len(gone)}
+                stage_ok(con, "백업", "%s 행 %s · 남김 %d" % (d[-10:], man["counts"], len(kept)))
+            except Exception as e:
+                stage_err(con, "백업", "백업", e)
+            try:
+                from .. import conv
+                m = conv.build(days=c.get("conv_days", 30))
+                res["conv_index"] = {"pieces": m["pieces"], "messages": m["messages"]}
+            except Exception as e:
+                log(c, "대화 색인 실패 %s" % e)
             meta_set(con, "last_sync", now_iso())
+        # POLICY 사본: 원본 해시가 바뀌었거나 오너 편집 처리할 때만 호출
+        if send and pol:
+            try:
+                from .send import allow_ids as _ids
+                res["policy"] = policy.run(con, c, _ids(con, c), cost_box)
+                if res["policy"].get("error"):
+                    stage_err(con, "POLICY 사본", "노션", res["policy"]["error"])
+                else:
+                    stage_ok(con, "POLICY 사본", str(res["policy"])[:200])
+            except Exception as e:
+                stage_err(con, "POLICY 사본", "노션", e)
         res["cost"] = round(sum(cost_box), 4)
         res["model_calls"] = len(cost_box) + res.get("extract_failed", 0)
         res["sec"] = round(time.time() - t0, 1)
