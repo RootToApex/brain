@@ -67,7 +67,10 @@ def update(con, did, up, why="갱신"):
         return False
     props = json.loads(r["props"] or "{}")
     old = {k: props.get(k) for k in up}
-    props.update({k: v for k, v in up.items() if not k.startswith("_")})
+    props.update({k: v for k, v in up.items() if not k.startswith("_") and v is not None})
+    for k, v in up.items():
+        if v is None:
+            props.pop(k, None)  # None = 칸 지우기
     c = _cols(props)
     con.execute("""UPDATE records SET title=?,axis=?,status=?,kind=?,always_read=?,review=?,review_owner=?,review_date=?,
       props=?,updated_at=? WHERE page_id=?""", (c["title"], c["axis"], c["status"], c["kind"], c["always_read"], c["review"],

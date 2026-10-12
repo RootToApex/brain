@@ -3,7 +3,7 @@
   python3 -m brain.record worker [--no-sync] [--no-send] [--no-extract]
   python3 -m brain.record rec 결정|할일|지식 --title .. --content .. --evidence .. [--quote ..] [--axis ..] ...
   python3 -m brain.record recall <축> [작업어 ...]      # 로컬 원본에서
-  python3 -m brain.record show DEC-12 | note-verify KNW-3 | import-notion
+  python3 -m brain.record show DEC-12 | note-verify KNW-3 | confirm DEC-12 | import-notion
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -31,12 +31,13 @@ def cmd_rec(a, c):
     if not (a.evidence or "").strip():
         print("거부: --evidence(근거: 세션·메시지·날짜·인용) 가 비었다", file=sys.stderr)
         return 1
+    status = a.status or ("유효" if a.decider == "오너" and (a.quote or "").strip() else "미확정")
     con = connect(c["db"])
     key = hashlib.sha1(("rec:%s:%s:%s" % (kind, a.title, a.content)).encode()).hexdigest()[:20]
     cand = {"kind": kind, "req_key": key, "quote": a.quote or a.content, "src_uuid": a.message_uuid,
             "src_start": 0, "src_end": len(a.quote or ""), "session_id": a.session or "", "ts": now_iso(),
-            "speaker": "오너" if a.status == "유효" else "허브", "decider": a.decider,
-            "certainty": "승인" if a.status == "유효" else "제안", "axis": a.axis if a.axis in c["axes"] else "미정",
+            "speaker": "오너" if status == "유효" else "허브", "decider": a.decider,
+            "certainty": "승인" if status == "유효" else "제안", "axis": a.axis if a.axis in c["axes"] else "미정",
             "proposal_quote": "", "proposal_uuid": None}
     data = {"title": a.title, "content": a.content, "reason": a.reason or "", "scope": a.scope or "",
             "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
@@ -66,7 +67,7 @@ def cmd_rec(a, c):
                                      ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
     if not a.no_wake:
         wake_worker(c)
-    return 0 if st in ("대기", "중복 요청") else 1
+    return 0 if st in ("기록", "대기", "중복 요청") else 1
 
 
 def cmd_recall(a, c):
@@ -126,6 +127,31 @@ def cmd_note_verify(a, c):
     with tx(con):
         update(con, r["page_id"], {"검증": "검증됨"}, "검증")
     print("%s 검증됨 (%s)" % (r["page_id"], r["kind"]))
+    return 0
+
+
+def cmd_confirm(a, c):
+    """미확정 결정 → 유효(오너가 확정했음을 허브가 확인한 뒤). 변경 이력(changelog)에 남는다."""
+    from .local import get, update
+    con = connect(c["db"])
+    r = get(con, a.id.upper())
+    if not r or r["db"] != "decision":
+        print("결정 행 아님: %s" % a.id)
+        return 1
+    if r["status"] != "미확정":
+        print("%s 는 이미 %s" % (r["page_id"], r["status"]))
+        return 1
+    p = json.loads(r["props"] or "{}")
+    up = {"상태": "유효"}
+    left = [x for x in (p.get("검토 사유") or "").split(" / ") if x and not x.startswith("확정 아님")]
+    if left:
+        up["검토 사유"] = " / ".join(left)
+    else:
+        up.update({k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동",
+                                     "date:검토 올린 날:start", "date:검토 올린 날:is_datetime")})
+    with tx(con):
+        update(con, r["page_id"], up, "확정(confirm)")
+    print("%s 유효 (남은 검토 사유: %s)" % (r["page_id"], " / ".join(left) or "없음"))
     return 0
 
 
@@ -231,7 +257,7 @@ def main(argv=None):
     r.add_argument("--evidence", default="")
     r.add_argument("--quote", default="")
     r.add_argument("--axis", default="미정")
-    r.add_argument("--status", default="미확정", choices=["유효", "미확정"])
+    r.add_argument("--status", default=None, help="생략하면 --decider 오너 + --quote 있으면 유효, 아니면 미확정", choices=["유효", "미확정"])
     r.add_argument("--decider", default="오너", choices=["오너", "허브", "없음"])
     for k in ("reason", "scope", "alternatives", "next", "done", "related", "withdraw-reason", "ktype", "remaining",
               "session", "message-uuid"):
@@ -247,6 +273,8 @@ def main(argv=None):
     sh.add_argument("id")
     nv = sp.add_parser("note-verify")
     nv.add_argument("id")
+    cf = sp.add_parser("confirm", help="미확정 결정 → 유효")
+    cf.add_argument("id")
     im = sp.add_parser("import-notion", help="노션 결정·할 일·지식(조사·운영법) → 로컬 원본(한 번)")
     im.add_argument("--page-size", type=int, default=100)
     im.add_argument("--no-bodies", action="store_true")
@@ -273,6 +301,8 @@ def main(argv=None):
         return cmd_show(a, c)
     if a.cmd == "note-verify":
         return cmd_note_verify(a, c)
+    if a.cmd == "confirm":
+        return cmd_confirm(a, c)
     if a.cmd == "import-notion":
         return cmd_import(a, c)
     if a.cmd == "review":

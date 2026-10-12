@@ -598,6 +598,48 @@ class TConfigGit(Base):
         self.assertNotIn("검토", p)
 
 
+class TRecCli(Base):
+    """rec 명령: 기본 상태 규칙·종료 코드·confirm. 임시 DB 만 쓴다."""
+    def rec(self, *extra, title="t1"):
+        import argparse
+        from brain.record import __main__ as m
+        a = argparse.Namespace(kind="결정", title=title, content="내용 " + title, evidence="세션 S · 메시지 m", quote="", axis="미정",
+                               status=None, decider="오너", reason="", scope="", alternatives="", next="", done="", related="",
+                               withdraw_reason="", ktype="", remaining="", always=False, no_wake=True, session="S", message_uuid=None)
+        for k, v in zip(extra[::2], extra[1::2]):
+            setattr(a, k, v)
+        with mock.patch("sys.stdout"):
+            return m.cmd_rec(a, self.c)
+
+    def status_of(self, title):
+        r = self.con.execute("SELECT status FROM records WHERE title=?", (title,)).fetchone()
+        return r["status"]
+
+    def test_default_status_and_exit_code(self):
+        self.assertEqual(self.rec("quote", "오너 원문", title="a"), 0)  # 기록 → 성공(0)
+        self.assertEqual(self.status_of("a"), "유효")
+        self.assertEqual(self.rec(title="b"), 0)  # 인용 없음 → 미확정
+        self.assertEqual(self.status_of("b"), "미확정")
+        self.rec("quote", "원문", "decider", "허브", title="c")
+        self.assertEqual(self.status_of("c"), "미확정")
+        self.rec("quote", "원문", "status", "미확정", title="d")  # 명시한 --status 는 그대로
+        self.assertEqual(self.status_of("d"), "미확정")
+        self.assertEqual(self.rec("quote", "오너 원문", title="a"), 0)  # 중복 요청도 성공
+
+    def test_confirm(self):
+        from brain.record import __main__ as m
+        import argparse
+        self.rec(title="e")
+        did = self.con.execute("SELECT page_id FROM records WHERE title='e'").fetchone()[0]
+        with mock.patch("sys.stdout"):
+            self.assertEqual(m.cmd_confirm(argparse.Namespace(id=did), self.c), 0)
+            self.assertEqual(m.cmd_confirm(argparse.Namespace(id=did), self.c), 1)  # 이미 유효
+        p = rp(self.con, self.con.execute("SELECT record_key FROM records WHERE title='e'").fetchone()[0])
+        self.assertEqual(p["상태"], "유효")
+        self.assertEqual(self.status_of("e"), "유효")
+        self.assertEqual(self.con.execute("SELECT kind FROM changelog ORDER BY id DESC LIMIT 1").fetchone()[0], "로컬 행 확정(confirm)")
+
+
 class TFlags(unittest.TestCase):
     def test_official_flags(self):
         e = extract_cmd("sonnet", {"type": "object"})
