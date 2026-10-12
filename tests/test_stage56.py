@@ -1,0 +1,390 @@
+"""기록 체계 단위 시험: 로컬 원본·가져오기 · 지식 발행 · 백업·복원 · POLICY 사본 · 대화 검색(시험 틀).
+모델·노션 호출은 전부 가짜. 실제 POLICY.md·노션·~/.claude 를 건드리지 않는다."""
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_record import Base, line, write_tr  # noqa: E402
+from brain.record import backup, hooks, importer, local, notion, policy, send, worker  # noqa: E402
+from brain.record.claude import ClaudeError, limit_hit  # noqa: E402
+from brain.record.db import connect, meta_get, meta_set  # noqa: E402
+from brain import conv, t4  # noqa: E402
+
+P1 = "11111111-1111-1111-1111-111111111111"
+P2 = "22222222-2222-2222-2222-222222222222"
+P3 = "33333333-3333-3333-3333-333333333333"
+
+
+def U(pid):
+    return "https://app.notion.com/p/" + pid.replace("-", "")
+
+
+class TLocal(Base):
+    def test_ids_continue_and_duplicates(self):
+        local.create(self.con, "decision", {"제목": "a", "근거": "g"}, display_id="DEC-30")
+        did, new = local.create(self.con, "decision", {"제목": "b", "근거": "g", "기록 키": "k"})
+        self.assertEqual((did, new), ("DEC-31", True))
+        self.assertEqual(local.create(self.con, "decision", {"제목": "b2", "근거": "g", "기록 키": "k"}), ("DEC-31", False))
+        self.assertEqual(local.create(self.con, "todo", {"제목": "t", "근거": "g"})[0], "TSK-1")
+        self.assertEqual(local.create(self.con, "knowledge", {"제목": "n", "근거": "g", "검증": "초안"})[0], "KNW-1")
+        local.update(self.con, "DEC-31", {"상태": "유효", "검토": "확인 필요"})
+        r = local.get(self.con, "DEC-31")
+        self.assertEqual((r["status"], r["review"]), ("유효", "확인 필요"))
+
+    def test_relay_multi_matches_by_args(self):
+        items = [(notion.T_QUERY, {"data": {"v": 1}}), (notion.T_QUERY, {"data": {"v": 2}})]
+        fake = {"calls": [{"name": notion.T_QUERY, "input": {"data": {"v": 2}}, "result": "B", "is_error": False}],
+                "cost": 0.01, "denials": []}
+        with mock.patch.object(notion, "run_notion_multi", return_value=fake):
+            out = notion.relay_multi(self.c, items, [])
+        self.assertIsInstance(out[0], notion.NotionError)  # 안 된 호출은 그 자리만 실패
+        self.assertEqual(out[1]["result"], "B")
+
+    def test_unpersist_reads_saved_tool_result(self):
+        f = os.path.join(self.tmp, "toolu_x.json")
+        with open(f, "w") as fh:
+            json.dump([{"type": "text", "text": json.dumps({"results": [{"a": 1}], "has_more": True, "next_cursor": "c2"})}], fh)
+        d = notion.jresult("<persisted-output>\nOutput too large (57.3KB). Full output saved to: %s\n\nPreview" % f)
+        self.assertEqual((len(d["results"]), d["next_cursor"]), (1, "c2"))
+        # 모델이 커서를 못 보고 멈춰도 남은 쪽은 커서로 이어 읽는다
+        first = [{"name": notion.T_QUERY, "input": {}, "result": json.dumps({"results": [{"url": U(P1)}], "has_more": True,
+                                                                            "next_cursor": "c2"}), "is_error": False}]
+        with mock.patch.object(notion, "relay", return_value=first), \
+                mock.patch.object(notion, "read_view_page", return_value=([{"url": U(P2)}], False, None)) as rp:
+            rows, complete = notion.read_view(self.c, "view://x", [], page_size=100)
+        self.assertEqual((len(rows), complete), (2, True))
+        rp.assert_called_once()
+
+
+class TImport(Base):
+    def data(self):
+        return {"decision": ([{"url": U(P1), "표시 ID": "30", "제목": "레포 [결정.md:1](http://결정.md:1)", "근거": "\\~/x",
+                               "대체한 결정": json.dumps([U(P2)]), "결정자": '["오너"]', "상태": "유효", "마지막 편집": "t", "출처": "정산"},
+                              {"url": U(P2), "표시 ID": "12", "제목": "옛", "상태": "대체됨", "근거": "g", "출처": "옮기기"},
+                              {"url": U(P3), "표시 ID": "13", "제목": "[시험] x", "근거": "g", "출처": "옮기기"}], True),
+                "todo": ([{"url": U("44444444-4444-4444-4444-444444444444"), "표시 ID": "5", "제목": "할", "근거": "q",
+                           "관련 결정": json.dumps([U(P1), U(P3)]), "출처": "옮기기", "기록 키": "dupkey"},
+                          {"url": U("66666666-6666-6666-6666-666666666666"), "표시 ID": "6", "제목": "할2", "근거": "q",
+                           "출처": "옮기기", "기록 키": "dupkey"}], True),
+                "knowledge": ([{"url": U("55555555-5555-5555-5555-555555555555"), "표시 ID": "7", "제목": "조사", "종류": "조사",
+                                "근거": "z", "출처": "옮기기"},
+                               {"url": U("77777777-7777-7777-7777-777777777777"), "표시 ID": "8", "제목": "til", "종류": "TIL", "근거": "z"}], True)}
+
+    def test_import_plan_apply_verify(self):
+        data = self.data()
+        keep, skipped, idmap = importer.plan(data)
+        self.assertEqual(skipped, {"시험": 1, "지식 다른 종류": 1})
+        self.assertEqual([importer.need_body(r) for r in keep["decision"]], [True, False])  # 옮기기 행은 본문 안 받음
+        st = importer.apply(self.con, keep, idmap, {P1: "본문 인용 전문"})
+        self.assertEqual((st["rows"], len(st["dangling"]), st["dup_keys"]), (5, 1, 1))  # [시험] 행으로 가는 관계 1 · 겹친 기록 키 1
+        rep = importer.verify(self.con, data, keep, idmap)
+        self.assertTrue(rep["ok"], rep)
+        p = json.loads(self.con.execute("SELECT props FROM records WHERE page_id='DEC-30'").fetchone()[0])
+        self.assertEqual((p["제목"], p["근거"], p["대체한 결정"], p["결정자"]), ("레포 결정.md:1", "~/x", ["DEC-12"], ["오너"]))
+        self.assertEqual(local.get(self.con, "DEC-30")["body"], "본문 인용 전문")
+        self.assertEqual(local.get(self.con, "KNW-7")["db"], "note")
+        self.assertEqual(json.loads(local.get(self.con, "TSK-5")["props"])["관련 결정"], ["DEC-30", "notion:" + P3.replace("-", "")])
+        # 새 행 번호는 가져온 번호 다음
+        self.assertEqual(local.create(self.con, "decision", {"제목": "새", "근거": "g"})[0], "DEC-31")
+        # 대조가 틀린 걸 잡는다
+        self.con.execute("UPDATE records SET props=? WHERE page_id='DEC-12'", (json.dumps({"제목": "바뀜"}),))
+        self.assertFalse(importer.verify(self.con, data, keep, idmap)["ok"])
+
+
+class TPublish(Base):
+    def test_only_verified_publishable_knowledge_goes_to_notion(self):
+        a, _ = local.create(self.con, "knowledge", {"제목": "초안", "종류": "TIL", "검증": "초안", "근거": "g"})
+        b, _ = local.create(self.con, "knowledge", {"제목": "조사", "종류": "조사", "검증": "검증됨", "근거": "g"})
+        c_, _ = local.create(self.con, "knowledge", {"제목": "트슈 codex 로 확인", "종류": "트러블슈팅", "검증": "검증됨", "근거": "g",
+                                                     "증상": "s", "원인": "c", "포착 경로": ["정산"]}, body="본문")
+        n = send.publish_verified(self.con, self.c)
+        self.assertEqual(n["대기"], 1)
+        q = dict(self.con.execute("SELECT * FROM queue").fetchone())
+        self.assertEqual(q["req_key"], "pub:" + c_)
+        pl = json.loads(q["payload"])
+        self.assertNotIn("포착 경로", pl["props"])  # 노션 지식 DB 에 없는 칸은 안 보냄
+        self.assertNotRegex(json.dumps(pl, ensure_ascii=False).lower(), "codex")  # 쓰기 직전 검사(단어)
+        out = [{"id": "aaaaaaaa-0000-0000-0000-000000000001", "key": "pub:" + c_, "properties": {}}]
+        with mock.patch.object(send, "create_pages", return_value=out):
+            send.send_creates(self.con, self.c, [])
+        self.assertEqual(local.get(self.con, c_)["notion_page_id"], "aaaaaaaa-0000-0000-0000-000000000001")
+        self.assertEqual(send.publish_verified(self.con, self.c)["대기"], 0)  # 다시 안 보냄
+
+
+class TBackup(Base):
+    def _fill(self):
+        local.create(self.con, "decision", {"제목": "결정 하나", "근거": "세션 S1 · 메시지 u1 · 인용", "상태": "유효"},
+                     body="원문 인용 전문", display_id="DEC-1")
+        local.create(self.con, "decision", {"제목": "번복", "근거": "세션 S1 · u2", "대체한 결정": ["DEC-1"]}, display_id="DEC-2")
+        local.create(self.con, "todo", {"제목": "할 일", "근거": "u3", "관련 결정": ["DEC-1"]}, display_id="TSK-1")
+
+    def test_make_restore_verify(self):
+        self._fill()
+        d, man = backup.make(self.con, self.c, day="2026-10-12")
+        self.assertEqual(man["counts"], {"decision": 2, "todo": 1})
+        self.assertTrue(os.path.exists(os.path.join(d, "records.json")))
+        self.assertTrue(os.path.exists(os.path.join(d, "record.db")))
+        tgt = os.path.join(self.tmp, "restore.db")
+        con2, n = backup.restore_local(d, tgt)
+        self.assertEqual(n, 3)
+        rep = backup.verify(d, con2)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual((rep["relations"], rep["relations_ok"], rep["evidence_ok"], rep["bodies_ok"]), (2, 2, 3, 1))
+        with self.assertRaises(FileExistsError):
+            backup.restore_local(d, tgt)  # 덮어쓰지 않음
+        # 복원본이 틀리면 잡는다
+        con2.execute("UPDATE records SET body='x' WHERE page_id='DEC-2'")
+        con2.execute("DELETE FROM records WHERE page_id='DEC-1'")
+        rep = backup.verify(d, con2)
+        self.assertFalse(rep["ok"])
+        self.assertEqual(rep["missing"], ["DEC-1"])
+        self.assertTrue(rep["relations_dangling"])
+
+    def test_prune_keeps_daily_weekly_monthly(self):
+        root = os.path.join(self.tmp, "bk")
+        import datetime
+        d0 = datetime.date(2026, 10, 12)
+        for i in range(120):
+            os.makedirs(os.path.join(root, (d0 - datetime.timedelta(days=i)).isoformat()))
+        os.makedirs(os.path.join(root, "not-a-day"))
+        keep, gone = backup.prune(root, 7, 5, 12)
+        self.assertIn("2026-10-12", keep)
+        self.assertIn("2026-10-06", keep)  # 최근 7일
+        self.assertEqual(len(gone), 120 - len(keep))
+        self.assertTrue(os.path.isdir(os.path.join(root, "not-a-day")))  # 날짜 폴더만 지움
+        months = {k[:7] for k in keep}
+        self.assertGreaterEqual(len(months), 4)  # 120일 → 달마다 하나씩 남음
+        self.assertLessEqual(len(keep), 7 + 5 + 12)
+
+    def test_restored_record_db_resumes_interrupted_publish(self):
+        """노션 발행 도중(보냄) 멈춘 SQLite 를 백업에서 되살려도 이어서 완료 — 기록 키로 확인."""
+        did, _ = local.create(self.con, "knowledge", {"제목": "트슈", "종류": "트러블슈팅", "검증": "검증됨", "근거": "g"})
+        send.publish_verified(self.con, self.c)
+        self.con.execute("UPDATE queue SET status='보냄', sent_at='2026-10-12T00:00:00Z'")
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        import shutil
+        os.makedirs(os.path.join(self.tmp, "r"))
+        shutil.copy(os.path.join(d, "record.db"), os.path.join(self.tmp, "r", "record.db"))
+        con2 = connect(os.path.join(self.tmp, "r", "record.db"))
+        N = "44444444-4444-4444-4444-444444444444"
+        with mock.patch.object(send, "rows_by_keys", return_value=[{"url": U(N), "기록 키": "pub:" + did}]):
+            send.mark_stale_sent(con2, self.c)
+            send.resolve_uncertain(con2, self.c, [], wait=0)
+        self.assertEqual(con2.execute("SELECT status FROM queue").fetchone()[0], "완료")
+        self.assertEqual(local.get(con2, did)["notion_page_id"], N)
+
+
+class TPolicy(Base):
+    def setUp(self):
+        super().setUp()
+        self.pol = os.path.join(self.tmp, "POLICY.md")
+        with open(self.pol, "w") as f:
+            f.write("# 정책\n\n## 1\n문단 하나.\n\n```\n코드\n\n안\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n## 2\n검토는 codex 가 한다. 다음 문장.\n")
+        self.c["policy"] = {"enabled": True, "path": self.pol, "chunk_chars": 20, "own_write_slack_sec": 60}
+
+    def test_split_md_respects_fence_and_table(self):
+        text = open(self.pol).read()
+        parts = policy.split_md(text, 20)
+        self.assertEqual("\n\n".join(parts).replace("\n", ""), text.replace("\n", ""))
+        for p in parts:
+            self.assertEqual(p.count("```") % 2, 0)  # 코드 블록이 조각을 넘지 않음
+        self.assertTrue(any("| a | b |" in p and "| 1 | 2 |" in p for p in parts))
+
+    def test_build_word_rule_and_header(self):
+        text, sha = policy.source(self.c)
+        ok, props, chunks, flags, miss = policy.build(self.c, text, sha)
+        self.assertTrue(ok, miss)
+        body = "\n".join(chunks)
+        self.assertNotRegex(body.lower(), "codex|코덱스")
+        self.assertIn("(요약)", body)
+        self.assertIn("AI 관리 — 원본은", body)
+        self.assertEqual(props["원문 생략"], "__YES__")
+        self.assertIn("단어", props["원문 생략 사유"])
+        self.assertEqual(props["종류"], "정책 사본(POLICY)")
+
+    def test_publish_then_owner_edit_review_then_release(self):
+        calls = []
+
+        def fake_relay(c, tool, args, paginate=False, cost_box=None):
+            calls.append((tool, args.get("command")))
+            return [{"result": "{}", "is_error": False}]
+        page = {"edited": "2000-01-01T00:00:00.000Z", "props": {"검토": "없음"}}
+        with open(self.c["allowlist"], "a") as f:
+            f.write(P1 + "\n")
+        ids = send.allow_ids(self.con, self.c)
+        with mock.patch.object(policy, "create_pages", return_value=[{"id": P1}]) as cp, \
+                mock.patch.object(policy, "relay", fake_relay), mock.patch.object(policy, "update_page") as up, \
+                mock.patch("brain.record.notion.fetch_page", side_effect=lambda *a, **k: page):
+            r = policy.run(self.con, self.c, ids, [])
+            cp.assert_called_once()
+            self.assertTrue(all(cmd == "insert_content" for _, cmd in calls))
+            self.assertEqual(len(calls), r["chunks"] - 1)
+            self.assertEqual(policy.run(self.con, self.c, ids, []), {"same": r["published"]})  # 원본 그대로 → 호출 0
+            # 원본이 바뀜 + 노션 사본이 작업자 쓰기 뒤에 고쳐져 있음 → 덮지 않고 확인 필요
+            with open(self.pol, "a") as f:
+                f.write("\n## 3\n원본이 바뀜\n")
+            page["edited"] = "2099-01-01T00:00:00.000Z"
+            n0 = len(calls)
+            r = policy.run(self.con, self.c, ids, [])
+            self.assertEqual(r["review"], "올림")
+            self.assertEqual(up.call_args[0][2]["검토"], "확인 필요")
+            page["props"] = {"검토": "확인 필요"}
+            self.assertEqual(policy.run(self.con, self.c, ids, [])["review"], "대기(덮지 않음)")
+            self.assertEqual(len(calls), n0)  # 덮지 않았다
+            # 오너가 검토를 내림 → 다음 게시에서 원본으로 덮음(본문 교체부터)
+            page["props"] = {"검토": "없음"}
+            r = policy.run(self.con, self.c, ids, [])
+            self.assertIn("published", r)
+            self.assertEqual(calls[n0][1], "replace_content")
+
+    def test_interrupted_publish_restarts(self):
+        n = {"i": 0}
+
+        def flaky(c, tool, args, paginate=False, cost_box=None):
+            n["i"] += 1
+            if n["i"] == 2:
+                raise notion.NotionError("노션 호출 실패", "시간 초과", uncertain=True)
+            return [{"result": "{}", "is_error": False}]
+        with open(self.c["allowlist"], "a") as f:
+            f.write(P1 + "\n")
+        with mock.patch.object(policy, "create_pages", return_value=[{"id": P1}]), \
+                mock.patch.object(policy, "relay", flaky), mock.patch.object(policy, "update_page"), \
+                mock.patch("brain.record.notion.fetch_page", return_value={"edited": None, "props": {}}):
+            with self.assertRaises(notion.NotionError):
+                policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [])
+            self.assertTrue(meta_get(self.con, "policy_progress"))
+            r = policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [])
+        self.assertIn("published", r)
+        self.assertIsNone(meta_get(self.con, "policy_progress"))
+
+    def test_secret_blocks_publish(self):
+        with open(self.pol, "a") as f:
+            f.write("\nkey ghp_" + "a" * 36 + "\n")
+        with mock.patch.object(policy, "create_pages") as cp:
+            r = policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [])
+        cp.assert_not_called()
+        self.assertIn("error", r)
+
+
+class TConv(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        d = os.path.join(self.tmp, "p")
+        os.makedirs(d)
+        self.f1 = os.path.join(d, "s1.jsonl")
+        self.f2 = os.path.join(d, "s2.jsonl")
+        with open(self.f1, "w") as f:
+            f.write(line("u1", "user", "폴더 이름은 Demotool 로 하자", ts="2026-10-01T00:00:00Z", sid="S1"))
+            f.write(line("a1", "assistant", "네 Demotool 로 바꾸겠습니다. " + "긴 설명 " * 600, ts="2026-10-01T00:01:00Z", sid="S1"))
+            f.write(json.dumps({"type": "user", "uuid": "t1", "sessionId": "S1", "timestamp": "2026-10-01T00:02:00Z",
+                                "message": {"content": [{"type": "tool_result", "tool_use_id": "x", "content": "폴더 이름 도구 출력"}]}}) + "\n")
+            f.write(line("u2", "user", "점심 메뉴 얘기", ts="2026-10-01T00:03:00Z", sid="S1"))
+        with open(self.f2, "w") as f:  # 재개 세션 — 같은 UUID 복사
+            f.write(line("u1", "user", "폴더 이름은 Demotool 로 하자", ts="2026-10-01T00:00:00Z", sid="S2"))
+            f.write(line("u3", "user", "옛날 얘기 폴더", ts="2026-08-01T00:00:00Z", sid="S2"))
+        self.out = os.path.join(self.tmp, "conv")
+        now = time.mktime(time.strptime("2026-10-12", "%Y-%m-%d"))
+        self.meta = conv.build(days=30, out_dir=self.out, files=[self.f1, self.f2], now=now)
+
+    def test_build_dedupes_and_splits(self):
+        self.assertEqual(self.meta["messages"], 3)  # u1(한 번) a1 u2. 도구 결과·30일 밖 u3 제외
+        self.assertGreater(self.meta["pieces"], 3)  # 긴 a1 은 2000자씩 조각
+        self.assertTrue(self.meta["built_at"])
+
+    def test_search_returns_location_and_index_time(self):
+        cp = conv.Corpus(self.out)
+        rs = conv.search("폴더 이름 뭐로 하기로 했지", 5, mode="bm25", corpus=cp)
+        self.assertEqual(rs[0]["uuid"], "u1")
+        self.assertEqual(len({r["uuid"] for r in rs}), len(rs))  # 메시지 단위(같은 UUID 조각 하나로)
+        self.assertEqual((rs[0]["file"], rs[0]["line"], rs[0]["session_id"]), (self.f1, 1, "S1"))
+        self.assertEqual(rs[0]["indexed_at"], self.meta["built_at"])
+        self.assertIn("메시지 u1", conv.fmt(rs[0]))
+        # 임베딩 없으면 hybrid 도 BM25 로 폴백(via 로 보임)
+        self.assertEqual(conv.search("폴더", 3, mode="hybrid", corpus=cp)[0]["via"], "bm25")
+
+    def test_hybrid_uses_vectors_when_present(self):
+        cp = conv.Corpus(self.out)
+
+        def emb(texts):
+            return [[1.0, 0.0] if "점심" in t else [0.0, 1.0] for t in texts]
+        conv.embed_sync(cp, cfg={"embed": {"model": "fake", "max_chars": 2000}}, embed_fn=emb)
+        rs = conv.search("밥", 3, mode="vec", corpus=cp, cfg={"embed": {"topn": 10}}, qvec=[1.0, 0.0])
+        self.assertEqual(rs[0]["uuid"], "u2")
+        e = conv.estimate(cp)
+        self.assertEqual(e["need"], 0)
+
+    def test_rg_and_keywords(self):
+        self.assertEqual(conv.keywords("노션 승인 훅 왜 뺐지"), ["노션", "승인"])
+        self.assertEqual(conv.keywords("폴더 이름 뭐로 하기로 했지"), ["폴더", "이름"])
+        rs = conv.rg_search("폴더 이름", 5, files=[self.f1, self.f2], since_iso="2026-09-12T00:00:00")
+        self.assertEqual(rs[0]["uuid"], "u1")
+        self.assertNotIn("t1", [r["uuid"] for r in rs])  # 도구 결과는 메시지가 아님
+        self.assertNotIn("u3", [r["uuid"] for r in rs])  # 기준 시각 밖
+
+    def test_t4_window_judge(self):
+        cp = conv.Corpus(self.out)
+        gw = t4.gold_windows([{"gold": ["u1"]}], cp)
+        q = {"gold": ["u1"], "answer_rx": "Demotool"}
+        pos, loose, win = t4._hit_conv(q, [{"uuid": "a1", "session_id": "S1", "ts": "2026-10-01T00:01:00Z", "text": "Demotool"}], gw)
+        self.assertEqual((pos, loose, win), (None, True, 1))
+        pos, loose, win = t4._hit_conv(q, [{"uuid": "u2", "session_id": "S1", "ts": "2026-10-01T03:00:00Z", "text": ""}], gw)
+        self.assertEqual((pos, win), (None, None))
+
+
+class TRecordIndex(Base):
+    def test_record_chunks_and_hook_knowledge(self):
+        local.create(self.con, "decision", {"제목": "폴더 새 이름 = Demotool", "상태": "유효", "내용": "폴더 이름은 Demotool",
+                                            "축": "ACME", "근거": "g"}, display_id="DEC-30")
+        local.create(self.con, "knowledge", {"제목": "backend 함정 모음", "종류": "조사", "근거 상세": "ALTER 없이 컬럼 유실",
+                                             "근거": "g"})
+        cfgp = os.path.join(self.tmp, "rc.json")
+        with open(cfgp, "w") as f:
+            json.dump({"db": self.c["db"]}, f)
+        from brain import indexer
+        from brain.search import fmt, search
+        with mock.patch.dict(os.environ, {"BRAIN_REC_CONFIG": cfgp}):
+            ch = indexer.record_chunks({})
+        self.assertEqual(len(ch), 2)
+        rs = search("폴더 이름", 3, axis="기록", chunks=ch, cfg={"recency_days": 30, "recency_boost": 0.1}, mode="bm25")
+        self.assertTrue(rs[0]["heading"].startswith("DEC-30"))
+        self.assertIn("로컬 원본", fmt(rs[0]))
+        hits = hooks.relevant(self.con, dict(self.c, inject_min_score=0.1), "ALTER 컬럼 유실 함정")
+        self.assertTrue(any(h[0].startswith("KNW-") for h in hits))
+        self.assertIn("로컬 원본 갱신", hooks.copy_time(self.con))
+
+
+class TWorker56(Base):
+    def setUp(self):
+        super().setUp()
+        self.c["since"] = "2026-10-01T00:00:00Z"
+
+    def test_night_runs_github_backup_conv_without_notion_sync(self):
+        with mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}), \
+                mock.patch.object(send, "create_pages") as cp:
+            r = worker.run(self.c)
+        gh.assert_called_once()
+        cp.assert_not_called()  # 결정·할 일은 노션으로 안 감
+        self.assertTrue(os.path.exists(os.path.join(r["backup"]["dir"], "records.json")))
+        self.assertEqual(r.get("model_calls"), 0)
+        with mock.patch("brain.record.github.sync_github") as gh:
+            worker.run(self.c)
+        gh.assert_not_called()  # 하루 1회
+
+
+class TLimit(unittest.TestCase):
+    def test_session_limit_is_its_own_failure(self):
+        with self.assertRaises(ClaudeError) as e:
+            limit_hit({"terminal_reason": "api_error"}, '"text":"You\'ve hit your session limit · resets 6:10pm"')
+        self.assertEqual(e.exception.kind, "사용 한도")
+        limit_hit({"terminal_reason": "completed"}, "hit your session limit")  # 정상 종료면 문구가 있어도 무시
+
+
+if __name__ == "__main__":
+    unittest.main()

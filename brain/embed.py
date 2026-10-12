@@ -113,8 +113,9 @@ def save_store(model, dim, ids, hashes, vecs, vec_path=None, meta_path=None):
                 pass
 
 
-def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=16, log=None):
-    """청크 전체에 대해 벡터를 맞춘다(해시 같으면 재사용). embed_fn(texts)->vectors 주입 가능."""
+def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=16, log=None, text_fn=None):
+    """청크 전체에 대해 벡터를 맞춘다(해시 같으면 재사용). embed_fn(texts)->vectors 주입 가능.
+    text_fn(chunk)->임베딩 입력 — 대화 조각처럼 문서가 아닌 입력용(기본 embed_text)."""
     cfg = cfg or load_config()
     embed_fn = embed_fn or (lambda ts: ollama_embed(ts, cfg))
     model = _opt(cfg, "model", "bge-m3")
@@ -126,7 +127,7 @@ def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=1
         for i, h in enumerate(old["hashes"]):
             cache[h] = old["vecs"][i * d:(i + 1) * d]
     ids = [chunk_id(c) for c in chunks]
-    texts = [embed_text(c, cfg) for c in chunks]
+    texts = [(text_fn or (lambda c: embed_text(c, cfg)))(c) for c in chunks]
     hashes = [text_hash(t) for t in texts]
     need, seen = [], set()
     for t, h in zip(texts, hashes):

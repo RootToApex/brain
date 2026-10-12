@@ -13,8 +13,16 @@ def main(argv=None):
     s.add_argument("--mode", choices=["bm25", "vec", "hybrid"], default="hybrid")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
-    s.add_argument("--axis")
+    s.add_argument("--axis", help="축 거르기(기록 = 로컬 결정·할 일·지식 원본만)")
+    s.add_argument("--source", choices=["docs", "conv"], default="docs", help="conv = 대화 원문(메시지 단위)")
     sp.add_parser("embed", help="청크 임베딩 증분 갱신 (data/vectors.f32)")
+    ci = sp.add_parser("conv-index", help="대화 원문 색인(메시지 단위 BM25). --embed 는 bge-m3(무거움)")
+    ci.add_argument("--days", type=int, default=30, help="최근 N일(0 = 남아 있는 전부)")
+    ci.add_argument("--embed", action="store_true", help="bge-m3 임베딩까지(오래 걸림)")
+    ci.add_argument("--estimate", action="store_true", help="임베딩 조각 수·예상 시간만")
+    ci.add_argument("--rate", type=float, default=5.0)
+    t4 = sp.add_parser("t4", help="검색 시험(tests/t4_questions.json)")
+    t4.add_argument("--modes", default="rg,bm25")
     ev = sp.add_parser("eval", help="검색 평가(recall@5·MRR) — data/eval_queries.json 재사용")
     ev.add_argument("--regen", action="store_true", help="평가 질문을 claude -p 로 새로 생성")
     sp.add_parser("dupes", help="메모리 중복 묶음")
@@ -41,12 +49,33 @@ def main(argv=None):
         if "embed_error" in r:
             print("임베딩 건너뜀: " + r["embed_error"])
     elif args.cmd == "search":
-        from .search import fmt, search
-        rs = search(args.query, args.k, args.axis, mode=args.mode)
-        for r in rs:
-            print(fmt(r))
+        if args.source == "conv":
+            from . import conv
+            rs = conv.search(args.query, args.k, mode=args.mode)
+            for r in rs:
+                print(conv.fmt(r))
+        else:
+            from .search import fmt, index_time, search
+            rs = search(args.query, args.k, args.axis, mode=args.mode)
+            print("(문서 색인 %s · 기록 줄은 행마다 갱신 시각)" % (index_time() or "?"))
+            for r in rs:
+                print(fmt(r))
         if not rs:
             print("(결과 없음)")
+    elif args.cmd == "conv-index":
+        from . import conv
+        if not args.estimate:
+            m = conv.build(days=args.days or None)
+            print("대화 %(files)d개 파일 · 메시지 %(messages)d · 조각 %(pieces)d · %(sec).1fs · 색인 %(built_at)s" % m)
+        e = conv.estimate(rate=args.rate)
+        print("임베딩 필요 조각 %d / 전체 %d · 초당 %.1f 기준 약 %.0f분" % (e["need"], e["pieces"], e["rate"], e["sec"] / 60))
+        if args.embed:
+            r = conv.embed_sync(log=print)
+            print("임베딩 신규 %(new)d · 재사용 %(reused)d · %(sec).1fs" % r)
+    elif args.cmd == "t4":
+        from . import t4
+        rep, md = t4.run(modes=tuple(args.modes.split(",")))
+        print(md)
     elif args.cmd == "embed":
         from .embed import sync
         from .search import load_chunks

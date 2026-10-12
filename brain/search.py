@@ -141,7 +141,22 @@ def excerpt(text, n=60):
     return text.strip().replace("\n", " ")[:n]
 
 
+def index_time():
+    """문서 색인 시각(index.json generated) — 결과가 얼마나 낡았는지 보이게."""
+    try:
+        with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+            g = json.load(f).get("generated")
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(g)) if g else None
+    except (OSError, ValueError):
+        return None
+
+
 def fmt(r):
+    if r["path"].startswith("rec:"):
+        n = r.get("record") or {}
+        return "기록 %s %s [%s·%s]  %.2f  로컬 원본(갱신 %s) · bin/brain-rec show %s  — %s" % (
+            n.get("db", ""), r["heading"], n.get("status") or "-", n.get("axis") or "-", r["score"],
+            (r.get("indexed_at") or "?")[:16], n.get("id", ""), excerpt(r["text"], 80))
     more = "  (+%d곳)" % r["dups"] if r.get("dups") else ""
     return "%s:%d-%d  [%s]  %.2f  %s%s" % (short(r["path"]), r["start"], r["end"],
                                           r["heading"], r["score"], excerpt(r["text"]), more)

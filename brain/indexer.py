@@ -115,6 +115,8 @@ def _build(cfg=None, embed=False, log=None):
         for s, e, h, t in chunk_lines(lines, cfg["chunk_max_lines"], title):
             chunks.append({"path": path, "axis": axis, "start": s, "end": e,
                            "heading": h, "mtime": st.st_mtime, "text": t})
+    recs = record_chunks(cfg)
+    chunks.extend(recs)
     os.makedirs(DATA, exist_ok=True)
     atomic_write(os.path.join(DATA, "index.json"),
                  json.dumps({"generated": time.time(), "records": records}, ensure_ascii=False))
@@ -122,15 +124,61 @@ def _build(cfg=None, embed=False, log=None):
                  "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
     md = render_index_md(records, cfg["index_md_max_lines"])
     atomic_write(os.path.join(DATA, "INDEX.md"), md)
-    res = {"files": len(records), "chunks": len(chunks), "sec": time.time() - t0,
+    res = {"files": len(records), "chunks": len(chunks), "records": len(recs), "sec": time.time() - t0,
            "index_md_lines": md.count("\n")}
     if embed:  # 임베딩 실패(ollama 꺼짐 등)가 색인 자체를 깨뜨리지 않게
         try:
             from .embed import sync
-            res["embed"] = sync(chunks, cfg, log=log)
+            # 기록 원본 조각은 기본으로 임베딩하지 않는다(처리 부담 — 켜려면 config embed.records=true). 검색은 BM25 로 잡힌다
+            emb = chunks if cfg.get("embed", {}).get("records") else [c for c in chunks if not c["path"].startswith("rec:")]
+            res["embed"] = sync(emb, cfg, log=log)
         except Exception as e:
             res["embed_error"] = "%s: %s" % (type(e).__name__, e)
     return res
+
+
+RECORD_NAME = {"decision": "결정", "todo": "할 일", "note": "지식"}
+RECORD_SKIP = {"기록 키", "원문 생략", "date:검토 올린 날:is_datetime", "date:날짜:is_datetime",
+               "date:GitHub 조회 시각:is_datetime", "표시 ID", "마지막 편집"}
+
+
+def record_chunks(cfg):
+    """기록 체계 로컬 원본 표(결정·할 일·지식 조사·운영법·초안)를 검색 조각으로. 표가 없으면 빈 목록(색인은 안 깨짐).
+    path = rec:<db>/<표시 ID> · heading = 'DEC-12 제목' · indexed_at = 그 행이 마지막으로 바뀐 시각."""
+    try:
+        import sqlite3
+        from .record import cfg as rcfg
+        dbp = rcfg()["db"]
+        if not os.path.exists(dbp):
+            return []
+        con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        rows = [dict(r) for r in con.execute("SELECT * FROM records")]
+        con.close()
+    except Exception:
+        return []
+    from .record import parse_ts
+    out = []
+    for r in rows:
+        try:
+            props = json.loads(r["props"] or "{}")
+        except ValueError:
+            props = {}
+        lines = []
+        for k, v in props.items():
+            if k in RECORD_SKIP or v in ("", None, [], "__NO__"):
+                continue
+            if isinstance(v, list):
+                v = ", ".join(str(x) for x in v)
+            lines.append("%s: %s" % (k, v))
+        t = parse_ts(r.get("updated_at"))
+        out.append({"path": "rec:%s/%s" % (r["db"], r["page_id"]), "axis": "기록", "start": 0, "end": 0,
+                    "heading": "%s %s" % (r["display_id"], r.get("title") or ""),
+                    "mtime": t.timestamp() if t else 0, "text": "\n".join(lines),
+                    "indexed_at": r.get("updated_at"), "record": {"db": RECORD_NAME.get(r["db"], r["db"]),
+                                                                  "id": r["display_id"], "status": r.get("status"),
+                                                                  "axis": r.get("axis")}})
+    return out
 
 
 _KEY = re.compile(r"(인계|PLAN|README|CLAUDE|결정|운영법|_규칙|INDEX|POLICY)", re.I)
