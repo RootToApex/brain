@@ -17,7 +17,7 @@ from .db import changelog, meta_get, meta_set, tx
 from .notion import T_CREATE, T_UPDATE, NotionError, create_pages, relay, update_page
 
 KEY = "policy:ACME"
-DEFAULT = {"path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 4000, "model": "sonnet",
+DEFAULT = {"path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet",
            "title": "ACME POLICY.md 사본 (읽기 전용 · AI 관리)", "own_write_slack_sec": 180}
 
 

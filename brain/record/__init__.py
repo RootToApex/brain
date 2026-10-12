@@ -70,7 +70,7 @@ DEFAULTS = {
     "mirror": {"page_size": 25, "slack_sec": 300, "max_pages": 4, "every_min": 30, "night": [2, 6],
                "full_max_hours": 36, "body_cap": 30, "body_batch": 5},
     "backup": {"dir": "~/.local/state/brain/backup", "keep": {"keep_daily": 7, "keep_weekly": 5, "keep_monthly": 12}},
-    "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000},
+    "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet"},
     "conv_days": 30,
 }
 
