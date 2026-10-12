@@ -104,12 +104,14 @@ def run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=
             if q["src"] == "conv":
                 if m == "rg":
                     rs = conv.rg_search(q["q"], k, days=days)
+                elif m == "rerank":
+                    rs = conv.rerank(q["q"], conv.search(q["q"], 20, mode="hybrid", corpus=corpus))[:k]
                 else:
                     rs = conv.search(q["q"], k, mode=m, corpus=corpus)
                 pos, loose, win = _hit_conv(q, rs, gw)
                 top = [(r["uuid"][:8], r["session_id"][:8], (r["ts"] or "")[:16], r.get("via")) for r in rs]
             else:
-                rs = record_kw(q["q"], k, nch) if m == "rg" else record_search(q["q"], k, m, nch)
+                rs = record_kw(q["q"], k, nch) if m == "rg" else record_search(q["q"], k, "hybrid" if m == "rerank" else m, nch)
                 pos, loose, win = _hit_record(q, rs)
                 top = [r["heading"][:30] for r in rs]
             rec["res"][m] = {"pos": pos, "loose": loose, "win": win, "top": top}
@@ -151,7 +153,7 @@ def summarize(rows, modes):
 
 
 def render(rep):
-    modes = [m for m in ("rg", "bm25", "hybrid", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
+    modes = [m for m in ("rg", "bm25", "hybrid", "rerank", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
     L = ["# 검색 시험 %s (상위 %d, 대화 색인 %s · 범위 %s · 조각 %d · rg 는 최근 %s일)" % (
         rep["made_at"], rep["k"], rep["corpus"]["built_at"],
         ("최근 %s일" % rep["corpus"]["days"]) if rep["corpus"].get("days") else "남은 대화 전부", rep["corpus"]["pieces"], rep["days"]), "",

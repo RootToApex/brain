@@ -15,6 +15,7 @@ def main(argv=None):
     s.add_argument("-k", type=int, default=8)
     s.add_argument("--axis", help="축 거르기(기록 = 로컬 결정·할 일·지식 원본만)")
     s.add_argument("--source", choices=["docs", "conv"], default="docs", help="conv = 대화 원문(메시지 단위)")
+    s.add_argument("--rerank", action="store_true", help="conv: 상위 20 을 haiku 로 재정렬(질문당 모델 1회)")
     sp.add_parser("embed", help="청크 임베딩 증분 갱신 (data/vectors.f32)")
     ci = sp.add_parser("conv-index", help="대화 원문 색인(메시지 단위 BM25). --embed 는 bge-m3(무거움)")
     ci.add_argument("--days", type=int, default=30, help="최근 N일(0 = 남아 있는 전부)")
@@ -51,7 +52,9 @@ def main(argv=None):
     elif args.cmd == "search":
         if args.source == "conv":
             from . import conv
-            rs = conv.search(args.query, args.k, mode=args.mode)
+            rs = conv.search(args.query, max(args.k, 20) if args.rerank else args.k, mode=args.mode)
+            if args.rerank:
+                rs = conv.rerank(args.query, rs)[:args.k]
             for r in rs:
                 print(conv.fmt(r))
         else:

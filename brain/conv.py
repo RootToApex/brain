@@ -24,7 +24,7 @@ from .text import tokenize
 
 CONV_DIR = os.path.join(DATA, "conv")
 PIECE_CHARS = 2000  # 임베딩 입력 상한(config embed.max_chars)과 같은 크기로 자른다 — 조각 수 = 임베딩 호출 단위
-CTX_CHARS = 400     # 오너 메시지 첫 조각의 임베딩에 붙이는 '바로 앞 허브 응답' 끝부분(짧은 승인·지시가 무엇에 대한 것인지)
+CTX_CHARS = 0       # 오너 메시지 첫 조각 임베딩에 앞 허브 응답 끝부분을 붙이는 길이. 붙이면 순위가 나빠져 끔(0)
 
 
 def _rec_cfg():
@@ -359,3 +359,41 @@ def fmt(r, n=110):
     return "%s [%s] 세션 %s · 메시지 %s · %s:%d%s\n    %s" % (
         (r["ts"] or "")[:16], r["role"], (r["session_id"] or "")[:8], r["uuid"], r["file"].replace(os.path.expanduser("~"), "~"),
         r["line"], idx, snip)
+
+
+# ---------- 상위 20 재정렬(작은 모델, 질문당 1회) — 허브가 대화 검색을 직접 부를 때만. 주입 훅에는 쓰지 않는다 ----------
+
+RERANK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["order"],
+                 "properties": {"order": {"type": "array", "items": {"type": "string"},
+                                          "description": "질문에 답이 되는 순서로 후보 번호(r1…). 관련 없는 것은 빼도 됨"}}}
+RERANK_PROMPT = """질문에 답하는 원문을 고르는 일이다. 아래 후보(대화 메시지) 중 질문의 답이 직접 적힌 것, 특히 그 결정·지시를
+처음 한 오너 메시지나 그 답을 말한 메시지를 앞으로 오게 순서를 매겨라. 같은 내용을 나중에 요약·되풀이한 것은 뒤로.
+
+질문: {q}
+
+{cands}
+"""
+
+
+def rerank(query, results, model="haiku", timeout=120):
+    """results(검색 상위 20 안팎) → 재정렬한 목록. 실패하면 원래 순서(절대 안 깨짐)."""
+    if len(results) < 2:
+        return results
+    from .record.claude import ClaudeError, run_extract
+    lines = []
+    for i, r in enumerate(results, 1):
+        lines.append("[r%d · %s · %s] %s" % (i, r["role"], (r["ts"] or "")[:16], re.sub(r"\s+", " ", r["text"])[:500]))
+    try:
+        out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout)
+    except ClaudeError:
+        return results
+    order, seen = [], set()
+    for x in out.get("order") or []:
+        m = re.match(r"r(\d+)$", str(x).strip())
+        if m and 1 <= int(m.group(1)) <= len(results) and int(m.group(1)) not in seen:
+            seen.add(int(m.group(1)))
+            order.append(results[int(m.group(1)) - 1])
+    order += [r for i, r in enumerate(results, 1) if i not in seen]
+    for r in order:
+        r["via"] = (r.get("via") or "") + "+재정렬"
+    return order
