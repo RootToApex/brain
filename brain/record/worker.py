@@ -95,10 +95,9 @@ def run(c=None, no_sync=False, extract=True, send=True):
         from . import policy
         night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"])
         try:
-            if no_sync or not c.get("policy", {}).get("enabled", True):
+            if no_sync:
                 raise OSError("끔")
-            src_sha = policy.source(c)[1]
-            pol = (meta_get(con, "policy_src_hash") != src_sha) or bool(meta_get(con, "policy_progress"))
+            pol = bool(policy.pending(con, c))
         except OSError:
             pol = False
         need = need or pol or bool(night and con.execute("SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
@@ -214,15 +213,16 @@ def run(c=None, no_sync=False, extract=True, send=True):
             except Exception as e:
                 log(c, "대화 색인 실패 %s" % e)
             meta_set(con, "last_sync", now_iso())
-        # POLICY 사본: 원본 해시가 바뀌었거나 오너 편집 처리할 때만 호출
+        # 로컬 md 사본(POLICY·블로그 글·보고서): 원본 해시가 바뀐 것만, 사용량 예산 안에서
         if send and pol:
             try:
                 from .send import allow_ids as _ids
-                res["policy"] = policy.run(con, c, _ids(con, c), cost_box)
-                if res["policy"].get("error"):
-                    stage_err(con, "POLICY 사본", "노션", res["policy"]["error"])
+                res["copies"] = policy.run_all(con, c, _ids(con, c), cost_box)
+                errs = {k: v["error"] for k, v in res["copies"].items() if isinstance(v, dict) and v.get("error")}
+                if errs:
+                    stage_err(con, "POLICY 사본", "노션", str(errs)[:300])
                 else:
-                    stage_ok(con, "POLICY 사본", str(res["policy"])[:200])
+                    stage_ok(con, "POLICY 사본", str(res["copies"])[:200])
             except Exception as e:
                 stage_err(con, "POLICY 사본", "노션", e)
         res["cost"] = round(sum(cost_box), 4)

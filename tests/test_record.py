@@ -27,6 +27,8 @@ def mk_cfg(tmp):
               "segment_chars": 400, "overlap_chars": 50, "uncertain_wait_sec": 0})
     c["config_git"] = dict(c["config_git"], dir=os.path.join(tmp, "dotclaude"))
     c["policy"] = {"enabled": False, "path": os.path.join(tmp, "POLICY.md")}  # 실제 POLICY.md·노션을 건드리지 않게
+    c["blog"] = {"enabled": False, "globs": []}
+    c["report"] = {"enabled": False, "files": []}
     c["backup"] = {"dir": os.path.join(tmp, "backup"), "keep": {}}
     c["budget"] = {"enabled": False}  # 실제 사용량 파일에 시험 결과가 흔들리지 않게(예산 시험은 따로)
     with open(c["allowlist"], "w") as f:

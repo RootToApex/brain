@@ -165,10 +165,31 @@ def cmd_status(a, c):
 
 
 def cmd_review(a, c):
-    """주간 검토(기계 부분): 확인 필요·인용 불일치·안 묶인 훅 후보·실패 구간을 모아 보고서로."""
+    """주간 검토: 모델 판정(지식 초안 검증·놓친 결정 찾기, 사용량 예산 안) + 기계 부분(확인 필요·인용 불일치·안 묶인 훅 후보·실패 구간)."""
     from .. import DATA
     con = connect(c["db"])
     out = ["# 주간 검토 %s" % today(), ""]
+    if not getattr(a, "no_model", False):
+        from . import review
+        try:
+            res = review.run(con, c)
+        except Exception as e:
+            res = {"error": str(e)[:300]}
+        out.append("## 모델 판정")
+        out.append("- 예산: %s" % res.get("budget"))
+        for k in ("skip", "error"):
+            if res.get(k):
+                out.append("- %s: %s" % (k, res[k]))
+        if "notes" in res:
+            n = res["notes"]
+            out.append("- 지식 초안 %d건 → 검증됨 %d · 반려 %d · 실패 %d" % (n["want"], n["검증됨"], n["반려"], n["fail"]))
+        if "missed" in res:
+            m = res["missed"]
+            out.append("- 이어지지 않은 오너 메시지 %d개 → 놓친 결정·할 일 %d건(미확정·확인 필요로 기록)" % (m["messages"], m["missed"]))
+        if "publish_queue" in res:
+            out.append("- 노션 발행 대기열: %s" % res["publish_queue"])
+        out.append("- 비용(목록가) $%s" % res.get("cost", 0))
+        out.append("")
     out.append("## 확인 필요(로컬 원본, 담당별)")
     for r in con.execute("SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요' GROUP BY review_owner"):
         out.append("- %s %d건 · 가장 오래된 %s" % (r["review_owner"] or "미정", r["n"], r["d"]))
@@ -229,7 +250,8 @@ def main(argv=None):
     im = sp.add_parser("import-notion", help="노션 결정·할 일·지식(조사·운영법) → 로컬 원본(한 번)")
     im.add_argument("--page-size", type=int, default=100)
     im.add_argument("--no-bodies", action="store_true")
-    sp.add_parser("review")
+    rv = sp.add_parser("review")
+    rv.add_argument("--no-model", action="store_true", help="기계 부분만(모델 판정 안 함)")
     i = sp.add_parser("init")
     i.add_argument("--since")
     a = ap.parse_args(argv)

@@ -272,6 +272,81 @@ class TPolicy(Base):
         self.assertIn("error", r)
 
 
+class TCopies(Base):
+    def test_mask_contacts(self):
+        t = "연락: hong.gil@example.com · 010-1234-5678 · +82 10 9876 5432\n주소: 서울특별시 강남구 테헤란로 123\n- github.com/RootToApex"
+        m, n = policy.mask_contacts(t)
+        self.assertNotIn("example.com", m)
+        self.assertNotIn("1234-5678", m)
+        self.assertNotIn("테헤란로", m)
+        self.assertIn("github.com/RootToApex", m)  # 공개 링크는 둠
+        self.assertGreaterEqual(n, 4)
+
+    def test_specs_and_report_masked_build(self):
+        d = os.path.join(self.tmp, "blog", "초안")
+        os.makedirs(d)
+        with open(os.path.join(d, "글1.md"), "w") as f:
+            f.write("# 글\n본문\n")
+        r = os.path.join(self.tmp, "r.md")
+        with open(r, "w") as f:
+            f.write("# 보고서\n메일 a.b@c.com · 전화 010-1111-2222\n")
+        c = dict(self.c, policy={"enabled": False}, blog={"enabled": True, "globs": [os.path.join(self.tmp, "blog", "*", "*.md")]},
+                 report={"enabled": True, "files": [r]})
+        sp = policy.specs(c)
+        self.assertEqual([x["key"] for x in sp], ["blog:글1", "report:r"])
+        self.assertTrue(sp[0]["draft"])
+        text, sha = policy.source(c, sp[1])
+        ok, props, chunks, flags, miss = policy.build(c, text, sha, sp[1])
+        self.assertTrue(ok, miss)
+        body = "\n".join(chunks)
+        self.assertNotIn("a.b@c.com", body)
+        self.assertNotIn("1111-2222", body)
+        self.assertEqual((props["종류"], props["기록 키"]), ("보고서", "report:r"))
+        ok, props, chunks, flags, miss = policy.build(c, *policy.source(c, sp[0]), sp[0])
+        self.assertEqual((props["종류"], props["검증"]), ("블로그 글", "초안"))
+        self.assertEqual(len(policy.pending(self.con, c)), 2)
+
+
+class TReview(Base):
+    def test_judge_and_missed(self):
+        from brain.record import review
+        write_tr(self.tmp, "a.jsonl", [line("a1", "assistant", "빌드 실패. 원인은 캐시 경로. 고쳤다."),
+                                       line("u1", "user", "앞으로 캐시는 /tmp 말고 홈 아래로 해"),
+                                       line("u2", "user", "ㅋㅋ")])
+        self.collect_all()
+        good, _ = local.create(self.con, "knowledge", {"제목": "빌드 실패", "종류": "트러블슈팅", "검증": "초안",
+                                                       "근거": "세션 S1 · 메시지 a1 · 10-12", "증상": "빌드 실패", "원인": "캐시 경로"})
+        bad, _ = local.create(self.con, "knowledge", {"제목": "지어냄", "종류": "TIL", "검증": "초안", "근거": "세션 S1 · 메시지 a1"})
+        local.create(self.con, "knowledge", {"제목": "조사", "종류": "조사", "검증": "초안", "근거": "g"})  # 판정 대상 아님
+        seen = {}
+
+        def fake(prompt, schema, model, timeout):
+            seen.setdefault(id(schema), 0)
+            seen[id(schema)] += 1
+            if schema is review.JUDGE_SCHEMA:
+                self.assertIn("★근거", prompt)
+                return {"results": [{"id": good, "verdict": "검증됨", "reason": "원문 일치"},
+                                    {"id": bad, "verdict": "반려", "reason": "원문에 없음"}]}, {"cost": 0.001}
+            self.assertIn("[o1", prompt)
+            return {"results": [{"msg": "o1", "missed": True, "kind": "결정", "title": "캐시는 홈 아래", "content": "c",
+                                 "quote": "앞으로 캐시는"}, {"msg": "o2", "missed": False}]}, {"cost": 0.001}
+        msgs = [dict(r) for r in self.con.execute("SELECT * FROM messages WHERE role='user' ORDER BY ts")]
+        with mock.patch.object(review, "run_extract", fake):
+            st = review.judge_notes(self.con, self.c, [])
+            mi = review.find_missed(self.con, self.c, [], msgs=msgs)
+        self.assertEqual((st["검증됨"], st["반려"], st["want"]), (1, 1, 2))
+        self.assertEqual(local.get(self.con, good)["status"], "검증됨")
+        b = json.loads(local.get(self.con, bad)["props"])
+        self.assertEqual((b["검증"], b["검토"]), ("초안", "확인 필요"))
+        self.assertIn("원문에 없음", b["주간 검토 판정"])
+        self.assertEqual(mi["missed"], 1)
+        r = self.con.execute("SELECT props FROM records WHERE record_key LIKE 'miss:%'").fetchone()
+        p = json.loads(r[0])
+        self.assertEqual((p["상태"], p["검토"], p["포착 경로"]), ("미확정", "확인 필요", ["주간 검토"]))
+        # 검증된 트러블슈팅은 노션 발행 대기열로
+        self.assertEqual(send.publish_verified(self.con, self.c)["대기"], 1)
+
+
 class TConv(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

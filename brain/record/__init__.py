@@ -72,6 +72,7 @@ DEFAULTS = {
     "backup": {"dir": "~/.local/state/brain/backup", "keep": {"keep_daily": 7, "keep_weekly": 5, "keep_monthly": 12}},
     "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet"},
     "conv_days": 30,
+    "review_model": "haiku",                           # 주간 검토 판정 모델
 }
 
 KINDS = ["결정", "번복", "철회", "할 일", "지식", "미결 논의", "허브 질문"]
