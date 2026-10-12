@@ -83,8 +83,25 @@ def _hit_record(q, rs):
     return pos, None, pos
 
 
-def run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=None, all_corpus=None, log=print):
-    qs = load_questions()
+def conv_mode(m, query, k, corpus, days=30):
+    """시험 방식 하나로 대화 검색. rg·bm25·vec·hybrid · rerank(haiku 상위 20) · mq(질문 넓히기) ·
+    ce(혼합 상위 40 교차 재정렬, 앞 순위와 섞음) · mqce(넓히기 + 교차 = 대화 검색 기본값)."""
+    if m == "rg":
+        return conv.rg_search(query, k, days=days)
+    if m == "rerank":
+        return conv.rerank(query, conv.search(query, 20, mode="hybrid", corpus=corpus))[:k]
+    if m == "mq":
+        return conv.deep_search(query, k, corpus=corpus, ce=False)
+    if m == "ce":
+        return conv.deep_search(query, k, corpus=corpus, expand_q=False)
+    if m == "mqce":
+        return conv.deep_search(query, k, corpus=corpus)
+    return conv.search(query, k, mode=m, corpus=corpus)
+
+
+def run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=None, all_corpus=None, log=print,
+        qpath=None, tag=""):
+    qs = load_questions(qpath or QPATH)
     t0 = time.time()
     corpus = corpus or conv.Corpus()
     if with_all and all_corpus is None:
@@ -101,32 +118,29 @@ def run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=
     for q in qs:
         rec = {"id": q["id"], "src": q["src"], "when": q["when"], "style": q["style"], "q": q["q"], "res": {}}
         for m in modes:
+            t1 = time.time()
             if q["src"] == "conv":
-                if m == "rg":
-                    rs = conv.rg_search(q["q"], k, days=days)
-                elif m == "rerank":
-                    rs = conv.rerank(q["q"], conv.search(q["q"], 20, mode="hybrid", corpus=corpus))[:k]
-                else:
-                    rs = conv.search(q["q"], k, mode=m, corpus=corpus)
+                rs = conv_mode(m, q["q"], k, corpus, days)
                 pos, loose, win = _hit_conv(q, rs, gw)
                 top = [(r["uuid"][:8], r["session_id"][:8], (r["ts"] or "")[:16], r.get("via")) for r in rs]
             else:
-                rs = record_kw(q["q"], k, nch) if m == "rg" else record_search(q["q"], k, "hybrid" if m == "rerank" else m, nch)
+                rs = record_kw(q["q"], k, nch) if m == "rg" else record_search(q["q"], k, m if m in ("bm25", "vec", "hybrid") else "hybrid", nch)
                 pos, loose, win = _hit_record(q, rs)
                 top = [r["heading"][:30] for r in rs]
-            rec["res"][m] = {"pos": pos, "loose": loose, "win": win, "top": top}
+            rec["res"][m] = {"pos": pos, "loose": loose, "win": win, "top": top, "sec": round(time.time() - t1, 2)}
         if with_all and q["src"] == "conv":
             rs = conv.search(q["q"], k, mode="bm25", corpus=all_corpus)
             pos, loose, win = _hit_conv(q, rs, gw)
             rec["res"]["bm25_all"] = {"pos": pos, "loose": loose, "win": win}
         rows.append(rec)
     rep = {"made_at": time.strftime("%Y-%m-%d %H:%M"), "k": k, "days": days, "corpus": corpus.meta,
+           "questions": os.path.relpath(qpath or QPATH, ROOT),
            "corpus_all": all_corpus.meta if all_corpus else None, "record_rows": len(nch), "rows": rows,
            "sec": round(time.time() - t0, 1)}
     rep["summary"] = summarize(rows, list(modes) + (["bm25_all"] if with_all else []))
     out_dir = out_dir or os.path.join(DATA, "t4")
     os.makedirs(out_dir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = time.strftime("%Y%m%d-%H%M%S") + (("-" + tag) if tag else "")
     with open(os.path.join(out_dir, "t4-%s.json" % stamp), "w", encoding="utf-8") as f:
         json.dump(rep, f, ensure_ascii=False, indent=1)
     md = render(rep)
@@ -152,14 +166,20 @@ def summarize(rows, modes):
     return out
 
 
+def latency(rows, m):
+    ts = [r["res"][m]["sec"] for r in rows if r["src"] == "conv" and m in r["res"] and "sec" in r["res"][m]]
+    return "%.1f · %.1f" % (sum(ts) / len(ts), max(ts)) if ts else "-"
+
+
 def render(rep):
-    modes = [m for m in ("rg", "bm25", "hybrid", "rerank", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
-    L = ["# 검색 시험 %s (상위 %d, 대화 색인 %s · 범위 %s · 조각 %d · rg 는 최근 %s일)" % (
-        rep["made_at"], rep["k"], rep["corpus"]["built_at"],
+    modes = [m for m in ("rg", "bm25", "hybrid", "rerank", "mq", "ce", "mqce", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
+    L = ["# 검색 시험 %s (%s · 상위 %d, 대화 색인 %s · 범위 %s · 조각 %d · rg 는 최근 %s일)" % (
+        rep["made_at"], rep.get("questions", "tests/t4_questions.json"), rep["k"], rep["corpus"]["built_at"],
         ("최근 %s일" % rep["corpus"]["days"]) if rep["corpus"].get("days") else "남은 대화 전부", rep["corpus"]["pieces"], rep["days"]), "",
         "| 갈래 | 문항 | " + " | ".join(modes) + " |", "|---|---|" + "---|" * len(modes)]
     for g, v in rep["summary"].items():
         L.append("| %s | %d | %s |" % (g, v["n"], " | ".join(str(v.get(m, "-")) for m in modes)))
+    L.append("| 대화 질문당 지연(평균·최대 초) | | %s |" % " | ".join(latency(rep["rows"], m) for m in modes))
     L += ["", "| # | 갈래 | 질문 | " + " | ".join(modes) + " |", "|---|---|---|" + "---|" * len(modes)]
     for r in rep["rows"]:
         cells = []
