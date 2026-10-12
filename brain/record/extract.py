@@ -13,6 +13,7 @@
 """
 import hashlib
 import json
+import os
 
 from . import KINDS, now_iso, today
 from .claude import ClaudeError, run_extract
@@ -266,6 +267,20 @@ def hints_for(con, seg, idmap):
     return ("\n11. " + "; ".join(hs)) if hs else ""
 
 
+def session_label(c, seg):
+    """프롬프트에 넘길 세션 표시: 세션 ID + 작업 폴더 이름(+ 폴더가 가리키는 축 힌트)."""
+    sid = seg["session_id"]
+    try:
+        folder = os.path.basename(os.path.dirname(seg["file"] or ""))
+    except (KeyError, IndexError, TypeError):
+        folder = ""
+    if not folder:
+        return sid
+    ax = (c.get("folder_axes") or {}).get(folder)
+    hint = " → 이 폴더의 일이면 축 '%s' 가능성이 큼(내용이 다르면 따른다)" % ax if ax in c["axes"] else ""
+    return "%s · 작업 폴더 %s%s" % (sid, folder, hint)
+
+
 def extract_segment(con, c, seg, mode=None):
     """구간 하나 추출. 성공이면 (후보 수, meta), 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로.
     mode: slim(기본 — 오너 발화 중심 + 트러블슈팅 따로) / full(구간 전체, 모든 종류)."""
@@ -275,14 +290,14 @@ def extract_segment(con, c, seg, mode=None):
     model = c["extract_model"] if mode == "full" else c.get("slim_model", c["extract_model"])
     if mode == "full":
         body, idmap = render(con, seg)
-        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), session=seg["session_id"],
+        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), session=session_label(c, seg),
                                body=body, hints=hints_for(con, seg, idmap)), SCHEMA, idmap)]
     else:
         body, idmap, owners = render_slim(con, seg, c.get("slim_hub_chars", 1500))
         jobs = []
         if owners:
             jobs.append((PROMPT_SLIM.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body),
-                                            session=seg["session_id"], body=body, hints=hints_for(con, seg, idmap)),
+                                            session=session_label(c, seg), body=body, hints=hints_for(con, seg, idmap)),
                          SCHEMA_SLIM, idmap))
         tsu = ts_units(con, seg) if c.get("ts_path", True) else []
         if tsu:
@@ -290,7 +305,7 @@ def extract_segment(con, c, seg, mode=None):
             for i, (u, t) in enumerate(tsu, 1):
                 tmap["t%d" % i] = dict(u, context=False)
                 tl.append("[t%d · 허브 · %s] %s" % (i, (u["ts"] or "")[:16], t[:c.get("ts_max_chars", 6000)]))
-            jobs.append((PROMPT_TS.format(axes=axes, session=seg["session_id"], body="\n\n".join(tl)), SCHEMA_TS, tmap))
+            jobs.append((PROMPT_TS.format(axes=axes, session=session_label(c, seg), body="\n\n".join(tl)), SCHEMA_TS, tmap))
     with tx(con):
         con.execute("UPDATE segments SET status='추출 중', attempts=attempts+1, updated_at=? WHERE id=?", (now_iso(), seg["id"]))
         if jobs:

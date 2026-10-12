@@ -192,6 +192,23 @@ class TExtract(Base):
         cd = dict(self.con.execute("SELECT * FROM candidates").fetchone())
         self.assertEqual((cd["src_uuid"], cd["src_start"], cd["src_end"], cd["proposal_uuid"]), ("u1", 0, 1, "a1"))
 
+    def test_prompt_has_axes_and_folder_hint(self):
+        seen = []
+
+        def f(prompt, schema, model, timeout):
+            seen.append(prompt)
+            return {"items": [], "unresolved": []}, {"cost": 0.01, "session_id": "x"}
+        self.c["extract_mode"] = "full"
+        self.c["folder_axes"] = {"proj": "frontend"}
+        seg = dict(self.seg, file="/x/projects/proj/a.jsonl")
+        with mock.patch.object(extract, "run_extract", f):
+            extract.extract_segment(self.con, self.c, seg)
+        for ax in ("backend", "frontend", "tools", "research", "미정"):
+            self.assertIn(ax, seen[0])
+        self.assertIn("tools = ", seen[0])
+        self.assertIn("작업 폴더 proj", seen[0])
+        self.assertIn("축 'frontend'", seen[0])
+
     def test_failure_is_not_zero(self):
         def boom(*a, **k):
             raise ClaudeError("출력 잘림", "max_tokens")
@@ -625,6 +642,28 @@ class TRecCli(Base):
         self.rec("quote", "원문", "status", "미확정", title="d")  # 명시한 --status 는 그대로
         self.assertEqual(self.status_of("d"), "미확정")
         self.assertEqual(self.rec("quote", "오너 원문", title="a"), 0)  # 중복 요청도 성공
+
+    def test_rec_takes_new_axes(self):
+        self.rec("axis", "tools", "quote", "q", title="ax1")
+        self.assertEqual(self.con.execute("SELECT axis FROM records WHERE title='ax1'").fetchone()[0], "tools")
+        self.rec("axis", "없는축", title="ax2")
+        self.assertEqual(self.con.execute("SELECT axis FROM records WHERE title='ax2'").fetchone()[0], "미정")
+
+    def test_set_axis(self):
+        from brain.record import __main__ as m
+        import argparse
+        self.rec("axis", "없는축", title="sx")
+        did = self.con.execute("SELECT page_id FROM records WHERE title='sx'").fetchone()[0]
+        self.assertIn("축 판정 안 됨", rp(self.con, self.con.execute("SELECT record_key FROM records WHERE title='sx'").fetchone()[0])["검토 사유"])
+        with mock.patch("sys.stdout"):
+            self.assertEqual(m.cmd_set_axis(argparse.Namespace(id=did, axis="없는축"), self.c), 1)  # 목록 밖 거부
+            self.assertEqual(m.cmd_set_axis(argparse.Namespace(id=did, axis="backend"), self.c), 0)
+        r = self.con.execute("SELECT axis, props, record_key FROM records WHERE title='sx'").fetchone()
+        p = json.loads(r["props"])
+        self.assertEqual((r["axis"], p["축"]), ("backend", "backend"))
+        self.assertNotIn("축 판정 안 됨", p["검토 사유"])  # 다른 사유(확정 아님)는 남는다
+        self.assertIn("확정 아님", p["검토 사유"])
+        self.assertEqual(self.con.execute("SELECT kind FROM changelog ORDER BY id DESC LIMIT 1").fetchone()[0], "로컬 행 축 변경(set-axis)")
 
     def test_confirm(self):
         from brain.record import __main__ as m

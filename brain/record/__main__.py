@@ -3,7 +3,7 @@
   python3 -m brain.record worker [--no-sync] [--no-send] [--no-extract]
   python3 -m brain.record rec 결정|할일|지식 --title .. --content .. --evidence .. [--quote ..] [--axis ..] ...
   python3 -m brain.record recall <축> [작업어 ...]      # 로컬 원본에서
-  python3 -m brain.record show DEC-12 | note-verify KNW-3 | confirm DEC-12 | import-notion
+  python3 -m brain.record show DEC-12 | note-verify KNW-3 | confirm DEC-12 | set-axis DEC-12 <축> | import-notion
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -155,6 +155,33 @@ def cmd_confirm(a, c):
     return 0
 
 
+def cmd_set_axis(a, c):
+    """행의 축을 바꾼다(축 목록 안에서만). '축 판정 안 됨(…)' 검토 사유는 지운다. 변경 이력(changelog)에 남는다."""
+    from .local import get, update
+    if a.axis not in c["axes"]:
+        print("축 목록에 없음: %s (가능: %s)" % (a.axis, ", ".join(c["axes"])))
+        return 1
+    con = connect(c["db"])
+    r = get(con, a.id.upper())
+    if not r:
+        print("없음: %s" % a.id)
+        return 1
+    p = json.loads(r["props"] or "{}")
+    up = {"축": a.axis}
+    reasons = [x for x in (p.get("검토 사유") or "").split(" / ") if x]
+    left = [x for x in reasons if not x.startswith("축 판정 안 됨")]
+    if len(left) != len(reasons):
+        if left:
+            up["검토 사유"] = " / ".join(left)
+        else:
+            up.update({k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동",
+                                         "date:검토 올린 날:start", "date:검토 올린 날:is_datetime")})
+    with tx(con):
+        update(con, r["page_id"], up, "축 변경(set-axis)")
+    print("%s 축 %s → %s (남은 검토 사유: %s)" % (r["page_id"], r["axis"], a.axis, " / ".join(left) or "없음"))
+    return 0
+
+
 def cmd_import(a, c):
     from . import importer
     con = connect(c["db"])
@@ -275,6 +302,9 @@ def main(argv=None):
     nv.add_argument("id")
     cf = sp.add_parser("confirm", help="미확정 결정 → 유효")
     cf.add_argument("id")
+    sa = sp.add_parser("set-axis", help="행의 축 바꾸기(축 목록 안에서)")
+    sa.add_argument("id")
+    sa.add_argument("axis")
     im = sp.add_parser("import-notion", help="노션 결정·할 일·지식(조사·운영법) → 로컬 원본(한 번)")
     im.add_argument("--page-size", type=int, default=100)
     im.add_argument("--no-bodies", action="store_true")
@@ -303,6 +333,8 @@ def main(argv=None):
         return cmd_note_verify(a, c)
     if a.cmd == "confirm":
         return cmd_confirm(a, c)
+    if a.cmd == "set-axis":
+        return cmd_set_axis(a, c)
     if a.cmd == "import-notion":
         return cmd_import(a, c)
     if a.cmd == "review":

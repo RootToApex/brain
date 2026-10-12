@@ -36,8 +36,25 @@ DEFAULTS = {
     "notion_batch": 20,
     "uncertain_wait_sec": 20,
     "sent_stale_sec": 900,                             # '보냄' 이 이보다 오래면 결과 미확인
-    "axes": ["전역", "ACME"],
-    "axis_hints": {"ACME": "예시 제품 ACME(화면·API·배포)", "전역": "모든 프로젝트·세션 공통 작업 규칙(커밋·훅·보고 방식 등)"},
+    "axes": ["전역", "ACME", "backend", "frontend", "tools", "blog", "notes", "research", "testDemo"],
+    "axis_hints": {
+        "전역": "모든 프로젝트·세션 공통 작업 규칙(커밋·훅·보고 방식 등)",
+        "ACME": "예시 제품 ACME(화면·API·배포)",
+        "backend": "서버와 API",
+        "frontend": "화면과 부품",
+        "tools": "개발 도구와 작업 방식",
+        "blog": "개발 블로그",
+        "notes": "메모와 문서",
+        "research": "자료 조사",
+        "testDemo": "예시 쇼핑몰",
+    },
+    # 대화 작업 폴더 이름(~/.claude/projects/ 아래) → 축 힌트. 추출 프롬프트에 폴더 이름과 함께 넘긴다
+    "folder_axes": {
+        "-Users-dev-Developer-projects-ACME": "ACME",
+        "-Users-dev-Developer-projects-brain": "tools",
+        "-Users-dev-Developer-notes": "notes",
+        "-Users-dev-Developer-projects-testDemo": "testDemo",
+    },
     "title_prefix": "",                                # 시험 때 "[시험] "
     "test_only_prefix": "",                            # 비어 있지 않으면 이 접두어로 시작하는 행만 갱신(시험용)
     "allowlist": "~/.claude/hooks/notion-allow-permanent.txt",
