@@ -36,6 +36,7 @@ def summary_lines(con, c, short=False):
     L.append("미처리 구간 %d(실패 %d) · 대기열 대기 %d · 결과 미확인 %d · 대상 거부 %d · 검사 거부 %d · 실패 %d · 오너 편집 %d · 지연 %s" % (
         backlog, seg.get("실패", 0), q.get("대기", 0), q.get("결과 미확인", 0), q.get("대상 거부", 0),
         q.get("검사 거부", 0), q.get("실패", 0), q.get("오너 편집", 0), lag))
+    L += usage_lines(con, c)
     errs = [r for r in con.execute("SELECT path, parse_errors FROM files WHERE parse_errors>0")]
     if errs:
         L.append("파서 실패: %d개 파일 %d줄 — 건수 미확인" % (len(errs), sum(r["parse_errors"] for r in errs)))
@@ -57,4 +58,50 @@ def summary_lines(con, c, short=False):
         over = [k for k, v in rv.items() if v[1] > c["review_overdue_days"]]
         if over:
             L.append("먼저 처리: 기준일 %d일을 넘긴 확인 필요(%s) — 허브 첫 일" % (c["review_overdue_days"], ", ".join(over)))
+    return L
+
+
+def retro_progress(con, c, now=None):
+    """소급 남은 구간·주당 처리량·예상 완료. 처리량 = 지난 7일 실적(없으면 주간 상한 ÷ 구간당 %p)."""
+    from .db import meta_get
+    from .usage import rcfg
+    r = rcfg(c)
+    since = meta_get(con, "since")
+    if not r["enabled"] or not since:
+        return None
+    left = done7 = 0
+    for row in con.execute("SELECT status, units, updated_at FROM segments"):
+        try:
+            u0 = (json.loads(row["units"] or "[]") or [{}])[0]
+        except ValueError:
+            continue
+        if not (u0.get("ts") and u0["ts"] < since):
+            continue
+        if row["status"] != "성공":
+            left += 1
+        elif row["updated_at"] and _age_days(row["updated_at"]) is not None and _age_days(row["updated_at"]) < 7:
+            done7 += 1
+    cap_rate = r["weekly_cap_pct"] / r["per_segment_w_pct"] if r["per_segment_w_pct"] else 0
+    per_week = done7 or cap_rate
+    basis = "지난 7일 실적" if done7 else "주간 상한 %.0f%%p ÷ 구간당 %.2f%%p" % (r["weekly_cap_pct"], r["per_segment_w_pct"])
+    eta = None
+    if left and per_week:
+        eta = (datetime.date.today() + datetime.timedelta(days=7.0 * left / per_week)).isoformat()
+    return {"left": left, "per_week": round(per_week), "basis": basis, "eta": eta}
+
+
+def usage_lines(con, c):
+    from .usage import rcfg, week_usage
+    try:
+        w = week_usage(con, c)
+    except Exception:
+        return []
+    r = rcfg(c)
+    L = ["이번 주 기록 체계 사용량(주간 %%p 추정): 라이브 %.2f(호출 %d · 측정 %.0f · 구간당 %.2f 추정 %.2f) · 소급 %.2f / 상한 %.0f"
+         % (w["live"]["used"], w["live"]["calls"], w["live"]["measured"], r["per_segment_w_pct"], w["live"]["estimate"],
+            w["retro"]["used"], r["weekly_cap_pct"])]
+    p = retro_progress(con, c)
+    if p:
+        L.append("소급: 남은 구간 %d · 주당 %d구간(%s) · 예상 완료 %s · 밤 %02d~%02d시만" % (
+            p["left"], p["per_week"], p["basis"], p["eta"] or "-", r["hours"][0], r["hours"][1]))
     return L

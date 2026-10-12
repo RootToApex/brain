@@ -160,3 +160,62 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+# ---------- 라이브·소급 몫 주간 사용량(소급은 주간 상한 안에서만) ----------
+
+RETRO_DEFAULT = {"enabled": True, "since": "2026-01-01T00:00:00Z", "hours": [1, 7], "weekly_cap_pct": 10.0,
+                 "per_segment_w_pct": 0.06}
+
+
+def rcfg(c):
+    d = dict(RETRO_DEFAULT)
+    d.update(c.get("retro_run") or {})
+    return d
+
+
+def log_call(con, kind, rate, seg_id=None):
+    w = ((rate or {}).get("unifiedWindows") or {})
+    sd, fh = w.get("seven_day") or {}, w.get("five_hour") or {}
+    con.execute("INSERT INTO usage_log(ts,kind,seg_id,w_util,f_util,w_rst) VALUES(datetime('now'),?,?,?,?,?)",
+                (kind, seg_id, sd.get("utilization"), fh.get("utilization"), sd.get("resetsAt")))
+
+
+def week_usage(con, c, now=None):
+    """이번 주간 창(seven_day resetsAt 같은 것)의 몫별 사용량. 측정 = 호출 사이 주간 util 증가분을 그 호출 몫으로(1%p 단위라 거칠다),
+    추정 = 호출 구간 수 × 구간당 주간 %p(기본 0.06). 쓰는 값 = 둘 중 큰 것. → {kind: {...}}"""
+    rows = [dict(r) for r in con.execute("SELECT * FROM usage_log ORDER BY id")]
+    rst = next((r["w_rst"] for r in reversed(rows) if r["w_rst"]), None)
+    per = rcfg(c)["per_segment_w_pct"]
+    out = {k: {"calls": 0, "measured": 0.0, "estimate": 0.0} for k in ("live", "retro")}
+    prev = None
+    for r in rows:
+        if rst and r["w_rst"] != rst:
+            prev = None
+            continue
+        k = r["kind"] if r["kind"] in out else "live"
+        out[k]["calls"] += 1
+        if prev is not None and r["w_util"] is not None and prev["w_util"] is not None and r["w_util"] > prev["w_util"]:
+            out[k]["measured"] += 100 * (r["w_util"] - prev["w_util"])
+        if r["w_util"] is not None:
+            prev = r
+    for k, v in out.items():
+        v["estimate"] = round(v["calls"] * per, 2)
+        v["measured"] = round(v["measured"], 2)
+        v["used"] = max(v["measured"], v["estimate"])
+    out["window_reset"] = rst
+    return out
+
+
+def retro_gate(con, c, now=None):
+    """소급 구간을 지금 처리해도 되나: 밤 시간대 + 이번 주 소급 몫 상한 + 5시간 창 규칙(gate)."""
+    r = rcfg(c)
+    now = now or time.time()
+    lo, hi = r["hours"]
+    h = time.localtime(now).tm_hour
+    if not (lo <= h < hi):
+        return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
+    u = week_usage(con, c)["retro"]
+    if u["used"] >= r["weekly_cap_pct"]:
+        return False, "이번 주 소급 몫 %.1f%%p ≥ 상한 %.0f%%p" % (u["used"], r["weekly_cap_pct"])
+    return gate(dict(c, retro=False), now)

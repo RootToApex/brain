@@ -4,6 +4,7 @@
 → (하루 1회) GitHub 사본(로컬)·지식 발행·백업·대화 색인 → POLICY 사본(원본이 바뀌었을 때만).
 """
 import fcntl
+import json
 import os
 import time
 
@@ -79,7 +80,10 @@ def run(c=None, no_sync=False, extract=True, send=True):
         # 수집
         try:
             from .collect import collect, segment
-            n, errs, bad = collect(con, c, since)
+            from .usage import rcfg
+            # 소급(기준 시각 앞): 같은 작업자가 같은 표로 모은다. 추출은 밤·주간 소급 상한 안에서만(아래)
+            csince = min(since, rcfg(c)["since"]) if rcfg(c)["enabled"] and rcfg(c).get("since") else since
+            n, errs, bad = collect(con, c, csince)
             made = segment(con, c)
             res.update({"new_messages": n, "parse_errors": errs, "segments_made": made})
             if errs:
@@ -123,11 +127,28 @@ def run(c=None, no_sync=False, extract=True, send=True):
             from .usage import bcfg
             cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
             ok = fail = 0
+            from .usage import log_call, rcfg, retro_gate
             segs = [dict(r) for r in con.execute(
                 "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
             for seg in segs:
+                u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
+                seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
+            segs.sort(key=lambda x: (x["_retro"], x["id"]))  # 라이브 먼저
+            retro_skipped = 0
+            for seg in segs:
                 if time.time() > stop_at:
                     break
+                if seg["_retro"]:
+                    okr, why_r = retro_gate(con, c)
+                    if not okr:
+                        retro_skipped += 1
+                        res["retro"] = why_r
+                        continue
+                    if rcfg(c).get("skip_no_owner", True) and not any(u.get("role") == "user" for u in json.loads(seg["units"])):
+                        with tx(con):  # 제외 규칙 b: 오너 발화 0 구간은 모델을 안 부른다
+                            con.execute("UPDATE segments SET status='성공', reason='소급: 오너 발화 없음 — 모델 안 부름', updated_at=? WHERE id=?",
+                                        (now_iso(), seg["id"]))
+                        continue
                 if counter(con, today(), "extract_calls") >= cap:
                     res["backlog"] = "하루 상한 %d 도달" % cap
                     break
@@ -138,6 +159,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                     k, meta = extract_segment(con, c, seg)
                     ok += 1
                     cost_box.append(meta["cost"])
+                    if meta.get("calls", 1):
+                        log_call(con, "retro" if seg["_retro"] else "live", meta.get("rate"), seg["id"])
                     w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
                     if bcfg(c)["enabled"] and w.get("utilization") is not None and \
                             100 * w["utilization"] >= bcfg(c)["five_hour_max"]:
@@ -151,6 +174,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                                     ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
                     stage_err(con, "추출", kind, "구간 %d: %s" % (seg["id"], str(e)[:200]))
             res.update({"extracted": ok, "extract_failed": fail})
+            if retro_skipped:
+                res["retro_waiting"] = retro_skipped
             if ok and not fail:
                 stage_ok(con, "추출", "구간 %d" % ok)
         # 훅 후보 묶기 + 후보→행

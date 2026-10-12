@@ -48,6 +48,9 @@ CREATE TABLE IF NOT EXISTS records(page_id TEXT PRIMARY KEY, db TEXT, display_id
   status TEXT, kind TEXT, always_read INTEGER DEFAULT 0, review TEXT, review_owner TEXT, review_date TEXT,
   record_key TEXT UNIQUE, props TEXT, body TEXT, notion_page_id TEXT, source TEXT, created_at TEXT, updated_at TEXT);
 CREATE INDEX IF NOT EXISTS records_db ON records(db, status);
+-- 모델 호출마다 구독 사용률(rate_limit_event). 라이브·소급 몫 주간 사용량 집계용
+CREATE TABLE IF NOT EXISTS usage_log(id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, seg_id INTEGER, w_util REAL,
+  f_util REAL, w_rst INTEGER);
 -- 노션 사본에서 사라진 행(야간 전체 순회가 끝까지 읽었을 때만). 백업·복원용으로 남긴다
 CREATE TABLE IF NOT EXISTS notion_deleted(page_id TEXT, db TEXT, title TEXT, props TEXT, deleted_at TEXT, last_seen TEXT);
 -- 페이지 본문 사본(백업용). 작업자가 만든 행은 보낸 본문, 그 밖은 '마지막 편집'이 바뀐 행을 상한 안에서 fetch

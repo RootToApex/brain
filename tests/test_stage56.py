@@ -557,6 +557,59 @@ class TBudget(Base):
         self.assertEqual({k: json.load(open(d))[k] for k in ("f_pct", "w_pct")}, {"f_pct": 15, "w_pct": 37})
 
 
+class TRetro(Base):
+    def rate(self, w, f=0.1):
+        return {"unifiedWindows": {"seven_day": {"utilization": w, "resetsAt": 999}, "five_hour": {"utilization": f}}}
+
+    def test_week_usage_and_cap(self):
+        from brain.record import usage
+        for k, w in (("live", 0.30), ("retro", 0.30), ("retro", 0.31), ("live", 0.31), ("retro", 0.33)):
+            usage.log_call(self.con, k, self.rate(w))
+        u = usage.week_usage(self.con, self.c)
+        self.assertEqual((u["retro"]["calls"], u["retro"]["measured"]), (3, 3.0))  # 0.30→0.31(+1), 0.31→0.33(+2)
+        self.assertEqual(u["live"]["measured"], 0.0)
+        self.assertEqual(u["live"]["estimate"], 0.12)
+        night = time.mktime(time.strptime("2026-10-13 03:00", "%Y-%m-%d %H:%M"))
+        noon = time.mktime(time.strptime("2026-10-13 12:00", "%Y-%m-%d %H:%M"))
+        c = dict(self.c, budget={"enabled": False}, retro_run={"weekly_cap_pct": 10})
+        self.assertFalse(usage.retro_gate(self.con, c, now=noon)[0])
+        self.assertTrue(usage.retro_gate(self.con, c, now=night)[0])
+        c2 = dict(c, retro_run={"weekly_cap_pct": 2})
+        self.assertIn("상한", usage.retro_gate(self.con, c2, now=night)[1])
+
+    def test_worker_retro_waits_and_skips_no_owner(self):
+        from brain.record import usage, status
+        meta_set(self.con, "since", "2026-10-10T00:00:00Z")
+        c = dict(self.c, since=None, retro_run={"since": "2026-09-01T00:00:00Z", "weekly_cap_pct": 10})
+        p = write_tr(self.tmp, "old.jsonl", [line("o1", "user", "옛 결정 " * 300, ts="2026-09-05T00:00:00Z"),
+                                             line("o2", "assistant", "옛 응답 " * 300, ts="2026-09-05T00:01:00Z")])
+        q = write_tr(self.tmp, "hub.jsonl", [line("h1", "assistant", "허브만 " * 400, ts="2026-09-06T00:00:00Z")], proj="-Users-x-p2")
+        for f in (p, q):
+            os.utime(f, (time.time() - 3600, time.time() - 3600))
+        calls = []
+
+        def fake(*a, **k):
+            calls.append(1)
+            return {"items": [], "unresolved": []}, {"cost": 0, "in_tokens": 1, "out_tokens": 1}
+        with mock.patch.object(usage, "retro_gate", return_value=(False, "소급은 밤(01~07시)에만")), \
+                mock.patch("brain.record.extract.run_extract", fake):
+            r = worker.run(c, no_sync=True)
+        self.assertEqual(calls, [])
+        self.assertGreaterEqual(r["retro_waiting"], 2)
+        line_ = [x for x in status.summary_lines(self.con, c) if x.startswith("소급:")][0]
+        self.assertIn("남은 구간", line_)
+        with mock.patch.object(usage, "retro_gate", return_value=(True, "ok")), \
+                mock.patch("brain.record.extract.run_extract", fake):
+            worker.run(c, no_sync=True)
+        segs = [json.loads(r[0]) for r in self.con.execute("SELECT units FROM segments")]
+        with_owner = sum(1 for u in segs if any(x["role"] == "user" for x in u))
+        self.assertEqual(len(calls), with_owner)  # 오너 말 있는 구간만 — 허브만 있는 구간은 모델 안 부름
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM segments WHERE reason LIKE '소급: 오너 발화 없음%'").fetchone()[0],
+                         len(segs) - with_owner)
+        self.assertGreater(len(segs) - with_owner, 0)
+        self.assertEqual(self.con.execute("SELECT kind FROM usage_log").fetchone()[0], "retro")
+
+
 class TLimit(unittest.TestCase):
     def test_session_limit_is_its_own_failure(self):
         with self.assertRaises(ClaudeError) as e:

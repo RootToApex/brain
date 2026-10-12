@@ -301,6 +301,8 @@ def extract_segment(con, c, seg, mode=None):
         out, m = run_extract(prompt, schema, model, c["claude_timeout_sec"])
         for k in ("cost", "in_tokens", "out_tokens"):
             meta[k] += m.get(k) or 0
+        if m.get("rate"):
+            meta["rate"] = m["rate"]
         its = out.get("items")
         if not isinstance(its, list):
             raise ClaudeError("스키마 실패", "items 없음")
