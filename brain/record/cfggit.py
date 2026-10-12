@@ -97,9 +97,8 @@ def _window(con, t0, t1):
     q = "SELECT c.*, q.notion_id, q.req_key AS qkey FROM candidates c LEFT JOIN queue q ON q.req_key=c.req_key " \
         "WHERE c.kind IN ('결정','번복','철회') AND c.decider='오너' AND c.ts>=? AND c.ts<=?"
     decs = [dict(r) for r in con.execute(q, (t0, t1))]
-    if sessions:
-        same = [d for d in decs if d["session_id"] in sessions]
-        decs = same or decs
+    if sessions:  # 세션을 알면 같은 세션의 결정만(다른 세션 결정을 잘못 잇지 않게). 모르면 시각대만
+        decs = [d for d in decs if d["session_id"] in sessions]
     return chg, sessions, decs
 
 

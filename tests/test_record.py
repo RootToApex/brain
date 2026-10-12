@@ -290,6 +290,22 @@ class TRows(Base):
         self.assertEqual(sorted(json.loads(q["k2"]["payload"])["props"]["포착 경로"]), ["승인 신호", "정산"])
         self.assertNotIn("k3", q)
 
+    def test_one_message_many_decisions_not_merged(self):
+        self._insert(req_key="m1", src_uuid="u7", data={"title": "알림은 슬랙", "content": "a"})
+        self._insert(req_key="m2", src_uuid="u7", data={"title": "백업은 3시", "content": "b"})
+        st = rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
+        self.assertEqual(st["묶음"], 0)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 2)
+
+    def test_conflicting_reversal_target_already_replaced(self):
+        send.copy_upsert(self.con, "decision", "22222222-2222-2222-2222-222222222222",
+                         {"제목": "옛 결정", "상태": "대체됨", "축": "ACME"}, display_id="30")
+        self._insert(req_key="k1", kind="번복", data={"title": "또 바꿈", "content": "c", "related": "D-30"})
+        rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
+        q = [dict(r) for r in self.con.execute("SELECT * FROM queue")]
+        self.assertEqual(len(q), 1)  # 옛 행 갱신 없음
+        self.assertIn("이미 대체됨", json.loads(q[0]["payload"])["props"]["검토 사유"])
+
     def test_reversal_ambiguous_goes_review(self):
         self._insert(req_key="k1", kind="철회", data={"title": "거둠", "content": "c", "related": "없는 결정"})
         rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))

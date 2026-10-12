@@ -196,9 +196,14 @@ def send_updates(con, c, cost_box, stop_at=None):
     """AI 관리 속성 갱신. 오너 우선: 노션 현재 값이 작업자가 마지막에 쓴(또는 사본) 값과 다르면 덮지 않는다."""
     ids = allow_ids(con, c)
     sent = failed = 0
+    from .db import bump, counter
+    from . import today
     for it in [dict(r) for r in con.execute("SELECT * FROM queue WHERE status='대기' AND op='update' ORDER BY id")]:
         if stop_at and time.time() > stop_at:
             break
+        if counter(con, today(), "notion_updates") >= c.get("daily_update_cap", 60):
+            break  # 하루 갱신 상한 — 남은 것은 대기(밀린 분량)
+        bump(con, today(), "notion_updates")
         target = it["target"]
         if target.startswith("@q:"):  # 같은 대화 앞 결정 — 생성이 끝나야 대상이 정해진다
             r = con.execute("SELECT notion_id FROM queue WHERE req_key=? AND status='완료'", (target[3:],)).fetchone()

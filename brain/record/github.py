@@ -92,10 +92,13 @@ def sync_github(con, c, runner=None, enqueue_fn=None):
                 changelog(con, "GitHub 조회 실패", r["page_id"], str(e)[:200])
             continue
         up, why, ev = decide(p, gs, runner)
-        if up.get("GitHub 상태 사본") == p.get("GitHub 상태 사본") and "상태" not in up and not why:
-            continue  # 바뀐 것 없음 — 호출 안 함
+        old_txt = (p.get("GitHub 상태 사본") or "").upper()
+        same_state = gs["state"] in old_txt or (gs["merged"] and "MERGED" in old_txt) or \
+            (gs["state"] == "CLOSED" and ("닫힘" in old_txt or "CLOSED" in old_txt)) or (gs["state"] == "OPEN" and "열림" in old_txt)
+        if same_state and "상태" not in up and not why:
+            continue  # 상태가 그대로 — 사본 문구만 다른 것으로 호출하지 않는다
         if why:
-            review(up, why)
+            review(up, why, nxt="GitHub 결과와 끝남 기준을 대조해 끝남·미실행 종결·중복·대체 판정")
             stats["검토"] += 1
         key = "gh:%s:%s:%s" % (r["page_id"], up["GitHub 상태 사본"], up.get("상태", ""))
         with tx(con):

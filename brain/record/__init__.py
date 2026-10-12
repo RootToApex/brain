@@ -18,6 +18,7 @@ DEFAULTS = {
     "segment_chars": 24000,
     "overlap_chars": 1500,                             # 겹침 = 맥락 전용
     "daily_extract_cap": 48,                           # 하루 추출 호출 상한(초과분은 밀린 분량)
+    "daily_update_cap": 60,                            # 하루 노션 갱신(GitHub 사본·번복 옛 행) 상한
     "max_attempts": 5,
     "retry_sec": 600,
     "run_max_sec": 1500,                               # 한 번 실행 최대 시간
