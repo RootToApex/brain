@@ -224,25 +224,39 @@ def _skip(pc):
     return pc["role"] == "agent" or (pc["start"] == 0 and pc["text"].startswith(COMPACT))
 
 
-def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False):
-    """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인).
-    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배."""
-    corpus = corpus or Corpus()
-    cfg = cfg or load_config()
+def _piece_rows(corpus, store, cfg):
+    """조각 → (조각 번호, 임베딩 해시) — 질문마다 2만여 번 sha1 을 다시 하지 않게 코퍼스에 한 번만."""
+    key = (id(store), (cfg or {}).get("embed", {}).get("max_chars", PIECE_CHARS))
+    if getattr(corpus, "_hs_key", None) != key:
+        corpus._hs = [(i, piece_hash(pc, cfg)) for i, pc in enumerate(corpus.pieces)]
+        corpus._hs_key = key
+    return corpus._hs
+
+
+def _load_store(corpus, store=None):
+    from .embed import load_store
+    if store:
+        return store
+    if getattr(corpus, "_store", None) is None:
+        vp, mp = corpus.vec_paths()
+        corpus._store = load_store(vp, mp) or False
+    return corpus._store or None
+
+
+def _ranked(query, mode, corpus, cfg, qvec=None, store=None, weights=None, include_all=False):
+    """→ ([(점수, 조각 번호)] 메시지당 첫 조각만·점수순, via). 임베딩 없거나 실패면 BM25(via 로 확인)."""
     topn = cfg.get("embed", {}).get("topn", 100)
     ranked = corpus.bm25(" ".join(keywords(query)) or query, topn=max(topn, 200))
     via = "bm25"
     if mode in ("hybrid", "vec"):
         vr = None
         try:
-            from .embed import load_store, query_vector, vec_rank
-            vp, mp = corpus.vec_paths()
-            store = store or load_store(vp, mp)
+            from .embed import query_vector, vec_rank
+            store = _load_store(corpus, store)
             if store:
                 qv = qvec or query_vector(query, cfg)
                 if qv:
-                    hs = [(i, piece_hash(pc, cfg)) for i, pc in enumerate(corpus.pieces)]
-                    vr = vec_rank(qv, store, hs, topn) or None
+                    vr = vec_rank(qv, store, _piece_rows(corpus, store, cfg), topn) or None
         except Exception:
             vr = None
         if vr:
@@ -259,10 +273,245 @@ def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=No
         if pc["uuid"] in seen or (not include_all and _skip(pc)):
             continue
         seen.add(pc["uuid"])
-        out.append(_result(pc, s, via, corpus.meta))
-        if len(out) >= k:
-            break
-    return out
+        out.append((s, i))
+    return out, via
+
+
+def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False):
+    """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인).
+    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배."""
+    corpus = corpus or Corpus()
+    cfg = cfg or load_config()
+    ranked, via = _ranked(query, mode, corpus, cfg, qvec, store, weights, include_all)
+    return [_result(corpus.pieces[i], s, via, corpus.meta) for s, i in ranked[:k]]
+
+
+# ---------- 질문 넓히기(multi-query): 작은 모델로 바꿔 말한 질문 몇 개 → 각각 혼합 검색 → RRF ----------
+# 원문과 질문의 낱말이 다를 때(한↔영 용어·줄임말·상위어) 정답이 후보에 아예 안 들어오는 재현 문제용.
+# 동의어 사전은 두지 않는다 — 바꿔 말하기는 모델이, 결과는 질문 문자열 기준 로컬 캐시(같은 질문 재호출 0).
+
+MQ_VERSION = 1
+MQ_CACHE = os.path.join(DATA, "conv_mq_cache.json")
+MQ_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["queries"],
+             "properties": {"queries": {"type": "array", "items": {"type": "string"}, "maxItems": 4,
+                                        "description": "바꿔 말한 검색 질문 3~4개"}}}
+MQ_PROMPT = """개발 대화 기록(한국어·영어가 섞인 메시지)에서 아래 질문의 답이 적힌 메시지를 찾으려 한다.
+원문은 질문과 다른 낱말로 적혀 있을 수 있다. 질문을 검색용으로 3~4개 바꿔 써라. 서로 다른 낱말을 쓰게:
+- 한국어 용어 ↔ 영어 용어·약어(원문이 영어 약어로 썼을 수도, 한국어로 풀어 썼을 수도 있다)
+- 고유 이름(도구·모델·제품) 대신 그것이 하는 일·분류를 가리키는 일반 낱말, 또는 그 반대
+- 더 넓은 상위 개념의 말
+- 대화에서 실제로 했을 법한 짧은 구어체 문장
+뜻을 바꾸지 말고, 질문에 없는 숫자·이름·결론을 지어내지 마라. 각 질문은 한 줄.
+
+질문: {q}
+"""
+
+
+def _mq_load(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _mq_key(query, model):
+    return "v%d|%s|%s" % (MQ_VERSION, model, query.strip())
+
+
+def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90):
+    """→ 바꿔 말한 질문 목록(원 질문 제외, 최대 n). 캐시에 있으면 모델을 부르지 않는다.
+    모델 호출이 실패하면 [](원 질문만으로 검색) — 실패는 캐시하지 않는다(다음에 다시 시도)."""
+    cache_path = cache_path or MQ_CACHE
+    key = _mq_key(query, model)
+    c = _mq_load(cache_path)
+    if key in c:
+        return list(c[key]["queries"])[:n]
+    if runner is None:
+        from .record.claude import run_extract
+
+        def runner(prompt):
+            return run_extract(prompt, MQ_SCHEMA, model, timeout)[0]
+    try:
+        out = runner(MQ_PROMPT.format(q=query))
+    except Exception:
+        return []
+    qs = []
+    for x in (out or {}).get("queries") or []:
+        x = re.sub(r"\s+", " ", str(x)).strip()
+        if x and x != query.strip() and x not in qs:
+            qs.append(x)
+    qs = qs[:n]
+    if not qs:
+        return []
+    c = _mq_load(cache_path)  # 다른 프로세스가 그사이 쓴 것을 지우지 않게 다시 읽고 합친다
+    c[key] = {"queries": qs, "at": _iso(time.time()) + "Z"}
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    _atomic(cache_path, json.dumps(c, ensure_ascii=False, indent=1))
+    return qs
+
+
+MQ_ORIG_WEIGHT = 3.0  # 원 질문 목록 가중(바꿔 말한 질문은 각 1.0)
+MQ_KEEP = 2           # 원 질문 혼합 검색 상위 2개는 자리를 지킨다 — 바꿔 말하기가 뜻을 비틀어도(질문 표류) 원래 1·2위를 잃지 않게
+
+
+def search_multi(query, k=5, corpus=None, cfg=None, rewrites=None, model="haiku", orig_weight=MQ_ORIG_WEIGHT,
+                 keep=MQ_KEEP, depth=100, store=None, qvecs=None, cache_path=None, runner=None):
+    """질문 넓히기 검색: [원 질문] + 바꿔 말한 질문 각각 혼합 검색 → 메시지 단위 RRF(원 질문 가중 orig_weight),
+    원 질문 상위 keep 개는 맨 앞에 둔다. rewrites 를 주면 모델을 안 부른다. 넓히기 실패면 search 와 같은 결과."""
+    corpus = corpus or Corpus()
+    cfg = cfg or load_config()
+    if rewrites is None:
+        rewrites = expand(query, model, cache_path=cache_path, runner=runner)
+    qs = [query] + [r for r in rewrites if r != query]
+    if qvecs is None:
+        qvecs = [None] * len(qs)
+        try:
+            from .embed import ollama_embed
+            if _load_store(corpus, store):
+                qvecs = ollama_embed(qs, cfg, timeout=cfg.get("embed", {}).get("query_timeout_sec", 8) * 2)
+        except Exception:
+            qvecs = [None] * len(qs)
+    lists, best, vias = [], {}, set()
+    for q, qv in zip(qs, qvecs):
+        ranked, via = _ranked(q, "hybrid", corpus, cfg, qvec=qv, store=store)
+        vias.add(via)
+        lst = []
+        for s, i in ranked[:depth]:
+            u = corpus.pieces[i]["uuid"]
+            lst.append(u)
+            best.setdefault(u, i)
+        lists.append(lst)
+    via = ("hybrid" if "hybrid" in vias else "bm25") + ("+넓히기%d" % (len(qs) - 1) if len(qs) > 1 else "")
+    if len(lists) == 1:
+        order = lists[0]
+    else:
+        from .embed import rrf
+        fused = [u for _, u in rrf(lists, cfg.get("embed", {}).get("rrf_k", 60),
+                                   [orig_weight] + [1.0] * (len(lists) - 1))]
+        order = list(dict.fromkeys(lists[0][:keep] + fused))
+    return [_result(corpus.pieces[best[u]], 1.0 / (n + 1), via, corpus.meta) for n, u in enumerate(order[:k])]
+
+
+# ---------- 로컬 교차 인코더 재정렬(bge-reranker-v2-m3 GGUF, llama-server /v1/rerank) ----------
+# 정답이 후보 안에 있는데 순위가 밀리는 문제용. 교차 인코더 순서만 쓰면 오히려 나빠져서,
+# 앞 단계 순위와 교차 인코더 순위를 RRF(k=10)로 섞는다. 오너 메시지는 교차 점수에 +1.
+# 서버가 없으면 autostart 설정일 때 띄우고(스레드 절반 이하), 그래도 안 되면 원래 순서(절대 안 깨짐).
+
+CE_DEFAULTS = {"url": "http://127.0.0.1:8091", "model": "~/.cache/brain/models/bge-reranker-v2-m3-Q8_0.gguf",
+               "threads": 6, "autostart": True, "idle_sleep_sec": 1800, "top": 40, "max_chars": 1000,
+               "blend_k": 10, "owner_bonus": 1.0, "timeout_sec": 30, "start_wait_sec": 30}
+CE_LOG = os.path.expanduser("~/.local/state/brain/reranker.log")
+
+
+def ce_cfg(cfg=None):
+    return dict(CE_DEFAULTS, **((cfg or {}).get("rerank") or {}))
+
+
+def _http_json(url, body=None, timeout=5):
+    import urllib.request
+    req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
+                                 {"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def ce_alive(rc):
+    try:
+        return _http_json(rc["url"] + "/health", timeout=2).get("status") == "ok"
+    except Exception:
+        return False
+
+
+def ce_server_cmd(rc):
+    from urllib.parse import urlparse
+    u = urlparse(rc["url"])
+    return ["llama-server", "-m", os.path.expanduser(rc["model"]), "--rerank", "-t", str(rc["threads"]),
+            "-tb", str(rc["threads"]), "-c", "8192", "-b", "2048", "-ub", "2048", "-np", "1",
+            "--host", u.hostname or "127.0.0.1", "--port", str(u.port or 8091),
+            "--sleep-idle-seconds", str(rc["idle_sleep_sec"])]
+
+
+def ce_server_start(cfg=None, wait=True):
+    """llama-server 를 떼어 띄운다(이미 살아 있으면 그대로). → 준비됐나."""
+    rc = ce_cfg(cfg)
+    if ce_alive(rc):
+        return True
+    if not os.path.exists(os.path.expanduser(rc["model"])):
+        return False
+    os.makedirs(os.path.dirname(CE_LOG), exist_ok=True)
+    try:
+        with open(CE_LOG, "ab") as log:
+            subprocess.Popen(ce_server_cmd(rc), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return False
+    if not wait:
+        return True
+    t0 = time.time()
+    while time.time() - t0 < rc["start_wait_sec"]:
+        if ce_alive(rc):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def ce_server_stop():
+    """띄운 재정렬 서버를 내린다(모델 파일 이름으로 찾음 — ollama 의 llama-server 는 안 건드림). → 내렸나."""
+    return subprocess.run(["pkill", "-f", "llama-server .*bge-reranker"], capture_output=True).returncode == 0
+
+
+def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, blend=True, autostart=None):
+    """results 앞 top 개를 (질문, 메시지 원문 앞 max_chars 자) 교차 점수로 다시 줄 세운다. 나머지는 뒤에 그대로.
+    blend=True 면 앞 단계 순위와 교차 순위를 RRF(k=blend_k)로 섞는다. 실패하면 results 그대로."""
+    if len(results) < 2:
+        return results
+    rc = ce_cfg(cfg)
+    top = top or rc["top"]
+    max_chars = max_chars or rc["max_chars"]
+    head, tail = results[:top], results[top:]
+    docs = [re.sub(r"\s+", " ", r["text"])[:max_chars] for r in head]
+    try:
+        if post is None:
+            if not ce_alive(rc) and not ((rc["autostart"] if autostart is None else autostart) and ce_server_start(cfg)):
+                return results
+
+            def post(body):
+                return _http_json(rc["url"] + "/v1/rerank", body, timeout=rc["timeout_sec"])
+        out = post({"query": query, "documents": docs, "top_n": len(docs)})
+        sc = {int(x["index"]): float(x["relevance_score"]) for x in out["results"]}
+        if set(sc) != set(range(len(docs))):
+            return results
+    except Exception:
+        return results
+    adj = {i: sc[i] + (rc["owner_bonus"] if head[i].get("role") == "user" else 0.0) for i in sc}
+    ce_order = sorted(range(len(head)), key=lambda i: -adj[i])
+    if blend:
+        k = rc["blend_k"]
+        fused = {i: 1.0 / (k + i + 1) for i in range(len(head))}
+        for r, i in enumerate(ce_order, 1):
+            fused[i] += 1.0 / (k + r)
+        order = sorted(range(len(head)), key=lambda i: (-fused[i], i))
+    else:
+        order = ce_order
+    res = []
+    for i in order:
+        r = dict(head[i])
+        r["ce"] = sc[i]
+        r["via"] = (r.get("via") or "") + "+교차"
+        res.append(r)
+    return res + tail
+
+
+def deep_search(query, k=5, corpus=None, cfg=None, expand_q=True, ce=True, **kw):
+    """대화 검색 기본(허브가 직접 부를 때): 질문 넓히기 → 상위 40 교차 재정렬(앞 순위와 섞음) → 상위 k.
+    넓히기 실패면 원 질문만, 교차 서버가 없으면 그 단계만 건너뛴다."""
+    cfg = cfg or load_config()
+    top = ce_cfg(cfg)["top"]
+    n = max(k, top) if ce else k
+    rs = search_multi(query, n, corpus=corpus, cfg=cfg, **kw) if expand_q else search(query, n, corpus=corpus, cfg=cfg)
+    if ce:
+        rs = ce_rerank(query, rs, cfg, top=top)
+    return rs[:k]
 
 
 # ---------- 키워드 기준선: ripgrep ----------

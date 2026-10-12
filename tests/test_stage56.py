@@ -620,3 +620,98 @@ class TLimit(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TConvExpand(unittest.TestCase):
+    """질문 넓히기(캐시·RRF 합치기·모델 실패 시 원 질문만) · 교차 재정렬(섞기·실패 시 원래 순서)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        d = os.path.join(self.tmp, "p")
+        os.makedirs(d)
+        f = os.path.join(d, "s1.jsonl")
+        with open(f, "w") as fh:
+            fh.write(line("u1", "user", "폴더 이름은 Demotool 로 하자", ts="2026-10-01T00:00:00Z", sid="S1"))
+            fh.write(line("u2", "user", "점심 메뉴 얘기", ts="2026-10-01T00:03:00Z", sid="S1"))
+            fh.write(line("u3", "assistant", "folder naming decided: Demotool", ts="2026-10-01T00:05:00Z", sid="S1"))
+            fh.write(line("u4", "assistant", "폴더 정리는 내일", ts="2026-10-01T00:06:00Z", sid="S1"))
+        self.out = os.path.join(self.tmp, "conv")
+        now = time.mktime(time.strptime("2026-10-12", "%Y-%m-%d"))
+        conv.build(days=30, out_dir=self.out, files=[f], now=now)
+        self.cp = conv.Corpus(self.out)
+        self.cache = os.path.join(self.tmp, "mq.json")
+        self.cfg = {"embed": {"topn": 50}, "rerank": {"url": "http://127.0.0.1:9", "autostart": False}}
+        self.calls = []
+
+    def runner(self, prompt):
+        self.calls.append(prompt)
+        return {"queries": ["repository naming", "폴더 이름 뭐로 하기로 했지", "repository naming", " 저장소   명칭 "]}
+
+    def test_expand_cache_no_second_call(self):
+        q = "폴더 이름 뭐로 하기로 했지"
+        qs = conv.expand(q, cache_path=self.cache, runner=self.runner)
+        self.assertEqual(qs, ["repository naming", "저장소 명칭"])  # 원 질문·중복 빠짐, 공백 정리
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(conv.expand(q, cache_path=self.cache, runner=self.runner), qs)
+        self.assertEqual(len(self.calls), 1)  # 같은 질문 → 캐시, 모델 재호출 0
+        with open(self.cache, encoding="utf-8") as fh:
+            self.assertIn(conv._mq_key(q, "haiku"), json.load(fh))
+        conv.expand("다른 질문", cache_path=self.cache, runner=self.runner)
+        self.assertEqual(len(self.calls), 2)
+
+    def test_model_failure_falls_back_to_original_only(self):
+        def boom(prompt):
+            self.calls.append(prompt)
+            raise ClaudeError("시간 초과", "90s")
+        q = "폴더 이름 뭐로 하기로 했지"
+        self.assertEqual(conv.expand(q, cache_path=self.cache, runner=boom), [])
+        self.assertFalse(os.path.exists(self.cache))  # 실패는 캐시 안 함 — 다음에 다시 시도
+        conv.expand(q, cache_path=self.cache, runner=boom)
+        self.assertEqual(len(self.calls), 2)
+        rs = conv.search_multi(q, 5, corpus=self.cp, cfg=self.cfg, cache_path=self.cache, runner=boom)
+        base = conv.search(q, 5, mode="hybrid", corpus=self.cp, cfg=self.cfg)
+        self.assertEqual([r["uuid"] for r in rs], [r["uuid"] for r in base])
+        self.assertNotIn("넓히기", rs[0]["via"])
+
+    def test_rrf_merge_adds_rewrite_hits_keeps_original_top(self):
+        q = "폴더 이름"
+        base = [r["uuid"] for r in conv.search(q, 5, mode="hybrid", corpus=self.cp, cfg=self.cfg)]
+        self.assertNotIn("u3", base)  # 영어로만 적힌 메시지는 원 질문으로 못 찾음
+        rs = conv.search_multi(q, 5, corpus=self.cp, cfg=self.cfg, rewrites=["repository naming"])
+        got = [r["uuid"] for r in rs]
+        self.assertIn("u3", got)
+        self.assertEqual(got[:2], base[:2])  # 원 질문 상위 2 는 자리 유지
+        self.assertEqual(len(set(got)), len(got))
+        self.assertIn("넓히기1", rs[0]["via"])
+        # RRF 자체: 원 질문 가중이 크면 같은 순위에서 원 질문 쪽이 앞
+        from brain.embed import rrf
+        self.assertEqual([u for _, u in rrf([["a", "b"], ["c", "a"]], 60, [3.0, 1.0])], ["a", "b", "c"])
+
+    def test_ce_rerank_blend_and_failure(self):
+        rs = [{"uuid": "x%d" % i, "text": "t%d" % i, "role": "assistant", "via": "hybrid"} for i in range(4)]
+        rs[3]["role"] = "user"
+
+        def post(body):
+            self.assertEqual(len(body["documents"]), 3)  # top=3 만 넘김
+            return {"results": [{"index": 0, "relevance_score": -5.0}, {"index": 1, "relevance_score": 0.0},
+                                {"index": 2, "relevance_score": 9.0}]}
+        out = conv.ce_rerank("q", rs, self.cfg, top=3, post=post)
+        # 섞기(k=10): x0 = 1/11+1/13 = x2 > x1 = 2/12 → 동점은 앞 단계 순서. 4번째(top 밖)는 뒤에 그대로
+        self.assertEqual([r["uuid"] for r in out], ["x0", "x2", "x1", "x3"])
+        self.assertTrue(out[0]["via"].endswith("+교차"))
+        pure = conv.ce_rerank("q", rs, self.cfg, top=3, post=post, blend=False)
+        self.assertEqual([r["uuid"] for r in pure][:3], ["x2", "x1", "x0"])
+
+        def bad(body):
+            raise OSError("연결 거부")
+        self.assertIs(conv.ce_rerank("q", rs, self.cfg, top=3, post=bad), rs)
+        self.assertIs(conv.ce_rerank("q", rs, self.cfg, top=3, post=lambda b: {"results": []}), rs)
+        # 서버 없음 + autostart 끔 → 그대로
+        self.assertIs(conv.ce_rerank("q", rs, self.cfg, top=3), rs)
+
+    def test_deep_search_survives_no_model_no_server(self):
+        def boom(prompt):
+            raise ClaudeError("실행 실패", "claude 없음")
+        rs = conv.deep_search("폴더 이름 뭐로 하기로 했지", 3, corpus=self.cp, cfg=self.cfg,
+                              cache_path=self.cache, runner=boom)
+        self.assertEqual(rs[0]["uuid"], "u1")

@@ -16,14 +16,22 @@ def main(argv=None):
     s.add_argument("--axis", help="축 거르기(기록 = 로컬 결정·할 일·지식 원본만)")
     s.add_argument("--source", choices=["docs", "conv"], default="docs", help="conv = 대화 원문(메시지 단위)")
     s.add_argument("--rerank", action="store_true", help="conv: 상위 20 을 haiku 로 재정렬(질문당 모델 1회)")
+    s.add_argument("--plain", action="store_true", help="conv: 질문 넓히기·교차 재정렬 없이 --mode 그대로(주입 훅·시험용)")
+    s.add_argument("--no-expand", action="store_true", help="conv: 질문 넓히기(haiku, 질문당 1회·캐시) 끔")
+    s.add_argument("--no-ce", action="store_true", help="conv: 로컬 교차 재정렬(bge-reranker-v2-m3) 끔")
     sp.add_parser("embed", help="청크 임베딩 증분 갱신 (data/vectors.f32)")
+    rsv = sp.add_parser("reranker", help="로컬 교차 재정렬 서버(llama-server, bge-reranker-v2-m3) start|stop|status")
+    rsv.add_argument("action", choices=["start", "stop", "status"])
     ci = sp.add_parser("conv-index", help="대화 원문 색인(메시지 단위 BM25). --embed 는 bge-m3(무거움)")
     ci.add_argument("--days", type=int, default=30, help="최근 N일(0 = 남아 있는 전부)")
     ci.add_argument("--embed", action="store_true", help="bge-m3 임베딩까지(오래 걸림)")
     ci.add_argument("--estimate", action="store_true", help="임베딩 조각 수·예상 시간만")
     ci.add_argument("--rate", type=float, default=5.0)
     t4 = sp.add_parser("t4", help="검색 시험(tests/t4_questions.json)")
-    t4.add_argument("--modes", default="rg,bm25")
+    t4.add_argument("--modes", default="rg,bm25", help="rg,bm25,vec,hybrid,rerank,mq,ce,mqce")
+    t4.add_argument("--qs", help="질문셋 경로(기본 tests/t4_questions.json, 새 검증 = tests/t4_holdout.json)")
+    t4.add_argument("--no-all", action="store_true", help="bm25_all(남은 대화 전부 BM25 참고) 생략")
+    t4.add_argument("--tag", default="", help="보고서 파일 이름 꼬리표")
     ev = sp.add_parser("eval", help="검색 평가(recall@5·MRR) — data/eval_queries.json 재사용")
     ev.add_argument("--regen", action="store_true", help="평가 질문을 claude -p 로 새로 생성")
     sp.add_parser("dupes", help="메모리 중복 묶음")
@@ -52,9 +60,12 @@ def main(argv=None):
     elif args.cmd == "search":
         if args.source == "conv":
             from . import conv
-            rs = conv.search(args.query, max(args.k, 20) if args.rerank else args.k, mode=args.mode)
             if args.rerank:
-                rs = conv.rerank(args.query, rs)[:args.k]
+                rs = conv.rerank(args.query, conv.search(args.query, max(args.k, 20), mode=args.mode))[:args.k]
+            elif args.plain or args.mode != "hybrid":
+                rs = conv.search(args.query, args.k, mode=args.mode)
+            else:  # 기본: 질문 넓히기 → 혼합 검색 RRF → 상위 40 교차 재정렬
+                rs = conv.deep_search(args.query, args.k, expand_q=not args.no_expand, ce=not args.no_ce)
             for r in rs:
                 print(conv.fmt(r))
         else:
@@ -75,9 +86,18 @@ def main(argv=None):
         if args.embed:
             r = conv.embed_sync(log=print)
             print("임베딩 신규 %(new)d · 재사용 %(reused)d · %(sec).1fs" % r)
+    elif args.cmd == "reranker":
+        from . import conv
+        cfg = load_config()
+        if args.action == "start":
+            print("재정렬 서버 %s" % ("준비됨" if conv.ce_server_start(cfg) else "못 띄움(모델 파일·llama-server 확인)"))
+        elif args.action == "stop":
+            print("재정렬 서버 %s" % ("내림" if conv.ce_server_stop() else "떠 있지 않음"))
+        else:
+            print("재정렬 서버 %s · %s" % ("떠 있음" if conv.ce_alive(conv.ce_cfg(cfg)) else "꺼짐", conv.ce_cfg(cfg)["url"]))
     elif args.cmd == "t4":
         from . import t4
-        rep, md = t4.run(modes=tuple(args.modes.split(",")))
+        rep, md = t4.run(modes=tuple(args.modes.split(",")), qpath=args.qs, with_all=not args.no_all, tag=args.tag)
         print(md)
     elif args.cmd == "embed":
         from .embed import sync
