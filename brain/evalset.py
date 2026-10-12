@@ -1,0 +1,86 @@
+"""검색 평가: 메모리 파일 N개 → claude -p 로 '핵심어를 피한 사용자식 질문' 생성 → recall@5·MRR 표."""
+import json
+import os
+import random
+
+from . import DATA, load_config, short
+from .embed import content_key, query_vector
+from .llm import extract_json, run_claude
+from .search import load_chunks, search
+
+PATH = os.path.join(DATA, "eval_queries.json")
+WEIGHTS = [("1:1", [1, 1]), ("1:0.5", [1, 0.5]), ("0.5:1", [0.5, 1])]
+
+
+def pick_files(chunks, n=30, seed=42):
+    """메모리 feedback/project 파일 중 내용이 다른 n개 (시드 고정)."""
+    with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+        recs = json.load(f)["records"]
+    by_path = {}
+    for c in chunks:
+        by_path.setdefault(c["path"], []).append(c)
+    cand, seen = [], set()
+    for r in sorted(recs, key=lambda r: r["path"]):
+        if not r["axis"].startswith("memory:") or r["type"] not in ("feedback", "project"):
+            continue
+        if os.path.basename(r["path"]) == "MEMORY.md" or r["path"] not in by_path:
+            continue
+        k = content_key(by_path[r["path"]][0])
+        if k in seen:
+            continue
+        seen.add(k)
+        cand.append((r, by_path[r["path"]]))
+    random.Random(seed).shuffle(cand)
+    return cand[:n]
+
+
+def generate(n=30, seed=42, chunks=None):
+    chunks = chunks or load_chunks()
+    picked = pick_files(chunks, n, seed)
+    items = []
+    for i, (r, cs) in enumerate(picked):
+        items.append("[%d]\n%s\n%s" % (i, r["description"], cs[0]["text"][:500]))
+    prompt = ("아래는 사용자의 메모 파일 %d개다. 각 메모에 대해, 사용자가 그 메모를 찾으려고 검색창에 칠 법한 "
+              "한국어 질문 1개를 만들어라. 규칙: 메모에 나온 핵심 단어·고유명사·파일명을 거의 쓰지 말고 "
+              "일상적인 다른 표현으로 돌려 말할 것. 한 문장.\n"
+              "출력은 JSON 배열만: [{\"id\":0,\"q\":\"...\"}, ...]\n\n" % len(items)) + "\n\n".join(items)
+    out = extract_json(run_claude(prompt, "sonnet", 600))
+    qs = {int(o["id"]): o["q"] for o in out}
+    res = []
+    for i, (r, cs) in enumerate(picked):
+        if i in qs:
+            res.append({"path": r["path"], "desc": r["description"][:80], "q": qs[i],
+                        "keys": sorted({content_key(c) for c in cs})})
+    with open(PATH, "w", encoding="utf-8") as f:
+        json.dump(res, f, ensure_ascii=False, indent=1)
+    return res
+
+
+def load_or_generate(regen=False):
+    if not regen and os.path.exists(PATH):
+        with open(PATH, encoding="utf-8") as f:
+            return json.load(f)
+    return generate()
+
+
+def evaluate(regen=False, k=5, log=print):
+    cfg, chunks = load_config(), load_chunks()
+    qs = load_or_generate(regen)
+    configs = [("bm25", "bm25", None), ("vec", "vec", None)] + \
+              [("hybrid " + n, "hybrid", w) for n, w in WEIGHTS]
+    rows = []
+    qvecs = [query_vector(q["q"], cfg) for q in qs]
+    for name, mode, w in configs:
+        hits, rr = 0, 0.0
+        for q, qv in zip(qs, qvecs):
+            rs = search(q["q"], k, chunks=chunks, cfg=cfg, mode=mode, qvec=qv, weights=w)
+            pos = next((i for i, r in enumerate(rs, 1) if r["key"] in q["keys"]), None)
+            if pos:
+                hits += 1
+                rr += 1.0 / pos
+        rows.append((name, hits / len(qs), rr / len(qs)))
+        log("  %s 완료" % name)
+    lines = ["| 방식 | recall@%d | MRR |" % k, "|---|---|---|"]
+    for name, rc, m in rows:
+        lines.append("| %s | %.3f | %.3f |" % (name, rc, m))
+    return "\n".join(lines), len(qs)
