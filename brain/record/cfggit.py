@@ -96,7 +96,7 @@ def _window(con, t0, t1):
     chg = [dict(r) for r in con.execute("SELECT * FROM config_changes WHERE ts>=? AND ts<=? AND commit_hash IS NULL",
                                         (t0, t1))]
     sessions = sorted({r["session_id"] for r in chg if r["session_id"]})
-    q = "SELECT c.*, q.notion_id, q.req_key AS qkey FROM candidates c LEFT JOIN queue q ON q.req_key=c.req_key " \
+    q = "SELECT c.*, r.display_id AS did FROM candidates c LEFT JOIN records r ON r.record_key=c.req_key " \
         "WHERE c.kind IN ('결정','번복','철회') AND c.decider='오너' AND c.ts>=? AND c.ts<=?"
     decs = [dict(r) for r in con.execute(q, (t0, t1))]
     if sessions:  # 세션을 알면 같은 세션의 결정만(다른 세션 결정을 잘못 잇지 않게). 모르면 시각대만
@@ -105,7 +105,7 @@ def _window(con, t0, t1):
 
 
 def run(con, c, allowed_ids):
-    """정산 주기마다: 변경 있으면 커밋 + '설정 변경' 행 대기열. → 결과 dict."""
+    """정산 주기마다: 변경 있으면 커밋 + '설정 변경' 행(로컬 원본). → 결과 dict."""
     from .rows import enqueue, review
     g = c["config_git"]
     d = g["dir"]
@@ -128,9 +128,9 @@ def run(con, c, allowed_ids):
              "내용": "바뀐 파일: %s\n요약: %s\n커밋: %s (~/.claude 로컬 git)" % (", ".join(files), r.get("stat", ""), r["commit"][:10]),
              "근거": "커밋 %s · %s · 세션 %s" % (r["commit"][:10], now_iso()[:16], ", ".join(s[:8] for s in sessions) or "기록 없음"),
              "기록 키": "cfg:" + r["commit"][:20], "포착 경로": ["정산"]}
-    linked = [x for x in decs if x.get("notion_id") or x.get("qkey")]
+    linked = [x for x in decs if x.get("did")]
     if linked:
-        props["관련 결정"] = [x["notion_id"] if x.get("notion_id") else "@q:" + x["qkey"] for x in linked[:10]]
+        props["관련 결정"] = [x["did"] for x in linked[:10]]
     else:
         review(props, "이유 기록 없음 — 같은 시각대 오너 결정 없음")
     body = "## 바뀐 파일\n" + "\n".join("- %s" % f for f in files)

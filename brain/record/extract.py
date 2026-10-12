@@ -131,7 +131,7 @@ def related_rows(con, text, k=8):
     from ..search import bm25_rank
     from ..text import tokenize
     rows = [dict(r) for r in con.execute(
-        "SELECT page_id, display_id, title, status, axis, props FROM notion_copy WHERE db='decision'")]
+        "SELECT page_id, display_id, title, status, axis, props FROM records WHERE db='decision'")]
     if not rows:
         return "(없음)"
     docs = []
@@ -141,7 +141,7 @@ def related_rows(con, text, k=8):
     rank = bm25_rank(text[:4000], docs)[:k]
     if not rank:
         return "(없음)"
-    return "\n".join("- %s [%s · %s] %s" % (("D-" + rows[i]["display_id"]) if rows[i]["display_id"] else "P-" + rows[i]["page_id"].replace("-", "")[-8:], rows[i]["status"],
+    return "\n".join("- %s [%s · %s] %s" % (rows[i]["display_id"], rows[i]["status"],
                                             rows[i]["axis"], rows[i]["title"]) for _, i in rank)
 
 

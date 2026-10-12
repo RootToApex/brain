@@ -26,24 +26,25 @@ def worker_summary(con, c):
     return summary_lines(con, c, short=True)
 
 
+def copy_time(con):
+    """로컬 원본 표의 마지막 갱신 시각(결정·할 일의 원본이 로컬이다 — 노션 사본 아님)."""
+    from .local import newest
+    return "로컬 원본 갱신 %s" % ((newest(con) or "없음")[:16])
+
+
 def start_context(con, c):
     lines = ["[기록 체계 — 시작 주입]"]
     lines += worker_summary(con, c)
-    newest = con.execute("SELECT MAX(copied_at) m FROM notion_copy WHERE db='decision'").fetchone()["m"]
-    stale = (not newest) or (time.time() - parse_ts(newest).timestamp() > c["copy_stale_hours"] * 3600)
     rows = [dict(r) for r in con.execute(
-        """SELECT * FROM notion_copy WHERE db='decision' AND status IN ('유효','일부 대체')
-           AND (axis='전역' OR always_read=1) ORDER BY copied_at DESC""")]
-    lines.append("결정 사본 색인 시각: %s%s" % (newest or "없음", " (낡음 — '결정 없음' 아님, 필요하면 recall)" if stale else ""))
+        """SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')
+           AND (axis='전역' OR always_read=1) ORDER BY updated_at DESC""")]
+    lines.append("결정 %s · 질문하기 전에 recall <축> <낱말> 로 찾는다" % copy_time(con))
     if rows:
         lines.append("전역·항상 읽기 결정 %d건:" % len(rows))
         for r in rows:
             p = json.loads(r["props"] or "{}")
-            lines.append("- D-%s [%s·%s] %s — %s" % (r["display_id"] or "?", r["status"], r["axis"], r["title"],
-                                                    re.sub(r"\s+", " ", p.get("내용", ""))[:160]))
-    pend = con.execute("SELECT COUNT(*) n FROM queue WHERE db='decision' AND status NOT IN ('완료')").fetchone()["n"]
-    if pend:
-        lines.append("아직 노션에 안 간 결정 대기열 %d건(질문 전에 UserPromptSubmit 주입·rec status 확인)" % pend)
+            lines.append("- %s [%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], r["title"],
+                                                  re.sub(r"\s+", " ", p.get("내용", ""))[:160]))
     s = "\n".join(lines)
     return s[:c["start_inject_chars"]]
 
@@ -109,21 +110,22 @@ def last_assistant(transcript, max_bytes=400_000):
 
 
 def relevant(con, c, prompt):
+    """로컬 원본 표(결정 + 지식 조사·운영법·초안)를 BM25 로. 노션 발행 지식은 노션에서 읽는다."""
     from ..search import bm25_rank
     from ..text import tokenize
     rows = [dict(r) for r in con.execute(
-        "SELECT * FROM notion_copy WHERE db='decision' AND status IN ('유효','일부 대체','미확정')")]
-    pend = [dict(r) for r in con.execute(
-        "SELECT * FROM queue WHERE db='decision' AND op='create' AND status NOT IN ('완료')")]
+        "SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체','미확정')")]
+    know = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='note'")]
     docs, meta = [], []
     for r in rows:
         p = json.loads(r["props"] or "{}")
         docs.append(tokenize("%s %s %s" % (r["title"], p.get("내용", ""), p.get("적용 범위", ""))))
-        meta.append(("D-%s" % (r["display_id"] or "?"), r["status"], r["axis"], r["title"], p.get("내용", ""), "사본"))
-    for q in pend:
-        p = json.loads(q["payload"])["props"]
-        docs.append(tokenize("%s %s" % (p.get("제목", ""), p.get("내용", ""))))
-        meta.append(("대기열", p.get("상태"), p.get("축"), p.get("제목", ""), p.get("내용", ""), "대기열(" + q["status"] + ")"))
+        meta.append((r["display_id"], r["status"], r["axis"], r["title"], p.get("내용", ""), "결정"))
+    for r in know:
+        p = json.loads(r["props"] or "{}")
+        body = p.get("근거 상세") or p.get("해결법") or p.get("내용") or ""
+        docs.append(tokenize("%s %s %s" % (r["title"], body, p.get("원인", ""))))
+        meta.append((r["display_id"], r["status"] or r["kind"], r["axis"], r["title"], body, "지식(%s)" % (r["kind"] or "?")))
     rank = [x for x in bm25_rank(prompt, docs) if x[0] >= c["inject_min_score"]][:c["inject_max"]]
     return [meta[i] for _, i in rank]
 
@@ -139,8 +141,7 @@ def on_prompt(con, c, inp):
     hits = relevant(con, c, prompt)
     if not hits:
         return None
-    newest = con.execute("SELECT MAX(copied_at) m FROM notion_copy WHERE db='decision'").fetchone()["m"]
-    lines = ["[기록 체계 — 관련 결정 (사본 색인 %s, 낡았으면 recall)]" % (newest or "없음")]
+    lines = ["[기록 체계 — 관련 결정·지식 (%s)]" % copy_time(con)]
     for did, st, ax, title, body, src in hits:
         lines.append("- %s [%s·%s·%s] %s — %s" % (did, st, ax, src, title, re.sub(r"\s+", " ", body or "")[:200]))
     return "\n".join(lines)

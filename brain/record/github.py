@@ -71,12 +71,12 @@ def decide(row_props, gs, runner=None):
 
 
 def sync_github(con, c, runner=None, enqueue_fn=None):
-    """사본의 할 일 중 GitHub 링크가 있는 행 → 상태 비교 → 바뀐 것만 갱신 대기열."""
+    """로컬 할 일 중 GitHub 링크가 있는 행 → 상태 비교 → 바뀐 것만 로컬 원본 갱신(노션 호출 없음)."""
     from .rows import enqueue
     from .send import allow_ids
     ids = allow_ids(con, c)
     stats = {"조회": 0, "실패": 0, "갱신": 0, "검토": 0}
-    for r in [dict(x) for x in con.execute("SELECT * FROM notion_copy WHERE db='todo'")]:
+    for r in [dict(x) for x in con.execute("SELECT * FROM records WHERE db='todo'")]:
         p = json.loads(r["props"] or "{}")
         url = p.get("GitHub 이슈·PR")
         if not url:

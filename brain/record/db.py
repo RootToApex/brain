@@ -42,7 +42,19 @@ CREATE TABLE IF NOT EXISTS worker_state(stage TEXT PRIMARY KEY, last_ok TEXT, la
   detail TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS counters(day TEXT, key TEXT, n INTEGER, PRIMARY KEY(day, key));
 CREATE TABLE IF NOT EXISTS allowed_targets(id TEXT PRIMARY KEY, note TEXT, created_at TEXT);
+-- 로컬 원본: 결정·할 일·미결 논의·설정 변경, 지식 중 조사·방법·운영법·초안. 노션에 올리지 않는다.
+-- page_id = 표시 ID(DEC-n / TSK-n / KNW-n). props = 노션 속성 이름 그대로. 관계는 표시 ID 목록
+CREATE TABLE IF NOT EXISTS records(page_id TEXT PRIMARY KEY, db TEXT, display_id TEXT UNIQUE, title TEXT, axis TEXT,
+  status TEXT, kind TEXT, always_read INTEGER DEFAULT 0, review TEXT, review_owner TEXT, review_date TEXT,
+  record_key TEXT UNIQUE, props TEXT, body TEXT, notion_page_id TEXT, source TEXT, created_at TEXT, updated_at TEXT);
+CREATE INDEX IF NOT EXISTS records_db ON records(db, status);
+-- 노션 사본에서 사라진 행(야간 전체 순회가 끝까지 읽었을 때만). 백업·복원용으로 남긴다
+CREATE TABLE IF NOT EXISTS notion_deleted(page_id TEXT, db TEXT, title TEXT, props TEXT, deleted_at TEXT, last_seen TEXT);
+-- 페이지 본문 사본(백업용). 작업자가 만든 행은 보낸 본문, 그 밖은 '마지막 편집'이 바뀐 행을 상한 안에서 fetch
+CREATE TABLE IF NOT EXISTS bodies(page_id TEXT PRIMARY KEY, db TEXT, content TEXT, source TEXT, edited TEXT, fetched_at TEXT);
 """
+# 이미 있는 표에 뒤에 생긴 열(ALTER 는 멱등이 아니라 있는지 보고 더한다)
+MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited", "INTEGER DEFAULT 0")]
 
 
 def connect(path):
@@ -52,6 +64,13 @@ def connect(path):
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA busy_timeout=5000")
     con.executescript(SCHEMA)
+    for t, col, typ in MIGRATE:
+        have = {r[1] for r in con.execute("PRAGMA table_info(%s)" % t)}
+        if col not in have:
+            try:
+                con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (t, col, typ))
+            except sqlite3.OperationalError:  # 다른 프로세스가 먼저 더함
+                pass
     return con
 
 

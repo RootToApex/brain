@@ -2,7 +2,8 @@
 
   python3 -m brain.record worker [--no-sync] [--no-send] [--no-extract]
   python3 -m brain.record rec 결정|할일|지식 --title .. --content .. --evidence .. [--quote ..] [--axis ..] ...
-  python3 -m brain.record recall <축> [작업어 ...]
+  python3 -m brain.record recall <축> [작업어 ...]      # 로컬 원본에서
+  python3 -m brain.record show DEC-12 | note-verify KNW-3 | import-notion
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -69,21 +70,13 @@ def cmd_rec(a, c):
 
 
 def cmd_recall(a, c):
+    """로컬 원본 표에서 축 결정(유효·일부 대체·미확정)을 작업어로 정렬해 보여 준다. 노션을 읽지 않는다(원본이 로컬)."""
     from ..search import bm25_rank
     from ..text import tokenize
-    from .notion import NotionError
-    from .send import sync_decisions
+    from .hooks import copy_time
     con = connect(c["db"])
-    live, note = True, ""
-    try:
-        n, complete = sync_decisions(con, c, [])
-        note = "노션 view 모드 %d행 · 완결=%s" % (n, "예" if complete else "아니오(부분 — 전체로 답하지 말 것)")
-    except (NotionError, Exception) as e:
-        live = False
-        newest = con.execute("SELECT MAX(copied_at) m FROM notion_copy WHERE db='decision'").fetchone()["m"]
-        note = "조회 실패 — 결정 없음 아님(%s). 로컬 사본(색인 %s)으로 대신 보여 준다" % (str(e)[:120], newest or "없음")
     rows = [dict(r) for r in con.execute(
-        "SELECT * FROM notion_copy WHERE db='decision' AND (axis=? OR axis='전역') AND status IN ('유효','일부 대체','미확정')",
+        "SELECT * FROM records WHERE db='decision' AND (axis=? OR axis='전역') AND status IN ('유효','일부 대체','미확정')",
         (a.axis,))]
     words = " ".join(a.words)
     if words:
@@ -92,16 +85,71 @@ def cmd_recall(a, c):
         rows = [rows[i] for i in order]
     with tx(con):
         con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
-                    (now_iso(), a.axis, 1 if live else 0, len(rows), 1 if live and "완결=예" in note else 0,
-                     "recall " + words))
-    print("[recall %s %s] %s · %s" % (a.axis, words, now_iso()[:16], note))
+                    (now_iso(), a.axis, 1, len(rows), 1, "recall(로컬) " + words))
+    print("[recall %s %s] %s · 로컬 원본 %d건 · %s" % (a.axis, words, now_iso()[:16], len(rows), copy_time(con)))
     for r in rows[:a.limit]:
         p = json.loads(r["props"] or "{}")
-        print("- D-%s [%s·%s] %s — %s | 근거: %s" % (r["display_id"] or "?", r["status"], r["axis"], r["title"],
-                                                (p.get("내용") or "")[:200].replace("\n", " "), (p.get("근거") or "")[:120]))
+        print("- %s [%s·%s] %s — %s | 근거: %s" % (r["display_id"], r["status"], r["axis"], r["title"],
+                                              (p.get("내용") or "")[:200].replace("\n", " "), (p.get("근거") or "")[:120]))
     if len(rows) > a.limit:
         print("… 외 %d건(--limit)" % (len(rows) - a.limit))
-    return 0 if live else 3
+    if not rows:
+        print("(이 축 결정 없음 — 로컬 원본 기준)")
+    return 0
+
+
+def cmd_show(a, c):
+    from .local import get
+    con = connect(c["db"])
+    r = get(con, a.id.upper())
+    if not r:
+        print("없음: %s" % a.id)
+        return 1
+    p = json.loads(r["props"] or "{}")
+    print("%s [%s · %s · %s] %s" % (r["display_id"], r["db"], r["status"], r["axis"], r["title"]))
+    for k, v in p.items():
+        if v not in ("", None, [], "__NO__") and k not in ("제목",):
+            print("  %s: %s" % (k, v))
+    if r["body"]:
+        print("--- 본문\n" + r["body"])
+    return 0
+
+
+def cmd_note_verify(a, c):
+    """로컬 지식 행을 검증됨으로(주간 검토·허브). 종류가 TIL·트러블슈팅·정책이면 다음 야간에 노션으로 발행된다."""
+    from .local import get, update
+    con = connect(c["db"])
+    r = get(con, a.id.upper())
+    if not r or r["db"] != "note":
+        print("지식 행 아님: %s" % a.id)
+        return 1
+    with tx(con):
+        update(con, r["page_id"], {"검증": "검증됨"}, "검증")
+    print("%s 검증됨 (%s)" % (r["page_id"], r["kind"]))
+    return 0
+
+
+def cmd_import(a, c):
+    from . import importer
+    con = connect(c["db"])
+    cb = []
+    data = importer.read_all(c, cb, page_size=a.page_size)
+    keep, skipped, idmap = importer.plan(data)
+    bodies, fail, want = ({}, [], 0) if a.no_bodies else importer.fetch_bodies(c, keep, cb)
+    st = importer.apply(con, keep, idmap, bodies)
+    rep = importer.verify(con, data, keep, idmap)
+    rep.update({"skipped": skipped, "bodies_wanted": want, "bodies_got": len(bodies), "bodies_failed": fail,
+                "dangling": st["dangling"][:50], "dangling_n": len(st["dangling"]), "dup_keys": st["dup_keys"],
+                "model_calls": len(cb), "cost": round(sum(cb), 3)})
+    from .. import DATA
+    import os
+    os.makedirs(os.path.join(DATA, "record"), exist_ok=True)
+    p = os.path.join(DATA, "record", "import-%s.json" % now_iso()[:19].replace(":", ""))
+    with open(p, "w", encoding="utf-8") as f:
+        json.dump(rep, f, ensure_ascii=False, indent=1, default=str)
+    print(json.dumps({k: v for k, v in rep.items() if k not in ("dangling",)}, ensure_ascii=False, default=str)[:3000])
+    print(p)
+    return 0 if rep["ok"] else 1
 
 
 def cmd_status(a, c):
@@ -121,8 +169,8 @@ def cmd_review(a, c):
     from .. import DATA
     con = connect(c["db"])
     out = ["# 주간 검토 %s" % today(), ""]
-    out.append("## 확인 필요(사본, 담당별)")
-    for r in con.execute("SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM notion_copy WHERE review='확인 필요' GROUP BY review_owner"):
+    out.append("## 확인 필요(로컬 원본, 담당별)")
+    for r in con.execute("SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요' GROUP BY review_owner"):
         out.append("- %s %d건 · 가장 오래된 %s" % (r["review_owner"] or "미정", r["n"], r["d"]))
     out.append("\n## 지난 7일 후보 → 상태")
     for r in con.execute("SELECT status, COUNT(*) n FROM candidates WHERE created_at >= date('now','-7 day') GROUP BY status"):
@@ -174,6 +222,13 @@ def main(argv=None):
     rc.add_argument("words", nargs="*")
     rc.add_argument("--limit", type=int, default=40)
     sp.add_parser("status")
+    sh = sp.add_parser("show")
+    sh.add_argument("id")
+    nv = sp.add_parser("note-verify")
+    nv.add_argument("id")
+    im = sp.add_parser("import-notion", help="노션 결정·할 일·지식(조사·운영법) → 로컬 원본(한 번)")
+    im.add_argument("--page-size", type=int, default=100)
+    im.add_argument("--no-bodies", action="store_true")
     sp.add_parser("review")
     i = sp.add_parser("init")
     i.add_argument("--since")
@@ -192,6 +247,12 @@ def main(argv=None):
         return cmd_recall(a, c)
     if a.cmd == "status":
         return cmd_status(a, c)
+    if a.cmd == "show":
+        return cmd_show(a, c)
+    if a.cmd == "note-verify":
+        return cmd_note_verify(a, c)
+    if a.cmd == "import-notion":
+        return cmd_import(a, c)
     if a.cmd == "review":
         return cmd_review(a, c)
     if a.cmd == "init":

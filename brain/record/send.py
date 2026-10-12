@@ -1,5 +1,6 @@
-"""대기열 전송 + 노션 사본(AI용, 한 방향 읽기의 최소분) + 오너 우선.
+"""노션 발행 전용 대기열 — 노션에는 오너가 직접 읽는 지식(TIL·트러블슈팅·정책, 검증됨)을 보낸다. 블로그 글·보고서 사본은 policy.py 가 따로 올린다.
 
+결정·할 일·미결 논의·설정 변경·지식 초안은 로컬 원본 표(local.py)에 있고 노션으로 보내지 않는다.
 상태: 대기 → 보냄 → 완료 / 결과 미확인 → (기록 키로 두 번 조회) 완료 또는 대기(재전송) / 실패 / 대상 거부 / 검사 거부.
 """
 import json
@@ -8,7 +9,7 @@ import time
 from . import log, now_iso, parse_ts
 from .check import allowed, load_allowlist
 from .db import changelog, tx
-from .notion import NotionError, create_pages, fetch_page, page_id_of, read_view, rows_by_keys, unescape, update_page
+from .notion import NotionError, create_pages, page_id_of, rows_by_keys, unescape
 
 AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시각:start", "기록 키", "출처", "원문 생략",
             "원문 생략 사유", "포착 경로"}
@@ -30,7 +31,8 @@ def add_allowed(con, c, page_id, note):
             log(c, "허용 목록 추가 실패 %s" % e)
 
 
-def copy_upsert(con, db, page_id, props, ai_written=None, display_id=None):
+def copy_upsert(con, db, page_id, props, ai_written=None, display_id=None, replace=False, edited=None, owner_edited=None):
+    """사본 한 행. replace=True(노션에서 읽은 행 전체)면 옛 속성과 합치지 않는다 — 노션에서 비운 값도 사본에서 비게."""
     if display_id is not None:
         display_id = "".join(ch for ch in str(display_id) if ch.isdigit()) or None
     title = unescape(props.get("제목") or "")
@@ -38,18 +40,21 @@ def copy_upsert(con, db, page_id, props, ai_written=None, display_id=None):
     ai_last = json.loads(old["ai_last"]) if old and old["ai_last"] else {}
     if ai_written:
         ai_last.update(ai_written)
-    merged = json.loads(old["props"]) if old and old["props"] else {}
+    merged = {} if replace else (json.loads(old["props"]) if old and old["props"] else {})
     merged.update(props)
     con.execute("""INSERT INTO notion_copy(page_id,db,title,axis,status,kind,always_read,review,review_owner,review_date,
-      record_key,props,ai_last,copied_at,display_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      record_key,props,ai_last,copied_at,display_id,last_edited,owner_edited) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(page_id) DO UPDATE SET db=excluded.db,title=excluded.title,axis=excluded.axis,status=excluded.status,
       kind=excluded.kind,always_read=excluded.always_read,review=excluded.review,review_owner=excluded.review_owner,
       review_date=excluded.review_date,record_key=excluded.record_key,props=excluded.props,ai_last=excluded.ai_last,
-      copied_at=excluded.copied_at,display_id=COALESCE(excluded.display_id,notion_copy.display_id)""",
+      copied_at=excluded.copied_at,display_id=COALESCE(excluded.display_id,notion_copy.display_id),
+      last_edited=COALESCE(excluded.last_edited,notion_copy.last_edited),
+      owner_edited=COALESCE(excluded.owner_edited,notion_copy.owner_edited)""",
                 (page_id, db, title, merged.get("축"), merged.get("상태") or merged.get("검증"), merged.get("종류"),
                  1 if merged.get("항상 읽기") == "__YES__" else 0, merged.get("검토"), merged.get("검토 담당"),
                  merged.get("date:검토 올린 날:start"), merged.get("기록 키"), json.dumps(merged, ensure_ascii=False),
-                 json.dumps(ai_last, ensure_ascii=False), now_iso(), display_id))
+                 json.dumps(ai_last, ensure_ascii=False), now_iso(), display_id, edited or merged.get("마지막 편집"),
+                 owner_edited))
 
 
 def _ai_part(props):
@@ -93,6 +98,8 @@ def resolve_uncertain(con, c, cost_box, wait=None):
                 if r:
                     pid = page_id_of(r.get("url"))
                     con.execute("UPDATE queue SET status='완료', notion_id=?, updated_at=? WHERE id=?", (pid, now_iso(), it["id"]))
+                    if it["req_key"].startswith("pub:"):
+                        con.execute("UPDATE records SET notion_page_id=? WHERE page_id=?", (pid, it["req_key"][4:]))
                     pl = json.loads(it["payload"])
                     copy_upsert(con, db, pid, pl["props"], _ai_part(pl["props"]), r.get("표시 ID"))
                     add_allowed(con, c, pid, pl["props"].get("제목", ""))
@@ -186,118 +193,48 @@ def send_creates(con, c, cost_box, stop_at=None):
                     con.execute("UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=? WHERE id=?",
                                 (o["id"], now_iso(), it["id"]))
                     copy_upsert(con, db, o["id"], it["_props"], _ai_part(it["_props"]))
+                    body = json.loads(it["payload"]).get("content") or ""
+                    con.execute("""INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at)
+                      VALUES(?,?,?,?,?,?)""", (o["id"], db, body, "작업자 보냄", now_iso(), now_iso()))
                     add_allowed(con, c, o["id"], it["_props"].get("제목", ""))
+                    if it["req_key"].startswith("pub:"):  # 로컬 지식 → 노션 발행 완료 표시
+                        con.execute("UPDATE records SET notion_page_id=? WHERE page_id=?", (o["id"], it["req_key"][4:]))
                     changelog(con, "AI 쓰기", o["id"], {"key": it["req_key"], "db": db})
                     sent += 1
     return sent, failed
 
 
-def send_updates(con, c, cost_box, stop_at=None):
-    """AI 관리 속성 갱신. 오너 우선: 노션 현재 값이 작업자가 마지막에 쓴(또는 사본) 값과 다르면 덮지 않는다."""
-    ids = allow_ids(con, c)
-    sent = failed = 0
-    from .db import bump, counter
-    from . import today
-    for it in [dict(r) for r in con.execute("SELECT * FROM queue WHERE status='대기' AND op='update' ORDER BY id")]:
-        if stop_at and time.time() > stop_at:
-            break
-        if counter(con, today(), "notion_updates") >= c.get("daily_update_cap", 60):
-            break  # 하루 갱신 상한 — 남은 것은 대기(밀린 분량)
-        bump(con, today(), "notion_updates")
-        target = it["target"]
-        if target.startswith("@q:"):  # 같은 대화 앞 결정 — 생성이 끝나야 대상이 정해진다
-            r = con.execute("SELECT notion_id FROM queue WHERE req_key=? AND status='완료'", (target[3:],)).fetchone()
-            if not r:
-                continue
-            target = r["notion_id"]
-            con.execute("UPDATE queue SET target=? WHERE id=?", (target, it["id"]))
-            ids = allow_ids(con, c)
-        if not allowed(target, ids):
-            con.execute("UPDATE queue SET status='대상 거부', last_error=? WHERE id=?", ("허용 목록 밖: " + target, it["id"]))
+PUBLISH_KINDS = ("TIL", "트러블슈팅", "정책")
+KNOWLEDGE_PROPS = {"제목", "종류", "축", "근거", "근거 상세", "증상", "원인", "해결법", "결과", "검증", "검토", "검토 사유",
+                   "검토 담당", "검토 다음 행동", "date:검토 올린 날:start", "date:검토 올린 날:is_datetime", "기록 키",
+                   "원문 생략", "원문 생략 사유", "출처", "재처리 조건"}
+
+
+def publish_verified(con, c, allowed_ids=None):
+    """로컬 지식 중 검증됨 + 발행 종류(TIL·트러블슈팅·정책) + 아직 노션에 없는 행 → 노션 발행 대기열(쓰기 직전 검사 포함)."""
+    from .check import check_payload
+    allowed_ids = allowed_ids if allowed_ids is not None else allow_ids(con, c)
+    n = {"대기": 0, "검사 거부": 0, "대상 거부": 0}
+    ds = c["notion"]["knowledge_ds"]
+    rows = [dict(r) for r in con.execute(
+        "SELECT * FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL AND kind IN (%s)"
+        % ",".join("?" * len(PUBLISH_KINDS)), PUBLISH_KINDS)]
+    for r in rows:
+        key = "pub:" + r["display_id"]
+        if con.execute("SELECT 1 FROM queue WHERE req_key=?", (key,)).fetchone():
             continue
-        props = json.loads(it["payload"])["props"]
-        try:
-            cur = fetch_page(c, target, cost_box)
-        except NotionError as e:
-            con.execute("UPDATE queue SET status='실패', last_error=?, attempts=attempts+1 WHERE id=?", (str(e)[:300], it["id"]))
-            failed += 1
-            continue
-        title = unescape(cur["props"].get("제목") or cur.get("title") or "")
-        if c.get("test_only_prefix") and not title.startswith(c["test_only_prefix"]):
-            con.execute("UPDATE queue SET status='시험 제외', last_error=? WHERE id=?", ("시험 모드: 접두어 아닌 행", it["id"]))
-            continue
-        row = con.execute("SELECT ai_last, props FROM notion_copy WHERE page_id=?", (target,)).fetchone()
-        base = {}
-        if row:
-            base = json.loads(row["props"] or "{}")
-            base.update(json.loads(row["ai_last"] or "{}"))
-        conflicts = {k: cur["props"].get(k) for k in props
-                     if k in base and k in cur["props"] and cur["props"].get(k) != base.get(k)}
-        if conflicts:
-            with tx(con):
-                con.execute("UPDATE queue SET status='오너 편집', last_error=? WHERE id=?",
-                            (json.dumps(conflicts, ensure_ascii=False)[:300], it["id"]))
-                changelog(con, "오너 편집", target, {"현재": conflicts, "작업자 마지막": {k: base.get(k) for k in conflicts}})
-                copy_upsert(con, it["db"], target, dict(cur["props"]))
-            continue
+        props = {k: v for k, v in json.loads(r["props"] or "{}").items() if k in KNOWLEDGE_PROPS}
+        props["기록 키"] = key
+        ok, props, content, flags, miss = check_payload("knowledge", props, r["body"] or "", "로컬 %s" % r["display_id"])
+        st, err = "대기", None
+        if not ok:
+            st, err = "검사 거부", "필수 칸 없음: " + ", ".join(miss)
+        elif not allowed(ds, allowed_ids):
+            st, err = "대상 거부", "허용 목록 밖: " + ds
         with tx(con):
-            con.execute("UPDATE queue SET status='보냄', attempts=attempts+1, sent_at=? WHERE id=?", (now_iso(), it["id"]))
-        try:
-            update_page(c, target, props, cost_box)
-        except NotionError as e:
-            st = "결과 미확인" if e.uncertain else "실패"
-            con.execute("UPDATE queue SET status=?, last_error=? WHERE id=?", (st, str(e)[:300], it["id"]))
-            failed += 1
-            continue
-        with tx(con):
-            con.execute("UPDATE queue SET status='완료', notion_id=?, updated_at=? WHERE id=?", (target, now_iso(), it["id"]))
-            merged = dict(cur["props"])
-            merged.update(props)
-            copy_upsert(con, it["db"], target, merged, _ai_part(props))
-            changelog(con, "AI 갱신", target, props)
-        sent += 1
-    # 갱신의 결과 미확인은 다시 읽어 값이 같으면 완료
-    for it in [dict(r) for r in con.execute("SELECT * FROM queue WHERE status='결과 미확인' AND op='update'")]:
-        props = json.loads(it["payload"])["props"]
-        try:
-            cur = fetch_page(c, it["target"], cost_box)
-        except NotionError:
-            continue
-        done = all(cur["props"].get(k) == v for k, v in props.items())
-        con.execute("UPDATE queue SET status=? WHERE id=?", ("완료" if done else "대기", it["id"]))
-    return sent, failed
-
-
-def sync_decisions(con, c, cost_box):
-    """결정 기본 보기를 view 모드로 끝까지 읽어 사본에. → (건수, 완결)."""
-    rows, complete = read_view(c, c["notion"]["decision_view"], cost_box)
-    with tx(con):
-        for r in rows:
-            pid = page_id_of(r.get("url"))
-            props = {k: v for k, v in r.items() if k != "url"}
-            for k in ("결정자", "의논 참여자", "포착 경로", "대체한 결정", "대체된 결정", "관련 결정"):
-                if isinstance(props.get(k), str) and props[k].startswith("["):
-                    try:
-                        props[k] = json.loads(props[k])
-                    except ValueError:
-                        pass
-            copy_upsert(con, "decision", pid, props, display_id=r.get("표시 ID"))
-        con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
-                    (now_iso(), "*", 1, len(rows), 1 if complete else 0, "결정 사본 갱신"))
-    return len(rows), complete
-
-
-def sync_todos(con, c, cost_box):
-    """GitHub 링크가 있는 할 일만 사본에(GitHub 사본용). view 모드로 끝까지 읽는다."""
-    rows, complete = read_view(c, c["notion"]["todo_view"], cost_box)
-    more = not complete
-    rows = [r for r in rows if r.get("GitHub 이슈·PR")]
-    if c.get("test_only_prefix"):
-        rows = [r for r in rows if unescape(r.get("제목") or "").startswith(c["test_only_prefix"])]
-    with tx(con):
-        for r in rows:
-            props = {k: v for k, v in r.items() if k != "url"}
-            copy_upsert(con, "todo", page_id_of(r.get("url")), props, display_id=r.get("표시 ID"))
-        con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
-                    (now_iso(), "*", 1, len(rows), 0 if more else 1, "할 일 GitHub 사본"))
-    return len(rows), not more
+            con.execute("""INSERT OR IGNORE INTO queue(req_key,op,db,target,payload,status,last_error,flags,created_at,updated_at)
+              VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, "create", "knowledge", ds,
+                                               json.dumps({"props": props, "content": content}, ensure_ascii=False), st, err,
+                                               json.dumps(flags, ensure_ascii=False), now_iso(), now_iso()))
+        n[st] += 1
+    return n

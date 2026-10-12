@@ -6,7 +6,7 @@ import time
 from . import parse_ts, today
 from .db import counter
 
-STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "결정 사본"]
+STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "백업", "지식 발행", "POLICY 사본"]
 
 
 def _age_days(d):
@@ -47,13 +47,13 @@ def summary_lines(con, c, short=False):
         L.append("밀린 분량: 구간 %d (하루 상한 %d 도달)" % (seg["대기"], c["daily_extract_cap"]))
     # 확인 필요 — 담당별 건수 + 가장 오래된 경과일
     rv = {}
-    for r in con.execute("SELECT review_owner, review_date FROM notion_copy WHERE review='확인 필요'"):
+    for r in con.execute("SELECT review_owner, review_date FROM records WHERE review='확인 필요'"):
         k = r["review_owner"] or "미정"
         a = _age_days(r["review_date"])
         cur = rv.get(k, [0, 0])
         rv[k] = [cur[0] + 1, max(cur[1], a or 0)]
     if rv:
-        L.append("확인 필요(사본): " + " · ".join("%s %d건(최고 %d일)" % (k, v[0], v[1]) for k, v in sorted(rv.items())))
+        L.append("확인 필요: " + " · ".join("%s %d건(최고 %d일)" % (k, v[0], v[1]) for k, v in sorted(rv.items())))
         over = [k for k, v in rv.items() if v[1] > c["review_overdue_days"]]
         if over:
             L.append("먼저 처리: 기준일 %d일을 넘긴 확인 필요(%s) — 허브 첫 일" % (c["review_overdue_days"], ", ".join(over)))

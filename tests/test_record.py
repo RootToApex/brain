@@ -26,6 +26,8 @@ def mk_cfg(tmp):
               "approval_signals": os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ops", "approval-signals.txt"),
               "segment_chars": 400, "overlap_chars": 50, "uncertain_wait_sec": 0})
     c["config_git"] = dict(c["config_git"], dir=os.path.join(tmp, "dotclaude"))
+    c["policy"] = {"enabled": False, "path": os.path.join(tmp, "POLICY.md")}  # 실제 POLICY.md·노션을 건드리지 않게
+    c["backup"] = {"dir": os.path.join(tmp, "backup"), "keep": {}}
     with open(c["allowlist"], "w") as f:
         f.write("# test\n%s # 결정\n%s # 할 일\n%s # 지식\n" % (c["notion"]["decision_ds"], c["notion"]["todo_ds"], c["notion"]["knowledge_ds"]))
     return c
@@ -57,6 +59,19 @@ class Base(unittest.TestCase):
         n, e, _ = collect.collect(self.con, self.c, SINCE)
         collect.segment(self.con, self.c, settle_sec=0, min_chars=0)
         return n, e
+
+
+def rp(con, key):
+    """로컬 원본 표에서 기록 키로 props."""
+    r = con.execute("SELECT props FROM records WHERE record_key=?", (key,)).fetchone()
+    return json.loads(r["props"]) if r else None
+
+
+def mkdec(con, did, props):
+    from brain.record import local
+    p = dict(props)
+    p.setdefault("근거", "시험")
+    return local.create(con, "decision", p, display_id=did)[0]
 
 
 class TParse(Base):
@@ -274,49 +289,49 @@ class TRows(Base):
                                                              c.get("proposal_uuid"), ""))
 
     def test_reversal_targets_and_dup_merge(self):
-        send.copy_upsert(self.con, "decision", "11111111-1111-1111-1111-111111111111",
-                         {"제목": "첨부 파일 상한 10M", "상태": "유효", "축": "ACME", "내용": "상한 10M"}, display_id="12")
+        mkdec(self.con, "DEC-12", {"제목": "첨부 파일 상한 10M", "상태": "유효", "축": "ACME", "내용": "상한 10M"})
         self._insert(req_key="k1", kind="번복", data={"title": "파일 상한 없음 유지", "content": "없음 유지", "related": "D-12"})
         self._insert(req_key="k2", kind="결정", src_uuid="u2", data={"title": "x", "content": "y"})
         self._insert(req_key="k3", kind="결정", src_uuid="u2", paths=["승인 신호"], data={"title": "x2", "content": "y2"})
-        ids = send.allow_ids(self.con, self.c)
-        ids.add("11111111111111111111111111111111")
-        st = rows.plan_rows(self.con, self.c, ids)
-        q = {r["req_key"]: dict(r) for r in self.con.execute("SELECT * FROM queue")}
-        new = json.loads(q["k1"]["payload"])["props"]
-        self.assertEqual(new["대체한 결정"], ["11111111-1111-1111-1111-111111111111"])
-        self.assertEqual(json.loads(q["k1:old"]["payload"])["props"], {"상태": "대체됨"})
+        st = rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
+        new = rp(self.con, "k1")
+        self.assertEqual(new["대체한 결정"], ["DEC-12"])
+        old = json.loads(self.con.execute("SELECT props FROM records WHERE page_id='DEC-12'").fetchone()[0])
+        self.assertEqual(old["상태"], "대체됨")
+        self.assertEqual(old["대체된 결정"], [new["표시 ID"]])  # 양쪽 관계
         self.assertEqual(st["묶음"], 1)  # k3 은 같은 원문 위치 → k2 행으로 묶임
-        self.assertEqual(sorted(json.loads(q["k2"]["payload"])["props"]["포착 경로"]), ["승인 신호", "정산"])
-        self.assertNotIn("k3", q)
+        self.assertEqual(sorted(rp(self.con, "k2")["포착 경로"]), ["승인 신호", "정산"])
+        self.assertIsNone(rp(self.con, "k3"))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 0)  # 노션으로 안 감
 
     def test_one_message_many_decisions_not_merged(self):
         self._insert(req_key="m1", src_uuid="u7", data={"title": "알림은 슬랙", "content": "a"})
         self._insert(req_key="m2", src_uuid="u7", data={"title": "백업은 3시", "content": "b"})
         st = rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
         self.assertEqual(st["묶음"], 0)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 2)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records").fetchone()[0], 2)
 
     def test_conflicting_reversal_target_already_replaced(self):
-        send.copy_upsert(self.con, "decision", "22222222-2222-2222-2222-222222222222",
-                         {"제목": "옛 결정", "상태": "대체됨", "축": "ACME"}, display_id="30")
+        mkdec(self.con, "DEC-30", {"제목": "옛 결정", "상태": "대체됨", "축": "ACME"})
         self._insert(req_key="k1", kind="번복", data={"title": "또 바꿈", "content": "c", "related": "D-30"})
         rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
-        q = [dict(r) for r in self.con.execute("SELECT * FROM queue")]
-        self.assertEqual(len(q), 1)  # 옛 행 갱신 없음
-        self.assertIn("이미 대체됨", json.loads(q[0]["payload"])["props"]["검토 사유"])
+        old = json.loads(self.con.execute("SELECT props FROM records WHERE page_id='DEC-30'").fetchone()[0])
+        self.assertNotIn("대체된 결정", old)  # 옛 행 갱신 없음
+        self.assertIn("이미 대체됨", rp(self.con, "k1")["검토 사유"])
 
     def test_reversal_ambiguous_goes_review(self):
         self._insert(req_key="k1", kind="철회", data={"title": "거둠", "content": "c", "related": "없는 결정"})
         rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
-        p = json.loads(self.con.execute("SELECT payload FROM queue").fetchone()[0])["props"]
-        self.assertIn("대상 모호", p["검토 사유"])
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 1)
+        self.assertIn("대상 모호", rp(self.con, "k1")["검토 사유"])
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records").fetchone()[0], 1)
 
-    def test_target_rejected_and_capture_only(self):
+    def test_local_record_and_capture_only(self):
         self._insert(req_key="k1")
-        rows.plan_rows(self.con, self.c, set())  # 허용 목록 비었음
-        self.assertEqual(self.con.execute("SELECT status FROM queue").fetchone()[0], "대상 거부")
+        rows.plan_rows(self.con, self.c, set())  # 허용 목록과 무관 — 로컬 원본에 기록
+        self.assertTrue(rp(self.con, "k1")["표시 ID"].startswith("DEC-"))
+        self._insert(req_key="k9", src_uuid="u9", kind="할 일", data={"title": "t"})
+        rows.plan_rows(self.con, self.c, set())
+        self.assertTrue(rp(self.con, "k9")["표시 ID"].startswith("TSK-"))
         # 훅이 잡았는데 정산이 못 뽑은 승인 신호 → 미확정+검토 후보
         write_tr(self.tmp, "a.jsonl", [line("a5", "assistant", "이대로 진행할까요?"), line("u5", "user", "ㅇㅇ")])
         self.con.execute("INSERT INTO captures(path,session_id,ts,proposal_uuid,proposal_text,answer_text,status) VALUES('승인 신호','S1','2026-10-12T00:59:00Z','a5','이대로 진행할까요?','ㅇㅇ','대기')")
@@ -326,7 +341,7 @@ class TRows(Base):
         cd = dict(self.con.execute("SELECT * FROM candidates WHERE src_uuid='u5'").fetchone())
         self.assertEqual(json.loads(cd["paths"]), ["승인 신호"])
         rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
-        p = json.loads(self.con.execute("SELECT payload FROM queue WHERE req_key=?", (cd["req_key"],)).fetchone()[0])["props"]
+        p = rp(self.con, cd["req_key"])
         self.assertEqual(p["상태"], "미확정")
         self.assertIn("정산 미추출", p["검토 사유"])
 
@@ -368,18 +383,6 @@ class TSend(Base):
         self.q("k1", {"제목": "a"}, status="보냄")
         self.assertEqual(send.mark_stale_sent(self.con, self.c), 1)
 
-    def test_owner_edit_wins(self):
-        pid = "cccccccc-0000-0000-0000-000000000003"
-        send.copy_upsert(self.con, "decision", pid, {"제목": "x", "상태": "유효"}, {"상태": "유효"})
-        self.con.execute("INSERT INTO allowed_targets(id) VALUES(?)", (pid,))
-        self.q("u1", {"상태": "대체됨"}, op="update", target=pid)
-        with mock.patch.object(send, "fetch_page", return_value={"title": "x", "props": {"제목": "x", "상태": "철회됨"}}), \
-                mock.patch.object(send, "update_page") as up:
-            send.send_updates(self.con, self.c, [])
-        up.assert_not_called()
-        self.assertEqual(self.con.execute("SELECT status FROM queue").fetchone()[0], "오너 편집")
-        self.assertEqual(self.con.execute("SELECT kind FROM changelog").fetchone()[0], "오너 편집")
-
 
 class TGithub(unittest.TestCase):
     def gs(self, **kw):
@@ -406,14 +409,30 @@ class TGithub(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         c = mk_cfg(tmp)
         con = connect(c["db"])
-        send.copy_upsert(con, "todo", "dddddddd-0000-0000-0000-000000000004",
-                         {"제목": "x", "상태": "열림", "GitHub 이슈·PR": "https://github.com/o/r/issues/5"})
+        from brain.record import local
+        local.create(con, "todo", {"제목": "x", "상태": "열림", "근거": "g", "GitHub 이슈·PR": "https://github.com/o/r/issues/5"})
 
         class P:
             returncode, stdout, stderr = 1, "", "HTTP 502"
         s = github.sync_github(con, c, runner=lambda cmd: P())
         self.assertEqual(s["실패"], 1)
-        self.assertEqual(con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 0)  # 완료·부재로 처리 안 함
+        self.assertEqual(json.loads(con.execute("SELECT props FROM records").fetchone()[0])["상태"], "열림")  # 완료·부재로 처리 안 함
+
+    def test_merged_pr_updates_local_todo(self):
+        tmp = tempfile.mkdtemp()
+        c = mk_cfg(tmp)
+        con = connect(c["db"])
+        from brain.record import local
+        did, _ = local.create(con, "todo", {"제목": "x", "상태": "열림", "근거": "g", "끝남 기준": "PR #7 머지",
+                                            "GitHub 이슈·PR": "https://github.com/o/r/pull/7"})
+
+        class P:
+            returncode, stdout, stderr = 0, json.dumps({"state": "MERGED", "closed": True, "mergedAt": "x"}), ""
+        github.sync_github(con, c, runner=lambda cmd: P())
+        p = json.loads(con.execute("SELECT props FROM records WHERE page_id=?", (did,)).fetchone()[0])
+        self.assertEqual(p["상태"], "끝남")
+        self.assertIn("pull/7", p["끝남 근거"])
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 0)  # 노션 호출 없음
 
 
 class THooks(Base):
@@ -428,21 +447,18 @@ class THooks(Base):
 
     def test_prompt_capture_and_inject(self):
         tr = write_tr(self.tmp, "s.jsonl", [line("a1", "assistant", "폴더 이름을 Demotool 로 바꿀까요?")])
-        for i in range(30):  # 실제 사본 규모 비슷하게(BM25 idf)
-            send.copy_upsert(self.con, "decision", "%08d-0000-0000-0000-000000000000" % i,
-                             {"제목": "다른 결정 %d 배포 순서" % i, "상태": "유효", "축": "ACME", "내용": "화면 색 %d" % i}, display_id=str(100 + i))
-        send.copy_upsert(self.con, "decision", "eeeeeeee-0000-0000-0000-000000000005",
-                         {"제목": "폴더 새 이름 Demotool", "상태": "유효", "축": "ACME", "내용": "폴더 이름은 Demotool"}, display_id="40")
+        for i in range(30):  # 실제 원본 규모 비슷하게(BM25 idf)
+            mkdec(self.con, "DEC-%d" % (100 + i), {"제목": "다른 결정 %d 배포 순서" % i, "상태": "유효", "축": "ACME", "내용": "화면 색 %d" % i})
+        mkdec(self.con, "DEC-40", {"제목": "폴더 새 이름 Demotool", "상태": "유효", "축": "ACME", "내용": "폴더 이름은 Demotool"})
         ctx = hooks.on_prompt(self.con, self.c, {"prompt": "해", "session_id": "S1", "transcript_path": tr})
         cap = dict(self.con.execute("SELECT * FROM captures").fetchone())
         self.assertEqual((cap["proposal_uuid"], cap["answer_text"]), ("a1", "해"))
         ctx = hooks.on_prompt(self.con, self.c, {"prompt": "폴더 이름 뭘로 하기로 했지", "session_id": "S1", "transcript_path": tr})
-        self.assertIn("D-40", ctx)
+        self.assertIn("DEC-40", ctx)
         self.assertIn("Demotool", ctx)
 
     def test_start_context_and_never_fail(self):
-        send.copy_upsert(self.con, "decision", "ffffffff-0000-0000-0000-000000000006",
-                         {"제목": "전역 규칙", "상태": "유효", "축": "전역", "내용": "커밋에 서명 금지"}, display_id="1")
+        mkdec(self.con, "DEC-1", {"제목": "전역 규칙", "상태": "유효", "축": "전역", "내용": "커밋에 서명 금지"})
         s = hooks.start_context(self.con, self.c)
         self.assertIn("전역 규칙", s)
         self.assertIn("작업자", s)
@@ -559,7 +575,7 @@ class TConfigGit(Base):
         self.assertEqual(r["files"], ["hooks/a.sh"])
         self.assertEqual(r["excluded"], ["hooks/leak.sh"])
         self.assertNotIn("hooks/leak.sh", self.tracked())
-        p = json.loads(self.con.execute("SELECT payload FROM queue").fetchone()[0])["props"]
+        p = json.loads(self.con.execute("SELECT props FROM records").fetchone()[0])
         self.assertEqual(p["종류"], "설정 변경")
         self.assertIn("이유 기록 없음", p["검토 사유"])
         self.assertIn("S9", p["근거"])
@@ -568,12 +584,12 @@ class TConfigGit(Base):
     def test_links_owner_decision_in_window(self):
         now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
         self.con.execute("""INSERT INTO candidates(req_key,kind,decider,ts,session_id,status,quote,src_uuid) VALUES('kd','결정','오너',?,'S1','행됨','훅 지워','u1')""", (now,))
-        self.con.execute("INSERT INTO queue(req_key,op,db,target,payload,status,notion_id) VALUES('kd','create','decision','x','{}','완료','99999999-0000-0000-0000-000000000009')")
+        mkdec(self.con, "DEC-9", {"제목": "훅 지워", "상태": "유효", "기록 키": "kd"})
         with open(os.path.join(self.d, "settings.json"), "w") as f:
             f.write('{"hooks":{}}')
         r = self.cg.run(self.con, self.c, send.allow_ids(self.con, self.c))
-        p = json.loads(self.con.execute("SELECT payload FROM queue WHERE req_key LIKE 'cfg:%'").fetchone()[0])["props"]
-        self.assertEqual(p["관련 결정"], ["99999999-0000-0000-0000-000000000009"])
+        p = rp(self.con, "cfg:" + r["commit"][:20])
+        self.assertEqual(p["관련 결정"], ["DEC-9"])
         self.assertNotIn("검토", p)
 
 

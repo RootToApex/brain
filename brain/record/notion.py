@@ -5,7 +5,7 @@
 import json
 import re
 
-from .claude import ClaudeError, run_notion
+from .claude import ClaudeError, run_notion, run_notion_multi
 
 T_CREATE = "mcp__claude_ai_Notion__notion-create-pages"
 T_UPDATE = "mcp__claude_ai_Notion__notion-update-page"
@@ -54,7 +54,32 @@ def relay(c, tool, args, paginate=False, cost_box=None):
     raise last
 
 
+_PERSIST = re.compile(r"<persisted-output>.*?saved to:\s*(\S+)", re.S)
+
+
+def unpersist(text):
+    """큰 도구 결과는 Claude Code 가 파일로 빼고 '<persisted-output> … saved to: <경로>' 만 준다.
+    그 파일을 읽어 원래 결과로 — 잘린 결과를 파싱 실패나 '0행'으로 보지 않는다."""
+    m = _PERSIST.search((text or "")[:2000])
+    if not m:
+        return text
+    path = m.group(1).rstrip(".,)")
+    try:
+        with open(path, encoding="utf-8") as f:
+            raw = f.read()
+    except OSError as e:
+        raise NotionError("결과 파일 못 읽음", "%s: %s" % (path, e))
+    try:  # 파일이 [{type:text,text:..}] 꼴로 저장될 수 있다
+        d = json.loads(raw)
+        if isinstance(d, list):
+            return "\n".join(x.get("text", "") for x in d if isinstance(x, dict))
+    except ValueError:
+        pass
+    return raw
+
+
 def jresult(text):
+    text = unpersist(text)
     try:
         return json.loads(text)
     except ValueError:
@@ -124,11 +149,11 @@ def rows_query(c, ds, flt, limit=100, cost_box=None):
     return d.get("results", []), bool(d.get("has_more"))
 
 
-def read_view(c, view_url, cost_box=None):
+def read_view(c, view_url, cost_box=None, page_size=50):
     """view 모드로 끝까지(has_more 따라). → (행 목록, 완결 여부)."""
-    args = {"data": {"mode": "view", "view_url": view_url, "page_size": 50}}
+    args = {"data": {"mode": "view", "view_url": view_url, "page_size": page_size}}
     calls = relay(c, T_QUERY, args, paginate=True, cost_box=cost_box)
-    rows, complete = [], False
+    rows, complete, cursor = [], False, None
     for x in calls:
         if x["is_error"]:
             continue
@@ -137,6 +162,14 @@ def read_view(c, view_url, cost_box=None):
         d = jresult(x["result"])
         rows.extend(d.get("results", []))
         complete = not d.get("has_more")
+        cursor = d.get("next_cursor")
+    # 결과가 파일로 빠지면 모델은 next_cursor 를 못 본다 → 남은 쪽은 여기서 커서로 이어 읽는다
+    pages = 0
+    while not complete and cursor and pages < 60:
+        more_rows, more, cursor = read_view_page(c, view_url, page_size, cursor, cost_box)
+        rows.extend(more_rows)
+        complete = not more
+        pages += 1
     # 같은 행이 두 번 오면 하나로
     seen, out = set(), []
     for r in rows:
@@ -146,3 +179,70 @@ def read_view(c, view_url, cost_box=None):
         seen.add(u)
         out.append(r)
     return out, complete
+
+
+def relay_multi(c, items, cost_box=None):
+    """읽기 호출 여러 개를 한 번에(변경분 수집용). items=[(도구, 인자)] → [호출 결과 dict 또는 NotionError].
+    인자가 바뀐 호출·안 된 호출은 그 자리만 실패로(부분 응답을 전체로 보지 않는다). 쓰기 도구에는 쓰지 않는다."""
+    assert all(t not in (T_CREATE, T_UPDATE) for t, _ in items)
+    try:
+        r = run_notion_multi(items, c["notion_model"], c["claude_timeout_sec"])
+    except ClaudeError as e:
+        raise NotionError("노션 호출 실패", str(e))
+    if cost_box is not None:
+        cost_box.append(r["cost"])
+    out = []
+    used = set()
+    for t, a in items:
+        hit = None
+        for j, x in enumerate(r["calls"]):
+            if j not in used and x["name"] == t and _same(x["input"] or {}, a):
+                hit = j
+                break
+        if hit is None:
+            out.append(NotionError("호출 안 됨", "인자 그대로 호출되지 않음"))
+            continue
+        used.add(hit)
+        x = r["calls"][hit]
+        if x["is_error"]:
+            out.append(NotionError("노션 오류", (x["result"] or "")[:300]))
+        else:
+            out.append(x)
+    return out
+
+
+def view_args(view_url, page_size, cursor=None):
+    a = {"data": {"mode": "view", "view_url": view_url, "page_size": page_size}}
+    if cursor:
+        a["data"]["start_cursor"] = cursor
+    return a
+
+
+def view_result(call):
+    """view 호출 결과 → (행, has_more, next_cursor)."""
+    call = dict(call, result=unpersist(call["result"]))
+    if "exceeds maximum allowed tokens" in (call["result"] or "")[:300]:
+        raise NotionError("응답 잘림", "MCP 출력 상한 초과 — page_size 를 줄일 것")
+    d = jresult(call["result"])
+    return d.get("results", []), bool(d.get("has_more")), d.get("next_cursor")
+
+
+def read_view_page(c, view_url, page_size, cursor=None, cost_box=None):
+    calls = relay(c, T_QUERY, view_args(view_url, page_size, cursor), cost_box=cost_box)
+    return view_result(calls[0])
+
+
+def fetch_many(c, page_ids, cost_box=None):
+    """본문 백업용: 페이지 여러 개 fetch → {page_id: (본문 텍스트, 마지막 편집) 또는 NotionError}."""
+    res = relay_multi(c, [(T_FETCH, {"id": pid}) for pid in page_ids], cost_box)
+    out = {}
+    for pid, x in zip(page_ids, res):
+        if isinstance(x, NotionError):
+            out[pid] = x
+            continue
+        try:
+            d = jresult(x["result"])
+            out[pid] = (d.get("text") or "", d.get("page_last_edited_at"))
+        except NotionError as e:
+            out[pid] = e
+    return out

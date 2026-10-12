@@ -41,6 +41,9 @@ DEFAULTS = {
         "decision_view": "view://00000000-0000-4000-8000-0000000000a2",   # 각 DB 기본 보기(필터 없음)
         "todo_view": "view://00000000-0000-4000-8000-0000000000c2",
         "knowledge_view": "view://00000000-0000-4000-8000-0000000000b2",
+        "decision_recent_view": "view://00000000-0000-4000-8000-0000000000a3",  # '작업자: 최근 편집순'
+        "todo_recent_view": "view://00000000-0000-4000-8000-0000000000c3",
+        "knowledge_recent_view": "view://00000000-0000-4000-8000-0000000000b3",
     },
     "sync_every_hours": 24,                            # 결정 사본·GitHub 사본 갱신 주기(새 대화와 무관한 유일한 호출)
     "approval_signals": os.path.join(ROOT, "ops", "approval-signals.txt"),
@@ -56,6 +59,12 @@ DEFAULTS = {
         "author": "brain-record <brain-record@localhost>",
     },
     "launchd_label": "com.dev.brain-record",
+    # 노션 사본: 변경분은 '작업자: 최근 편집순' 보기(마지막 편집 내림차순), 야간은 기본 보기 전체
+    "mirror": {"page_size": 25, "slack_sec": 300, "max_pages": 4, "every_min": 30, "night": [2, 6],
+               "full_max_hours": 36, "body_cap": 30, "body_batch": 5},
+    "backup": {"dir": "~/.local/state/brain/backup", "keep": {"keep_daily": 7, "keep_weekly": 5, "keep_monthly": 12}},
+    "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000},
+    "conv_days": 30,
 }
 
 KINDS = ["결정", "번복", "철회", "할 일", "지식", "미결 논의", "허브 질문"]

@@ -7,6 +7,7 @@
 """
 import json
 import os
+import re
 import subprocess
 
 NO_HOOKS = '{"disableAllHooks":true}'
@@ -61,6 +62,17 @@ def _run(cmd, prompt, timeout):
     return p
 
 
+LIMIT_RX = re.compile(r"hit your (?:session|usage|weekly) limit[^\"\n]*|usage limit reached[^\"\n]*", re.I)
+
+
+def limit_hit(final, stdout):
+    """구독 사용 한도에 걸리면 '도구 안 부름'이 아니라 '사용 한도'로("You've hit your session limit · resets …")."""
+    if (final or {}).get("terminal_reason") == "api_error" or (final or {}).get("is_error"):
+        m = LIMIT_RX.search(stdout or "")
+        if m:
+            raise ClaudeError("사용 한도", m.group(0)[:120])
+
+
 def run_extract(prompt, schema, model, timeout):
     """→ (structured dict, meta). 실패는 예외(0건이 아니다)."""
     p = _run(extract_cmd(model, schema), prompt, timeout)
@@ -68,6 +80,7 @@ def run_extract(prompt, schema, model, timeout):
         d = json.loads(p.stdout)
     except ValueError:
         raise ClaudeError("모델 출력 파싱 실패", (p.stderr or p.stdout)[:300])
+    limit_hit(d, p.stdout)
     if p.returncode != 0 or d.get("is_error"):
         raise ClaudeError("모델 실패", (d.get("result") or p.stderr or "")[:300])
     if d.get("stop_reason") == "max_tokens" or d.get("terminal_reason") not in (None, "completed"):
@@ -87,7 +100,21 @@ def run_notion(tool, args, model, timeout, paginate=False):
         tool,
         "If the result has has_more=true, call the same tool again with the same arguments plus start_cursor=next_cursor until has_more is false." if paginate else "Call it once.",
         json.dumps(args, ensure_ascii=False))
-    p = _run(notion_cmd(model, [tool]), prompt, timeout)
+    return _relay_stream(_run(notion_cmd(model, [tool]), prompt, timeout))
+
+
+def run_notion_multi(items, model, timeout):
+    """여러 노션 호출을 claude -p 한 번에(고정비 한 번). items = [(도구, 인자)] — 순서대로 각각 한 번, 인자 그대로.
+    → run_notion 과 같은 모양. 어느 호출이 됐는지는 호출부가 인자로 맞춘다."""
+    lines = ["%d. tool `%s` with arguments: %s" % (i + 1, t, json.dumps(a, ensure_ascii=False)) for i, (t, a) in enumerate(items)]
+    prompt = ("You are a relay. Make the following tool calls in order, each exactly once, with EXACTLY the given JSON "
+              "arguments — do not change, translate, reorder or add anything, and do not paginate. Do not call any other "
+              "tool. After the last call returns, reply only DONE.\n\n" + "\n".join(lines))
+    tools = sorted({t for t, _ in items})
+    return _relay_stream(_run(notion_cmd(model, tools), prompt, timeout))
+
+
+def _relay_stream(p):
     calls, pending, cost, final = [], {}, 0, None
     for ln in p.stdout.splitlines():
         try:
@@ -112,5 +139,6 @@ def run_notion(tool, args, model, timeout, paginate=False):
             cost = ev.get("total_cost_usd") or 0
     if final is None:
         raise ClaudeError("노션 호출 결과 없음", (p.stderr or p.stdout)[-300:])
+    limit_hit(final, p.stdout)
     return {"calls": calls, "cost": cost, "denials": final.get("permission_denials") or [],
             "is_error": final.get("is_error")}
