@@ -314,7 +314,8 @@ class TRows(Base):
     def test_reversal_targets_and_dup_merge(self):
         # 유효(→ 옛 행 전이)는 인용이 오너 원문 메시지에 있을 때만 — 원문 메시지를 넣어 둔다
         self.con.execute("INSERT INTO messages(uuid,file,line,session_id,ts,role,text) VALUES('u1','f',0,'S1','2026-10-12T01:00:00Z','user','해')")
-        mkdec(self.con, "DEC-12", {"제목": "첨부 파일 상한 10M", "상태": "유효", "축": "ACME", "내용": "상한 10M"})
+        mkdec(self.con, "DEC-12", {"제목": "첨부 파일 상한 10M", "상태": "유효", "축": "ACME", "내용": "상한 10M",
+                                   "date:날짜:start": "2026-10-01"})  # 번복 전이는 원문 선후가 분명할 때만
         self._insert(req_key="k1", kind="번복", data={"title": "파일 상한 없음 유지", "content": "없음 유지", "related": "D-12"})
         self._insert(req_key="k2", kind="결정", src_uuid="u2", data={"title": "x", "content": "y"})
         self._insert(req_key="k3", kind="결정", src_uuid="u2", paths=["승인 신호"], data={"title": "x2", "content": "y2"})

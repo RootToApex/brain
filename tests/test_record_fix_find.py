@@ -74,9 +74,14 @@ class TRecValid(RecBase):
         self.assertEqual(self.row("e2")["status"], "미확정")
 
     def test_hook_prompt_fallback_without_jsonl(self):
+        # UUID 없는 훅 본문만으로는 유효 근거가 아니다 — jsonl·messages 의 실제 오너 메시지와 대조될 때만
         hooks.on_prompt(self.con, self.c, {"prompt": "앞으로 PR base 는 dev 로 한다", "session_id": "S9", "transcript_path": ""})
         self.rec(title="f", quote="PR base 는 dev 로", decider="오너", session="S9")
-        self.assertEqual(self.row("f")["status"], "유효")
+        self.assertEqual(self.row("f")["status"], "미확정")
+        tr = write_tr(self.tmp, "S10.jsonl", [line("t1", "user", "앞으로 PR base 는 dev 로 한다", ts="2026-10-13T02:00:00Z", sid="S10")])
+        hooks.on_prompt(self.con, self.c, {"prompt": "앞으로 PR base 는 dev 로 한다", "session_id": "S10", "transcript_path": tr})
+        self.rec(title="f2", quote="PR base 는 dev 로", decider="오너", session="S10")  # 수집 전이어도 jsonl 에서 직접 읽어 대조
+        self.assertEqual(self.row("f2")["status"], "유효")
 
 
 class TRecKeyAndTransition(RecBase):
@@ -92,14 +97,15 @@ class TRecKeyAndTransition(RecBase):
         self.assertEqual(json.loads(cd["data"])["_near_msg"]["uuid"], "o2")
 
     def test_rec_reversal_changes_old_row(self):
-        mkdec(self.con, "DEC-7", {"제목": "폴더 이름 demotool-old", "상태": "유효", "축": "ACME", "내용": "옛 이름"})
+        mkdec(self.con, "DEC-7", {"제목": "폴더 이름 demotool-old", "상태": "유효", "축": "ACME", "내용": "옛 이름",
+                                  "date:날짜:start": "2026-10-01"})  # 번복 전이는 원문 선후가 분명할 때만
         self.rec(kind="번복", title="새 폴더 이름", quote="폴더 이름은 Demotool 로 간다", decider="오너", related="DEC-7")
         new = self.row("새 폴더 이름")
         old = local.get(self.con, "DEC-7")
         self.assertEqual((new["status"], old["status"]), ("유효", "대체됨"))
         self.assertEqual(json.loads(old["props"])["대체된 결정"], [new["display_id"]])
         self.assertEqual(new["p"]["대체한 결정"], ["DEC-7"])
-        mkdec(self.con, "DEC-50", {"제목": "옛 결정 둘", "상태": "유효", "축": "ACME", "내용": "x"})
+        mkdec(self.con, "DEC-50", {"제목": "옛 결정 둘", "상태": "유효", "축": "ACME", "내용": "x", "date:날짜:start": "2026-10-01"})
         self.rec(kind="철회", title="거둠", quote="폴더 이름은 Demotool", decider="오너", related="DEC-50", withdraw_reason="안 씀")
         self.assertEqual(local.get(self.con, "DEC-50")["status"], "철회됨")
 

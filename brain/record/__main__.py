@@ -32,7 +32,7 @@ def rec_key(kind, axis, session, src_uuid, a, b, title, content):
 def cmd_rec(a, c):
     """즉시 기록. 행은 '미확정'으로 만들고, 유효는 rows.make_valid(정산·confirm·주간 검토와 같은 함수)로만 올린다:
     결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지, 없으면 --session 의 최근 오너 메시지들 —
-    messages 표·세션 jsonl·프롬프트 훅 기록). --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
+    messages 표·세션 jsonl 의 UUID 있는 메시지만 — 프롬프트 훅 본문은 근처 메시지 힌트로만). --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
     인용이 대조되지 않으면 원문 위치(메시지 UUID)를 자동으로 채우지 않는다 — 세션 마지막 오너 메시지는 '세션 근처 메시지'로만 남긴다."""
     from .check import check_payload
     from .hooks import wake_worker
@@ -625,8 +625,10 @@ def cmd_reorder_mark(a, c):
 
 
 def cmd_set_axis(a, c):
-    """행의 축을 바꾼다(축 목록 안에서만). '축 판정 안 됨(…)' 검토 사유는 지운다. 변경 이력(changelog)에 남는다."""
-    from .local import get, update
+    """행의 축을 바꾼다(축 목록 안에서만). '축 판정 안 됨(…)' 검토 사유는 지운다. 변경 이력(changelog)에 남는다.
+    축 변경도 rows.change_axis(주간 검토 judge_axes 와 같은 함수)를 지나 소급 전역 정책을 다시 본다."""
+    from .local import get
+    from .rows import change_axis
     if a.axis not in c["axes"]:
         print("축 목록에 없음: %s (가능: %s)" % (a.axis, ", ".join(c["axes"])))
         return 1
@@ -635,19 +637,10 @@ def cmd_set_axis(a, c):
     if not r:
         print("없음: %s" % a.id)
         return 1
-    p = json.loads(r["props"] or "{}")
-    up = {"축": a.axis}
-    reasons = [x for x in (p.get("검토 사유") or "").split(" / ") if x]
-    left = [x for x in reasons if not x.startswith("축 판정 안 됨")]
-    if len(left) != len(reasons):
-        if left:
-            up["검토 사유"] = " / ".join(left)
-        else:
-            up.update({k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동",
-                                         "date:검토 올린 날:start", "date:검토 올린 날:is_datetime")})
     with tx(con):
-        update(con, r["page_id"], up, "축 변경(set-axis)")
-    print("%s 축 %s → %s (남은 검토 사유: %s)" % (r["page_id"], r["axis"], a.axis, " / ".join(left) or "없음"))
+        res = change_axis(con, r["page_id"], a.axis, "축 변경(set-axis)")
+    print("%s 축 %s → %s (남은 검토 사유: %s)%s" % (r["page_id"], res["old"], a.axis, " / ".join(res["left"]) or "없음",
+                                               " — 소급 전역 정책: 유효 → 미확정(허브 확인)" if res["held"] else ""))
     return 0
 
 

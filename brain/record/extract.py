@@ -15,7 +15,7 @@ import hashlib
 import json
 import os
 
-from . import EXTRACT_VER, KINDS, now_iso, today
+from . import EXTRACT_VER, KINDS, now_iso, parse_ts, today
 from .claude import ClaudeError, run_extract
 from .db import bump, meta_get, meta_set, tx
 
@@ -265,12 +265,27 @@ def req_key(src_uuid, a, b, kind, n, ver=EXTRACT_VER, gen=0):
     return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
 
-def related_rows(con, text, k=8):
+def seg_end_ts(seg):
+    """구간 원문의 마지막 메시지 시각(units 의 ts 최대) 또는 None."""
+    try:
+        ts = [u.get("ts") for u in json.loads(seg["units"] or "[]") if u.get("ts")]
+    except (ValueError, TypeError, KeyError):
+        return None
+    return max(ts) if ts else None
+
+
+def related_rows(con, text, k=8, before=None):
+    """관련 기존 결정(BM25). before(구간 원문 끝 시각)를 주면 그보다 뒤에 생긴 결정(원문 ts·결정 날짜 기준 하한이 뒤)은 뺀다.
+    과거 구간 추출이 더 나중 결정을 번복 대상으로 고르지 않게 한다."""
     from ..search import bm25_rank
     from ..text import tokenize
-    from .rows import retired
+    from .rows import origin_bounds, retired
     rows = [r for r in (dict(x) for x in con.execute(
-        "SELECT page_id, display_id, title, status, axis, props FROM records WHERE db='decision'")) if not retired(r)]
+        "SELECT page_id, display_id, title, status, axis, props, record_key, created_at FROM records WHERE db='decision'"))
+        if not retired(r)]
+    cut = parse_ts(before) if before else None
+    if cut is not None:
+        rows = [r for r in rows if not ((origin_bounds(con, r)[0] or cut) > cut)]
     if not rows:
         return "(없음)"
     docs = []
@@ -377,15 +392,16 @@ def extract_segment(con, c, seg, mode=None):
     hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
     axes = " / ".join(c["axes"] + ["미정"])
     model = c["extract_model"] if mode == "full" else c.get("slim_model", c["extract_model"])
+    cut = seg_end_ts(seg)  # 관련 결정 목록은 이 구간 원문 시각까지 있던 결정만
     if mode == "full":
         body, idmap = render(con, seg)
-        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), todos=related_todos(con, body),
+        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body, before=cut), todos=related_todos(con, body),
                                session=session_label(c, seg), body=body, hints=hints_for(con, seg, idmap)), SCHEMA, idmap)]
     else:
         body, idmap, owners = render_slim(con, seg, c.get("slim_hub_chars", 1500))
         jobs = []
         if owners:
-            jobs.append((PROMPT_SLIM.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body),
+            jobs.append((PROMPT_SLIM.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body, before=cut),
                                             todos=related_todos(con, body), session=session_label(c, seg), body=body,
                                             hints=hints_for(con, seg, idmap)),
                          SCHEMA_SLIM, idmap))

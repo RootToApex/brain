@@ -249,7 +249,7 @@ class TMakeValid(RecBase):
         self.assertEqual((r["status"], r["p"]["결정자"]), ("유효", ["허브"]))
 
     def test_confirm_with_owner_quote_and_reversal_transition(self):
-        mkdec(self.con, "DEC-7", {"제목": "옛 폴더 이름", "상태": "유효", "축": "ACME"})
+        mkdec(self.con, "DEC-7", {"제목": "옛 폴더 이름", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})  # 원문 선후
         self.rec(kind="번복", title="새 폴더 이름", related="DEC-7")  # 미확정 번복 — 옛 행 그대로
         self.assertEqual(local.get(self.con, "DEC-7")["status"], "유효")
         did = self.row("새 폴더 이름")["display_id"]

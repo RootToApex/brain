@@ -143,25 +143,42 @@ def judge_notes(con, c, cost_box, model=None, limit=40, batch=5):
     return st
 
 
-def unlinked_owner_messages(con, days=7, since=None, limit=None):
-    """since(없으면 지난 N일) 이후 오너 메시지 — 행이 이미 있는 메시지도 뺀다(한 메시지의 A·B 중 A만 저장돼도
-    그 메시지를 통째로 빼서 B 가 영원히 안 보였다). 이미 이어진 행은 find_missed 가 '기록된 것'으로 모델에 같이 보인다."""
+def _after(cur_ts, cur_uuid):
+    """(ts, uuid) 순서쌍으로 커서 뒤 조건(시각 하나만으로는 같은 시각의 다음 메시지를 건너뛰었다). → (SQL 조각, 인자).
+    uuid 를 모르는 옛 커서는 예전처럼 시각만."""
+    if cur_uuid:
+        return "(m.ts>? OR (m.ts=? AND m.uuid>?))", [cur_ts, cur_ts, cur_uuid]
+    return "m.ts>?", [cur_ts]
+
+
+def unlinked_owner_messages(con, days=7, since=None, limit=None, since_uuid=None):
+    """since(없으면 지난 N일) 이후 오너 메시지 — (ts, uuid) 순서. since_uuid 를 주면 같은 시각은 그 UUID 뒤부터.
+    행이 이미 있는 메시지도 뺀다(한 메시지의 A·B 중 A만 저장돼도 그 메시지를 통째로 빼서 B 가 영원히 안 보였다).
+    이미 이어진 행은 find_missed 가 '기록된 것'으로 모델에 같이 보인다."""
     since = since or con.execute("SELECT datetime('now', ?)", ("-%d day" % days,)).fetchone()[0].replace(" ", "T")
+    cond, args = _after(since, since_uuid)
     return [dict(r) for r in con.execute(
-        "SELECT m.* FROM messages m WHERE m.role='user' AND m.ts>? AND length(m.text)>=2 ORDER BY m.ts" + (" LIMIT %d" % limit if limit else ""),
-        (since,))]
+        "SELECT m.* FROM messages m WHERE m.role='user' AND %s AND length(m.text)>=2 ORDER BY m.ts, m.uuid" % cond
+        + (" LIMIT %d" % limit if limit else ""), args)]
 
 
 MISSED_CURSOR = "review_missed_cursor"
+MISSED_CURSOR_UUID = "review_missed_cursor_uuid"  # 커서 = (ts, uuid) 순서쌍 — ts 는 MISSED_CURSOR, uuid 는 여기(같은 tx 에서 같이 쓴다)
 MISSED_PIECE = "review_missed_piece"  # 긴 메시지를 조각까지 본 위치 {"uuid", "next"} — 커서(ts)는 메시지를 다 봐야 전진
 MISSED_PER_MSG = 5  # 한 메시지에서 회수하는 항목 최대
 MISSED_PIECE_CHARS = 1500  # 모델에 보이는 오너 메시지 한 조각(넘으면 조각으로 나눠 모두 본다 — 예전엔 뒤를 잘라 버렸다)
 
 
+def _set_cursor(con, m):
+    meta_set(con, MISSED_CURSOR, m["ts"])
+    meta_set(con, MISSED_CURSOR_UUID, m["uuid"])
+
+
 def missed_backlog(con):
-    """놓친 결정 찾기가 아직 못 본 오너 메시지 수와 이어보기 지점(status 가 표시한다)."""
+    """놓친 결정 찾기가 아직 못 본 오너 메시지 수와 이어보기 지점(status 가 표시한다). 조회와 같은 (ts, uuid) 순서."""
     cur = meta_get(con, MISSED_CURSOR)
-    n = con.execute("SELECT COUNT(*) FROM messages WHERE role='user' AND length(text)>=2 AND ts>?", (cur or "0",)).fetchone()[0]
+    cond, args = _after(cur or "0", meta_get(con, MISSED_CURSOR_UUID) if cur else None)
+    n = con.execute("SELECT COUNT(*) FROM messages m WHERE m.role='user' AND length(m.text)>=2 AND " + cond, args).fetchone()[0]
     return n, cur
 
 
@@ -203,7 +220,8 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
     if use_cursor:
         limit = limit or batch * c.get("review_missed_batches", 60)
         start = since or meta_get(con, MISSED_CURSOR) or "0"
-        msgs = unlinked_owner_messages(con, days, start, limit)
+        start_uuid = None if since else (meta_get(con, MISSED_CURSOR_UUID) if meta_get(con, MISSED_CURSOR) else None)
+        msgs = unlinked_owner_messages(con, days, start, limit, since_uuid=start_uuid)
         left0 = missed_backlog(con)[0]
         try:
             skip = json.loads(meta_get(con, MISSED_PIECE) or "null")
@@ -294,12 +312,12 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
             if use_cursor and done:
                 m, j, nparts, _ = part[done - 1]
                 if j + 1 >= nparts:  # 메시지를 끝 조각까지 봤다 — 커서 전진, 조각 위치 지움
-                    meta_set(con, MISSED_CURSOR, m["ts"])  # 결과 저장과 같은 tx — 저장이 실패하면 지점도 안 간다
+                    _set_cursor(con, m)  # (ts, uuid) — 결과 저장과 같은 tx, 저장이 실패하면 지점도 안 간다
                     con.execute("DELETE FROM meta WHERE k=?", (MISSED_PIECE,))
                 else:  # 긴 메시지 중간까지 — 커서는 앞 메시지에 두고 조각 위치만
                     prev = next((p_[0] for p_ in reversed(part[:done]) if p_[0]["uuid"] != m["uuid"] and p_[1] + 1 >= p_[2]), None)
                     if prev:
-                        meta_set(con, MISSED_CURSOR, prev["ts"])
+                        _set_cursor(con, prev)
                     meta_set(con, MISSED_PIECE, json.dumps({"uuid": m["uuid"], "next": j + 1}))
         if done < len(part):
             break  # 결과가 빠진 입력 — 거기서 멈추고 다음 회차에 그 입력부터(조용히 넘기지 않는다)
@@ -535,9 +553,59 @@ DUP_PROMPT = """너는 기록 검토자다. 아래 각 묶음은 '중복 의심'
 """
 
 
+DUP_JUDGED = "dup_judged:"  # meta 키 접두 — 판정한 쌍(두 행 ID)과 그때 각 행 버전(updated_at+내용 해시)
+
+
+def _pair_key(a_id, b_id):
+    return DUP_JUDGED + "|".join(sorted((a_id, b_id)))
+
+
+def _pair_ver(con, key):
+    try:
+        return json.loads(meta_get(con, key) or "null")
+    except ValueError:
+        return None
+
+
+def _row_ver(r):
+    """행 버전 = updated_at + 상태·칸 내용 해시(갱신 시각은 밀리초 단위라 같은 순간의 두 번 쓰기를 놓칠 수 있다 — _stale 과 같은 이유)."""
+    if not r:
+        return ""
+    h = hashlib.sha1(("%s|%s" % (r["status"] or "", r["props"] or "")).encode()).hexdigest()[:12]
+    return "%s#%s" % (r["updated_at"] or "", h)
+
+
+def _pair_done(con, a, b):
+    """이 쌍을 판정한 뒤로 두 행이 그대로인가(저장한 각 행 버전과 지금 값이 같다)."""
+    v = _pair_ver(con, _pair_key(a["page_id"], b["page_id"]))
+    return bool(v) and v.get(a["page_id"]) == _row_ver(a) and v.get(b["page_id"]) == _row_ver(b)
+
+
+def _record_pair(con, a_id, b_id, pre):
+    """쌍 판정을 저장한다(판정 쓰기를 마친 뒤의 행 버전 — updated_at + 내용 해시). pre = {행 ID: 판정 쓰기 전 행 버전}.
+    이 판정이 쓴 행이 낀 다른 '이미 본' 쌍은 그 행 버전을 같이 옮긴다 — 검토 자신의 쓰기(판정 표시·사유 정리)로 본 쌍이 다시 열리지 않게.
+    오너·rec 의 실제 편집은 이 경로를 안 지나므로 그 쌍은 다시 열린다. 호출부 트랜잭션 안에서."""
+    now = {x: _row_ver(con.execute("SELECT status, props, updated_at FROM records WHERE page_id=?", (x,)).fetchone())
+           for x in (a_id, b_id)}
+    for r in con.execute("SELECT k, v FROM meta WHERE k LIKE ?", (DUP_JUDGED + "%",)).fetchall():
+        try:
+            v = json.loads(r["v"] or "{}")
+        except ValueError:
+            continue
+        moved = False
+        for x in (a_id, b_id):
+            if x in v and v[x] == pre.get(x) and v[x] != now[x]:
+                v[x] = now[x]
+                moved = True
+        if moved:
+            meta_set(con, r["k"], json.dumps(v))
+    meta_set(con, _pair_key(a_id, b_id), json.dumps(now))
+
+
 def dup_pairs(con):
-    """'중복 의심'으로 이어진 두 결정이 모두 유효(일부 대체 포함)인 쌍 → [(A, B)] (표시 ID 순). 판정 표시(_dj_at)가 두 행 모두
-    갱신 시각보다 뒤면 이미 본 쌍이라 뺀다. 연결 = '중복 의심 행' 칸 또는 검토 사유의 '중복 의심: DEC-n'."""
+    """'중복 의심'으로 이어진 두 결정이 모두 유효(일부 대체 포함)인 쌍 → [(A, B)] (표시 ID 순). 이미 판정한 쌍(쌍 단위 기록 — 두 행 ID +
+    각 updated_at·내용 해시)은 두 행이 그 뒤로 바뀌지 않았으면 뺀다. 건너뛴 쌍은 기록이 없어 다음 회차에 남는다.
+    연결 = '중복 의심 행' 칸 또는 검토 사유의 '중복 의심: DEC-n'."""
     live = {r["page_id"]: dict(r) for r in con.execute(
         "SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")}
     seen, out = set(), []
@@ -552,8 +620,7 @@ def dup_pairs(con):
                 continue
             seen.add(key)
             a, b = live[key[0]], live[key[1]]
-            judged = all((json.loads(x["props"] or "{}").get("_dj_at") or "") >= (x["updated_at"] or "") for x in (a, b))
-            if not judged:
+            if not _pair_done(con, a, b):
                 out.append((a, b))
     return out
 
@@ -630,15 +697,14 @@ def judge_dups(con, c, cost_box, model=None, limit=None, batch=5):
                                                                    + " / 주간 검토(중복 의심): " + reason).strip(" /")[:300]},
                                      "주간 검토 판정(중복 허브 몫)")
                     st["허브 몫"] += 1
-                for r in (a, b):
-                    _mark(con, r["page_id"], "_dj_at")
+                _record_pair(con, a["page_id"], b["page_id"], {a["page_id"]: _row_ver(a), b["page_id"]: _row_ver(b)})
                 changelog(con, "주간 검토 중복 판정", a["page_id"], {"pair": [a["page_id"], b["page_id"]], "verdict": verdict})
     return st
 
 
 def judge_axes(con, c, cost_box, model=None, limit=None, batch=8):
     """축 '미정' 행(결정·할 일·지식)을 원문 구간·작업 폴더로 판정해 축을 정한다(판정 안 되면 미정 그대로, 표시를 붙여 같은 행을 반복하지 않음)."""
-    from . import local
+    from .rows import change_axis
     model = model or c.get("review_model", "haiku")
     limit = limit if limit is not None else c.get("review_axis_limit", 40)
     axes = list(c["axes"])
@@ -679,18 +745,11 @@ def judge_axes(con, c, cost_box, model=None, limit=None, batch=8):
                 if _stale(con, r):
                     st["바뀐 행 건너뜀"] += 1
                     continue
-                if x["axis"] in axes:
-                    p = json.loads(r["props"] or "{}")
-                    up = {"축": x["axis"]}
-                    reasons = [t for t in (p.get("검토 사유") or "").split(" / ") if t]
-                    left = [t for t in reasons if not t.startswith("축 판정 안 됨")]
-                    if len(left) != len(reasons):
-                        if left:
-                            up["검토 사유"] = " / ".join(left)
-                        else:
-                            up.update(_clear_review())
-                    local.update(con, r["page_id"], up, "축 판정(주간 검토)")
+                if x["axis"] in axes:  # 축 변경은 set-axis 와 같은 함수 — 소급 전역 정책을 다시 본다
+                    res = change_axis(con, r["page_id"], x["axis"], "축 판정(주간 검토)")
                     st["정함"] += 1
+                    if res["held"]:
+                        st["소급 전역 미확정"] = st.get("소급 전역 미확정", 0) + 1
                 else:
                     st["미정 유지"] += 1
                 _mark(con, r["page_id"], "_aj_at")

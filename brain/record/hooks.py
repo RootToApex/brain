@@ -167,12 +167,19 @@ def relevant(con, c, prompt):
     return [meta[i] for _, i in rank]
 
 
+# 오너 말이 아닌 출처 필드(jsonl 판별 collect.owner_role·parse_line 이 보는 isMeta·isCompactSummary·isSidechain + 요약 표시용 isVisibleInTranscriptOnly)
+HOOK_NOT_OWNER_FLAGS = ("isMeta", "isCompactSummary", "isSidechain", "isVisibleInTranscriptOnly")
+
+
 def on_prompt(con, c, inp):
     raw = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
     from .collect import OWNER_ORIGINS, is_owner_text, owner_body
-    owner = is_owner_text(raw) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
+    # 훅 입력의 출처 필드도 본다 — 메타(스킬 인자 등)·압축 요약·사이드체인은 본문이 일반 문장이어도 오너 말이 아니다.
+    # (그래도 훅 본문은 UUID 가 없어 '유효' 근거가 못 된다 — rows.owner_messages 는 UUID 있는 jsonl·messages 메시지만 대조한다.)
+    owner = (is_owner_text(raw) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
+             and not any(inp.get(k) for k in HOOK_NOT_OWNER_FLAGS))
     body = owner_body(raw)  # 오너 원문 = 하네스 블록(<system-reminder> 등)을 뗀 본문 하나 — 저장·승인 신호·인용 대조 모두
     if sid and owner:  # rec 인용 대조용: 세션의 마지막 '오너' 프롬프트(서브에이전트 보고·작업 알림·셸 출력은 넣지 않는다)
         con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",

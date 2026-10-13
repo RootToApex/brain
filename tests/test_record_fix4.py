@@ -39,7 +39,10 @@ class TRow1OwnerBody(Base):
         res = rows.make_valid(self.con, self.c, "DEC-1", "배포 브랜치는 main으로 고정한다", "오너", "", session="S9")
         self.assertFalse(res["ok"])
         self.assertEqual(local.get(self.con, "DEC-1")["status"], "미확정")
-        self.assertTrue(rows.verify_owner_quote(self.con, self.c, "안녕", session="S9")["ok"])  # 오너가 쓴 말은 그대로 맞는다
+        # UUID 없는 훅 본문은 근거가 아니다(오너가 쓴 '안녕'도 jsonl·messages 메시지와 대조될 때만 맞다)
+        self.assertFalse(rows.verify_owner_quote(self.con, self.c, "안녕", session="S9")["ok"])
+        add_msg(self.con, "s9", "user", REMINDER, "2026-10-13T00:00:00Z", sid="S9")
+        self.assertTrue(rows.verify_owner_quote(self.con, self.c, "안녕", session="S9")["ok"])  # 정제 본문으로 대조
 
     def test_old_raw_hook_record_is_cleaned_at_compare(self):
         """옛 훅이 원문 전체를 남긴 기록도 대조할 때 같은 함수로 정제한다."""
