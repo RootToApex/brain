@@ -96,7 +96,7 @@ REVIEW_KEYS = ("검토", "검토 사유", "검토 담당", "검토 다음 행동
 
 
 def make_valid(con, c, row, quote, decider, evidence, session=None, uuid=None):
-    """미확정 결정 → 유효. 유효로 바꾸는 모든 입구(정산·rec·confirm·주간 검토·rec 흡수)가 이 함수 하나를 지난다.
+    """미확정 결정 → 유효. 유효로 바꾸는 모든 입구(정산·rec·confirm·주간 검토)가 이 함수 하나를 지난다.
     ① 결정자 오너: 인용이 오너 원문 메시지에 실제로 있어야 한다(verify_owner_quote — uuid 를 주면 그 메시지, session 을 주면 그 세션의
        최근 오너 메시지, 둘 다 없으면 행을 만든 후보의 원문 메시지, 그것도 없으면 후보의 세션). 결정자 허브: 근거만(결정자 '허브' 표기).
     ② 결정자·확정 근거·확정 인용 기록, 확정 관련 검토 사유 정리 ③ 행이 번복·철회 후보에서 왔으면 옛 행 상태 전이(apply_transition).
@@ -534,9 +534,9 @@ def plan_done(con, cand, data):
 
 
 def rec_near(con, c, cand, data):
-    """정산 후보와 같은 세션·같은 메시지 근처의 rec 행. → rec 후보 dict 또는 None.
-    흡수는 유사도 문턱을 넘을 때만(한 메시지에 결정이 여럿이면 같은 UUID 라도 서로 다른 행이다). 같은 원문 메시지
-    (rec 인용이 대조된 메시지 또는 rec 가 남긴 '세션 근처 메시지')는 가산점(rec_near_uuid_bonus)일 뿐이다."""
+    """정산 후보와 가까운 rec 행(같은 세션 + 같은 원문 메시지, 또는 rec_near_min 분 안이면서 유사도 rec_near_sim 이상). → rec 후보 dict 또는 None.
+    자동 흡수는 폐지 — 찾은 rec 행은 새 행에 '중복 의심' 표시와 서로 연결하는 데만 쓴다(같은 메시지의 다른 결정이
+    유사도·UUID 로 사라졌다). 데이터 손실보다 중복이 낫다. 같은 결정 두 행이 유효로 남으면 주간 검토(review.judge_dups)가 하나를 철회."""
     if "rec" in json.loads(cand.get("paths") or "[]") or not cand.get("session_id"):
         return None
     db = DB_OF.get(cand["kind"])
@@ -552,17 +552,23 @@ def rec_near(con, c, cand, data):
         same_msg = bool(cand.get("src_uuid") and near_uuid == cand["src_uuid"])
         t1 = parse_ts(r["ts"])
         gap = abs((t0 - t1).total_seconds()) if (t0 and t1) else None
-        if not same_msg and (gap is None or gap > c.get("rec_near_min", 20) * 60):
-            continue
         sim = jaccard(tg, trigrams("%s %s" % (rd.get("title", ""), rd.get("content", ""))))
-        if same_msg:
-            sim += c.get("rec_near_uuid_bonus", 0.05)
-        # 같은 승인 직후(수 분 안)에 허브가 요약해 넣은 rec 행은 쓴 문구가 달라 유사도가 낮다 — 가까울수록 문턱을 낮춘다
-        close = same_msg or (gap is not None and gap <= c.get("rec_near_close_sec", 300))
-        need = c.get("rec_near_close_sim", 0.1) if close else c.get("rec_near_sim", 0.2)
-        if sim >= need and (best is None or sim > best[0]):
+        close = gap is not None and gap <= c.get("rec_near_min", 20) * 60 and sim >= c.get("rec_near_sim", 0.1)
+        if (same_msg or close) and (best is None or sim > best[0]):
             best = (sim, r)
     return best[1] if best else None
+
+
+def link_dup(con, a_did, b_did):
+    """두 행을 '중복 의심 행' 칸으로 서로 잇는다(표시만 — 상태는 안 바꾼다). 호출부 트랜잭션 안에서."""
+    from . import local
+    for x, y in ((a_did, b_did), (b_did, a_did)):
+        r = local.get(con, x)
+        if not r:
+            continue
+        cur = json.loads(r["props"] or "{}").get("중복 의심 행") or []
+        if y not in cur:
+            local.update(con, x, {"중복 의심 행": sorted(set(cur) | {y})}, "중복 의심 연결")
 
 
 def plan_rows(con, c, allowed_ids):
@@ -607,43 +613,32 @@ def plan_rows(con, c, allowed_ids):
                 con.execute("UPDATE candidates SET status='묶음', note=? WHERE id=?", ("후보 %d" % dup["id"], cand["id"]))
                 stats["묶음"] += 1
                 continue
-            near = rec_near(con, c, cand, data)
-            if near:  # 허브가 rec 로 이미 넣은 것 — 새 행 대신 포착 경로만 더한다
-                dp = json.loads(near["paths"] or "[]")
-                for x in paths:
-                    if x not in dp:
-                        dp.append(x)
-                con.execute("UPDATE candidates SET paths=? WHERE id=?", (json.dumps(dp, ensure_ascii=False), near["id"]))
-                _patch_paths(con, near["req_key"], dp)
-                r = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (near["req_key"],)).fetchone()
-                note = "rec %s" % (r["display_id"] if r else near["id"])
-                # 정산 쪽이 오너 승인이고 원문 대조를 통과하면 rec 행(미확정)을 유효로 — 같은 전이 함수
-                ok_v, _, _ = want_valid(cand, data, cand["kind"])
-                if r and r["status"] == "미확정" and ok_v:
-                    res = make_valid(con, c, r["page_id"], cand["quote"], "오너", evidence(cand), uuid=cand["src_uuid"])
-                    note += " · 유효로 올림" if res["ok"] else " · 유효 못 올림(%s)" % res["why"][:80]
-                    if res["ok"]:
-                        stats["rec 유효로"] = stats.get("rec 유효로", 0) + 1
-                con.execute("UPDATE candidates SET status='같은 행 있음', note=? WHERE id=?", (note, cand["id"]))
-                stats["같은 행 있음"] += 1
-                continue
+            near = rec_near(con, c, cand, data)  # 흡수하지 않는다 — 새 행에 '중복 의심' 표시 + 서로 연결만
+            near_row = con.execute("SELECT page_id, display_id FROM records WHERE record_key=?",
+                                   (near["req_key"],)).fetchone() if near else None
             source = "즉시" if "rec" in paths else "정산"
             db, props = build_props(c, cand, data, paths, source)
             if data.get("_capture_only"):
                 review(props, "%s 포착, 정산 미추출 — 원문 대조 필요" % paths[0])
+            if near_row:
+                review(props, "중복 의심: %s" % near_row["display_id"])
             sim = similar(con, db, "%s %s" % (data.get("title", ""), data.get("content", "")), title=data.get("title"), c=c)
-            same = sim and json.loads(sim["props"] or "{}").get("내용", "") == data.get("content")
+            same = sim and not near_row and json.loads(sim["props"] or "{}").get("내용", "") == data.get("content")
             if same:
                 con.execute("UPDATE candidates SET status='같은 행 있음', note=? WHERE id=?", (sim["display_id"], cand["id"]))
                 stats["같은 행 있음"] += 1
                 continue
-            if sim:
+            if sim and not (near_row and sim["page_id"] == near_row["page_id"]):
                 review(props, "중복 의심: %s" % sim["display_id"])
             target = resolve_target(con, cand["kind"], data, props)
             content = body_md(con, cand, paths)
             src = con.execute("SELECT text FROM messages WHERE uuid=?", (cand["src_uuid"],)).fetchone() if cand["src_uuid"] else None
             st = enqueue(con, c, cand["req_key"], "create", db, ds_of(c, db), props, content, cand["id"], loc, allowed_ids,
                          (src["text"] if src else "") + "\n" + (cand.get("proposal_quote") or ""))
+            if st == "기록" and near_row:
+                mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (cand["req_key"],)).fetchone()
+                link_dup(con, mine["page_id"], near_row["page_id"])
+                stats["중복 의심"] = stats.get("중복 의심", 0) + 1
             if st == "기록" and props.get("_want_valid"):  # 유효는 make_valid 한 곳으로(원문 대조·결정자·번복 전이)
                 mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (cand["req_key"],)).fetchone()
                 res = make_valid(con, c, mine["page_id"], cand["quote"], "오너", evidence(cand), uuid=cand["src_uuid"])
@@ -719,14 +714,14 @@ def recent_sessions(con, hours=6):
 def owner_messages(con, c, session=None, uuid=None, n=None):
     """오너 메시지 후보 → [(uuid, text, ts, session_id)] 최근 먼저. uuid 를 주면 그 메시지 하나만.
     출처: messages 표 + 세션 jsonl(작업자가 아직 안 모은 방금 메시지) + 프롬프트 훅이 남긴 마지막 프롬프트."""
-    from .collect import is_owner_text
+    from .collect import is_owner_text, owner_body
     from .db import meta_get
     n = n or c.get("rec_quote_recent", 30)
     sessions = [session] if session else recent_sessions(con)
     if uuid:
         r = con.execute("SELECT uuid, text, ts, session_id, role FROM messages WHERE uuid=?", (uuid,)).fetchone()
         if r:
-            return [(r["uuid"], r["text"], r["ts"], r["session_id"])] if r["role"] == "user" else []
+            return [(r["uuid"], owner_body(r["text"]), r["ts"], r["session_id"])] if r["role"] == "user" else []
     seen, out = set(), []
     for sid in sessions:
         got = []
@@ -742,6 +737,8 @@ def owner_messages(con, c, session=None, uuid=None, n=None):
                     got.append((None, v.get("text") or "", v.get("ts") or "", sid))
             except ValueError:
                 pass
+        # 인용 대조는 정제 본문에서만 — 옛 훅이 원문 전체를 남긴 기록·정제 전 표 본문도 같은 함수로 뗀다
+        got = [(mu, owner_body(t), ts, s_) for mu, t, ts, s_ in got]
         got.sort(key=lambda x: x[2] or "", reverse=True)
         k = 0
         for m in got:

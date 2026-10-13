@@ -182,14 +182,18 @@ class guard_cfg:
 
 def retro_unconfirmed_ids(con):
     """소급(수집 기준 시각 since 이전 원문)에서 나온 '미확정' 행의 표시 ID 집합. 이 행들은 시작 주입과 검토 대기열에서 빼고
-    recall 보조 결과로만 쓴다 — 수백 건이 한꺼번에 '확인 필요'로 쌓이는 것을 막는다. since 가 없으면 빈 집합."""
+    recall 보조 결과로만 쓴다 — 수백 건이 한꺼번에 '확인 필요'로 쌓이는 것을 막는다.
+    판별(자동 검토·시작 주입·관련 결정 주입·recall·status 가 모두 이 함수 하나): ① 후보에 이어진 행은 후보 원문 시각 < since
+    ② 후보 없이 만든 행(주간 검토 놓친 결정 찾기 등)은 props.소급."""
     from .db import meta_get
+    out = {r["page_id"] for r in con.execute(
+        "SELECT page_id FROM records WHERE status='미확정' AND json_extract(props, '$.\"소급\"') IS NOT NULL")}
     since = meta_get(con, "since")
-    if not since:
-        return set()
-    return {r["page_id"] for r in con.execute(
-        """SELECT r.page_id FROM records r JOIN candidates c ON c.req_key=r.record_key
-           WHERE r.status='미확정' AND c.ts IS NOT NULL AND c.ts < ?""", (since,))}
+    if since:
+        out |= {r["page_id"] for r in con.execute(
+            """SELECT r.page_id FROM records r JOIN candidates c ON c.req_key=r.record_key
+               WHERE r.status='미확정' AND c.ts IS NOT NULL AND c.ts < ?""", (since,))}
+    return out
 
 
 def measure(db, n, model=None, mode=None, out=None):

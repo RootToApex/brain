@@ -6,8 +6,8 @@
   python3 -m brain.record done TSK-3 --evidence .. | drop TSK-3 --reason .. | supersede DEC-1 --by DEC-9 --reason ..
   python3 -m brain.record reextract 1-22 --reason .. | fill-note-content
   python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion
-  python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12 --reason ..
-  python3 -m brain.record reclassify [--apply] | reorder-mark [--apply]
+  python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12[,DEC-13] --reason ..
+  python3 -m brain.record reclassify [--apply] | reorder-mark [--apply] | unblock 12,13 --reason ..
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -55,7 +55,7 @@ def cmd_rec(a, c):
     if ver["ok"]:
         src_uuid, sa, sb, ts = ver["uuid"] or a.message_uuid, ver["start"], ver["end"], ver["ts"]
     near = None
-    if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 묶기의 가산점)
+    if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 행의 '중복 의심' 표시용)
         nu, nts = last_owner(con, c, a.session)
         if nu:
             near = {"uuid": nu, "ts": nts}
@@ -174,7 +174,14 @@ def cmd_recall(a, c):
         return "- %s [%s·%s·%s] %s — %s%s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
                                                      shown_body(r, p, 200), cond, (p.get("근거") or "")[:120])
 
+    from .usage import retro_unconfirmed_ids
+    retro = retro_unconfirmed_ids(con)  # 소급 미확정은 본 결과에서 빼고 보조 결과로
+
+    def event(r):  # 설정 변경 사건(미확정)은 결정 목록에 안 낸다 — 방침이면 confirm(make_valid)을 거쳐 유효가 된다
+        return r["db"] == "decision" and r["kind"] == "설정 변경" and r["status"] == "미확정"
+
     def live(rows):  # 재추출로 거둔 행은 --closed 일 때만
+        rows = [r for r in rows if r["page_id"] not in retro and not event(r)]
         return rows if getattr(a, "closed", False) else [r for r in rows if not json.loads(r["props"] or "{}").get(RETRACT_MARK)]
 
     total_hit = 0
@@ -200,6 +207,12 @@ def cmd_recall(a, c):
             rows = live([dict(r) for r in con.execute(q, (db,) + tuple(sts))])
             hit, _ = ranked(rows) if words else ([], [])
             aux += [line(label, s, r) for s, r in hit[:10]]
+    aux_retro = []
+    if retro and any(db == "decision" for _, db, _ in kinds):
+        rows = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status='미확정' AND axis IN (%s)"
+                                             % ",".join("?" * len(axes)), tuple(axes)) if r["page_id"] in retro]
+        hit, _ = ranked(rows) if words else ([], [])
+        aux_retro = [line("결정", s, r) for s, r in hit[:10]]
     with tx(con):
         con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
                     (now_iso(), a.axis, 1, total_hit, 1, "recall(로컬) " + words))
@@ -209,6 +222,10 @@ def cmd_recall(a, c):
     if aux:
         print("## 보조: 축 미정 행 중 일치 %d건(상위 10)" % len(aux))
         for ln in aux:
+            print(ln)
+    if aux_retro:
+        print("## 보조: 소급 미확정 결정 중 일치 %d건(상위 10, 오너 확인 전)" % len(aux_retro))
+        for ln in aux_retro:
             print(ln)
     if words and not total_hit:
         print("(일치 없음 — '%s' 와 겹치는 행이 없다. 결정이 없다는 뜻은 아니다: 낱말을 바꾸거나 --all 로 전부 본다)" % words)
@@ -420,14 +437,54 @@ def cmd_confirm(a, c):
     return 0
 
 
+class _Abort(Exception):
+    pass
+
+
 def cmd_demote(a, c):
-    """유효 결정 → 미확정(검토 담당 허브). 소급에서 잘못 유효가 된 행을 되돌리는 정식 경로."""
+    """유효 결정 → 미확정(검토 담당 허브). 소급에서 잘못 유효가 된 행을 되돌리는 정식 경로.
+    ID 여러 개(쉼표)는 한 트랜잭션 — 하나라도 거부되면 아무것도 바꾸지 않는다."""
     from .rows import demote_decision
     con = connect(c["db"])
+    ids = [x.strip().upper() for x in a.id.split(",") if x.strip()]
+    msgs = []
+    try:
+        with tx(con):
+            for did in ids:
+                ok, msg = demote_decision(con, did, a.reason, owner=a.owner)
+                msgs.append(msg)
+                if not ok:
+                    raise _Abort(msg)
+    except _Abort as e:
+        print("거부(아무것도 안 바꿈): %s" % e)
+        return 1
+    for msg in msgs:
+        print(msg)
+    return 0
+
+
+def cmd_unblock(a, c):
+    """재시도를 다 쓴 '차단' 구간을 원인 해결 뒤 다시 '대기'로(시도 횟수 0). 같은 세션 뒤 구간은 그 뒤 순서대로 풀린다."""
+    from .db import changelog
+    from .worker import BLOCKED
+    if not (a.reason or "").strip():
+        print("거부: --reason(무엇을 고쳤나) 이 비었다", file=sys.stderr)
+        return 1
+    con = connect(c["db"])
+    ids = _seg_ids(a.ids)
+    n = 0
     with tx(con):
-        ok, msg = demote_decision(con, a.id.upper(), a.reason, owner=a.owner)
-    print(msg)
-    return 0 if ok else 1
+        for i in ids:
+            r = con.execute("SELECT status FROM segments WHERE id=?", (i,)).fetchone()
+            if not r or r["status"] != BLOCKED:
+                print("구간 %d: 차단 아님(%s) — 건너뜀" % (i, r["status"] if r else "없음"))
+                continue
+            con.execute("UPDATE segments SET status='대기', attempts=0, reason=?, updated_at=? WHERE id=?",
+                        ("재시작(unblock): " + a.reason, now_iso(), i))
+            changelog(con, "구간 재시작(unblock)", "seg:%d" % i, {"reason": a.reason})
+            n += 1
+    print("재시작 %d구간" % n)
+    return 0 if n else 1
 
 
 def cmd_reclassify(a, c):
@@ -648,9 +705,14 @@ def cmd_review(a, c):
         if "notes" in res:
             n = res["notes"]
             out.append("- 지식 초안 %d건 → 검증됨 %d · 반려 %d · 실패 %d" % (n["want"], n["검증됨"], n["반려"], n["fail"]))
+        if "dups" in res:
+            d = res["dups"]
+            out.append("- 중복 의심(둘 다 유효) %d쌍 → 하나 철회 %d · 다른 결정 %d · 허브 몫 %d · 실패 %d" % (
+                d["want"], d["철회"], d["다른 결정"], d["허브 몫"], d["fail"]))
         if "missed" in res:
             m = res["missed"]
-            out.append("- 이어지지 않은 오너 메시지 %d개 → 놓친 결정·할 일 %d건(미확정·확인 필요로 기록)" % (m["messages"], m["missed"]))
+            out.append("- 이어지지 않은 오너 메시지 %d개(조각 %d) → 놓친 결정·할 일 %d건(미확정·확인 필요로 기록) · 응답 누락 %d(그 입력에서 멈춤)" % (
+                m["messages"], m.get("pieces", 0), m["missed"], m.get("응답 누락", 0)))
         if "publish_queue" in res:
             out.append("- 노션 발행 대기열: %s" % res["publish_queue"])
         out.append("- 비용(목록가) $%s" % res.get("cost", 0))
@@ -743,6 +805,9 @@ def main(argv=None):
     cf.add_argument("--evidence", default="", help="확정 근거(결정자 허브면 필수)")
     cf.add_argument("--session", default="")
     cf.add_argument("--message-uuid", default="")
+    ub = sp.add_parser("unblock", help="재시도 소진 '차단' 구간을 다시 대기로(원인 해결 뒤)")
+    ub.add_argument("ids", help="구간 id(쉼표·범위 1-3)")
+    ub.add_argument("--reason", required=True)
     dm = sp.add_parser("demote", help="유효 결정 → 미확정(허브 확인)")
     dm.add_argument("id")
     dm.add_argument("--reason", required=True)
@@ -785,8 +850,9 @@ def main(argv=None):
         return cmd_note_verify(a, c)
     if a.cmd == "confirm":
         return cmd_confirm(a, c)
-    if a.cmd in ("demote", "reclassify", "reorder-mark"):
-        return {"demote": cmd_demote, "reclassify": cmd_reclassify, "reorder-mark": cmd_reorder_mark}[a.cmd](a, c)
+    if a.cmd in ("demote", "reclassify", "reorder-mark", "unblock"):
+        return {"demote": cmd_demote, "reclassify": cmd_reclassify, "reorder-mark": cmd_reorder_mark,
+                "unblock": cmd_unblock}[a.cmd](a, c)
     if a.cmd == "set-axis":
         return cmd_set_axis(a, c)
     if a.cmd == "import-notion":

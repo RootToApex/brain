@@ -48,7 +48,8 @@ class TMissed(Base):
         add_msg(self.con, "old2", "user", "그 다음 규칙도 이렇게 하자 하고 말했다", "2026-07-01T01:00:00Z")
         add_msg(self.con, "new1", "user", "방금 한 말은 이렇게 하는 걸로 가자", "2026-10-12T01:00:00Z")
         seen = []
-        with mock.patch.object(review, "run_extract", lambda p, s, m, t, **k: (seen.append(p), ({"results": []}, {"cost": 0}))[1]):
+        f = self._fake({})  # 메시지마다 결과(missed=false)를 낸다 — 결과가 빠지면 거기서 멈춘다
+        with mock.patch.object(review, "run_extract", lambda p, s, m, t, **k: (seen.append(p), f(p, s, m, t))[1]):
             st = review.find_missed(self.con, dict(self.c, review_missed_batch=2, review_missed_batches=5), [])
         self.assertEqual(st["messages"], 3)  # 14일 하한 없음 — 오래된 것도 본다
         self.assertEqual(len(seen), 2)       # 묶음 크기 2 → 2번
@@ -59,7 +60,7 @@ class TMissed(Base):
         for i in range(7):
             add_msg(self.con, "m%d" % i, "user", "이런 결정을 내렸다 번호 %d" % i, "2026-10-10T0%d:00:00Z" % i)
         c = dict(self.c, review_missed_batch=2, review_missed_batches=2)
-        with mock.patch.object(review, "run_extract", lambda p, s, m, t, **k: ({"results": []}, {"cost": 0})):
+        with mock.patch.object(review, "run_extract", self._fake({})):
             st = review.find_missed(self.con, c, [])
         self.assertEqual((st["messages"], st["backlog_before"], st["backlog_after"]), (4, 7, 3))
         n, cur = review.missed_backlog(self.con)
@@ -161,7 +162,7 @@ class TPending(Base):
         self._setup()
         calls = []
 
-        def fake_make_valid(con, c, row, quote, decider, evidence):
+        def fake_make_valid(con, c, row, quote, decider, evidence, **kw):
             calls.append((row["page_id"], quote, decider, evidence))
             local.update(con, row["page_id"], {"상태": "유효", "결정자": [decider]}, "공통 함수")
             return {"ok": True}

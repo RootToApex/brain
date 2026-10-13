@@ -337,7 +337,7 @@ class TReview(Base):
         self.assertEqual((st["검증됨"], st["반려"], st["want"]), (1, 1, 2))
         self.assertEqual(local.get(self.con, good)["status"], "검증됨")
         b = json.loads(local.get(self.con, bad)["props"])
-        self.assertEqual((b["검증"], b["검토"]), ("초안", "확인 필요"))
+        self.assertEqual((b["검증"], b["검토"]), ("반려", "확인 필요"))  # 반려는 상태도 반려
         self.assertIn("원문에 없음", b["주간 검토 판정"])
         self.assertEqual(mi["missed"], 1)
         r = self.con.execute("SELECT props FROM records WHERE record_key LIKE 'miss:%'").fetchone()

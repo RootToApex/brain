@@ -12,7 +12,8 @@ import time
 from . import now_iso, parse_ts
 from .db import tx
 
-_SR = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+# 하네스가 사용자 입력에 붙이는 블록: 시스템 알림·IDE 첨부. 닫는 태그가 없으면(4,000자 자르기 등) 끝까지 뗀다.
+_HARNESS = re.compile(r"<(system-reminder|ide_opened_file|ide_selection)>.*?(?:</\1>|\Z)", re.S)
 _FRAME = re.compile(r"The report follows:\n(.*?)(?:\n</agent-message>|\Z)", re.S)
 LABEL = {"user": "오너", "assistant": "허브", "agent": "서브에이전트 보고", "meta": "스킬 호출 인자",
          "shell": "셸 입출력", "summary": "압축 요약", "system": "시스템 표시"}
@@ -32,9 +33,15 @@ NOT_OWNER_PREFIX = {
 OWNER_ORIGINS = (None, "human")   # 오너가 친 줄: origin 없음(옛 형식) 또는 origin.kind=human(새 형식)
 
 
+def owner_body(txt):
+    """오너 원문 = 하네스가 붙인 블록(<system-reminder> 등)을 떼어낸 본문 하나.
+    판별(text_role·is_owner_text)·저장(수집 parse_line·프롬프트 훅 meta)·인용 대조(rows.owner_messages) 모두 이 함수를 쓴다."""
+    return _HARNESS.sub("", txt or "").strip()
+
+
 def text_role(txt):
     """본문 앞머리만으로 본 역할 → 'user'(오너 말) 또는 agent/drop/shell/summary/system."""
-    t = _SR.sub("", txt or "").lstrip()
+    t = owner_body(txt)
     for role, pre in NOT_OWNER_PREFIX.items():
         if t.startswith(pre):
             return role
@@ -43,7 +50,7 @@ def text_role(txt):
 
 def is_owner_text(txt):
     """프롬프트 훅·인용 대조용: 이 본문이 오너가 쓴 말인가(서브에이전트 보고·알림·셸·압축 요약이 아니다)."""
-    return bool((txt or "").strip()) and text_role(txt) == "user"
+    return bool(owner_body(txt)) and text_role(txt) == "user"  # 알림 블록만 있는 입력은 오너 말이 아니다
 
 
 def owner_role(o, txt):
@@ -127,7 +134,7 @@ def parse_line(o):
         txt = "\n".join(p for p in parts if p)
     else:
         raise ParseError("content 형식")
-    txt = _SR.sub("", txt).strip()
+    txt = owner_body(txt)
     if not txt:
         return None
     role = typ

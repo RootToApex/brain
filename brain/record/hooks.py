@@ -152,7 +152,7 @@ def relevant(con, c, prompt):
     docs, meta = [], []
     for r in rows:
         p = json.loads(r["props"] or "{}")
-        if not is_active(r, p):
+        if not is_active(r, p) or (r["kind"] == "설정 변경" and r["status"] == "미확정"):  # 설정 변경 사건은 방침 아님
             continue
         docs.append(tokenize("%s %s %s %s" % (r["title"], p.get("내용", ""), p.get("적용 범위", ""), p.get("남은 범위", ""))))
         meta.append((r["display_id"], r["status"], r["axis"], r["title"], shown_body(r, p, 400), "결정"))
@@ -168,18 +168,20 @@ def relevant(con, c, prompt):
 
 
 def on_prompt(con, c, inp):
-    prompt = inp.get("prompt") or ""
+    raw = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
-    from .collect import OWNER_ORIGINS, is_owner_text
-    owner = is_owner_text(prompt) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
+    from .collect import OWNER_ORIGINS, is_owner_text, owner_body
+    owner = is_owner_text(raw) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
+    body = owner_body(raw)  # 오너 원문 = 하네스 블록(<system-reminder> 등)을 뗀 본문 하나 — 저장·승인 신호·인용 대조 모두
     if sid and owner:  # rec 인용 대조용: 세션의 마지막 '오너' 프롬프트(서브에이전트 보고·작업 알림·셸 출력은 넣지 않는다)
         con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                    ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": prompt[:4000]}, ensure_ascii=False)))
-    if owner and is_approval(prompt, load_signals(c["approval_signals"]), c["approval_max_chars"]):
+                    ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": body[:4000]}, ensure_ascii=False)))
+    if owner and is_approval(body, load_signals(c["approval_signals"]), c["approval_max_chars"]):
         puuid, ptext = last_assistant(tr) if tr else (None, "")
         con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
-          VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], prompt, now_iso()))
+          VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], body, now_iso()))
+    prompt = body or raw
     hits = relevant(con, c, prompt)
     if not hits:
         return None

@@ -80,6 +80,42 @@ def pending_by_session(con):
     return out
 
 
+BLOCKED = "차단"  # 재시도 한도(max_attempts)를 다 쓴 구간 — 같은 세션 뒤 구간이 순서 때문에 보류되므로 경고하고 손으로 재시작
+
+
+def mark_blocked(con, c):
+    """재시도를 다 쓴 실패·추출 중 구간 → '차단'(사유 앞에 '재시도 소진'). → 새로 차단한 구간 수. 모델 호출 없음."""
+    from .db import changelog, tx as _tx
+    ids = [r["id"] for r in con.execute("SELECT id FROM segments WHERE status IN ('실패','추출 중') AND attempts>=?",
+                                        (c["max_attempts"],))]
+    if ids:
+        with _tx(con):
+            for i in ids:
+                con.execute("UPDATE segments SET status=?, reason='재시도 소진(' || attempts || '회): ' || COALESCE(reason,''), updated_at=? "
+                            "WHERE id=?", (BLOCKED, now_iso(), i))
+                changelog(con, "구간 차단(재시도 소진)", "seg:%d" % i, {})
+    return len(ids)
+
+
+def blocked_info(con):
+    """차단 구간마다 (구간 id, 세션, 그 세션에서 순서 때문에 보류되는 뒤 구간 수, 사유)."""
+    out = []
+    for r in con.execute("SELECT id, session_id, reason FROM segments WHERE status=? ORDER BY id", (BLOCKED,)).fetchall():
+        n = con.execute("SELECT COUNT(*) FROM segments WHERE session_id=? AND id>? AND status<>'성공'", (r["session_id"], r["id"])).fetchone()[0]
+        out.append((r["id"], r["session_id"] or "-", n, r["reason"] or ""))
+    return out
+
+
+def blocked_line(con):
+    """경고 한 줄(없으면 None) — 작업자 결과·status·시작 주입이 같이 쓴다."""
+    info = blocked_info(con)
+    if not info:
+        return None
+    parts = ["세션 %s 구간 %d(뒤 구간 %d 보류)" % (s[:8], i, n) for i, s, n, _ in info[:5]]
+    return "⚠ 재시도 소진 차단 %d구간: %s%s — 원인을 고친 뒤 brain-rec unblock %s --reason .." % (
+        len(info), " · ".join(parts), " 외" if len(info) > 5 else "", ",".join(str(i) for i, _, _, _ in info))
+
+
 def mark_reordered(con, apply=False):
     """이미 순서가 뒤집힌 세션(앞 구간 미처리인데 뒤 구간 성공)을 찾아 '앞 구간 처리 뒤 재추출' 표시를 남긴다.
     → [(세션, 뒤 구간 id, 앞 미처리 구간 id 목록)]."""
@@ -306,6 +342,15 @@ def _run(c, no_sync, extract, send):
                 res["retro_waiting"] = retro_skipped
             if ok and not fail:
                 stage_ok(con, "추출", "구간 %d" % ok)
+        # 재시도를 다 쓴 구간은 '차단'으로 표시하고 경고 — 같은 세션 뒤 구간이 순서 보류로 조용히 멈추지 않게
+        try:
+            mark_blocked(con, c)
+            bl = blocked_line(con)
+            if bl:
+                res["blocked"] = bl
+                stage_err(con, "추출", "재시도 소진", bl)
+        except Exception as e:
+            stage_err(con, "추출", "차단 표시", e)
         # 훅 후보 묶기 + 후보→행
         try:
             from .rows import merge_captures, plan_rows

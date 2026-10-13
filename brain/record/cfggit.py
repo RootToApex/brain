@@ -123,7 +123,9 @@ def run(con, c, allowed_ids):
     chg, sessions, decs = _window(con, t0, t1)
     files = r["files"]
     title = (c.get("title_prefix") or "") + "설정 변경: " + ", ".join(files[:4]) + (" 외 %d" % (len(files) - 4) if len(files) > 4 else "")
-    props = {"제목": title[:200], "종류": "설정 변경", "상태": "유효", "축": "전역", "출처": "정산",
+    # 설정 변경은 사건이다 — 결정자·오너 근거 없이 '유효(전역)'로 만들지 않는다. 미확정·종류 '설정 변경'으로 남기고
+    # 주입·recall 결정 목록에서 뺀다. 방침으로 지킬 것이면 brain-rec confirm(공통 유효 함수 rows.make_valid)으로 올린다.
+    props = {"제목": title[:200], "종류": "설정 변경", "상태": "미확정", "축": "전역", "출처": "정산",
              "date:날짜:start": today(), "date:날짜:is_datetime": 0,
              "내용": "바뀐 파일: %s\n요약: %s\n커밋: %s (~/.claude 로컬 git)" % (", ".join(files), r.get("stat", ""), r["commit"][:10]),
              "근거": "커밋 %s · %s · 세션 %s" % (r["commit"][:10], now_iso()[:16], ", ".join(s[:8] for s in sessions) or "기록 없음"),
@@ -132,7 +134,8 @@ def run(con, c, allowed_ids):
     if linked:
         props["관련 결정"] = [x["did"] for x in linked[:10]]
     else:
-        review(props, "이유 기록 없음 — 같은 시각대 오너 결정 없음")
+        review(props, "이유 기록 없음 — 같은 시각대 오너 결정 없음", owner="허브",
+               nxt="방침이면 brain-rec confirm(오너 인용 또는 결정자 허브), 사건뿐이면 그대로")
     body = "## 바뀐 파일\n" + "\n".join("- %s" % f for f in files)
     if r["excluded"]:
         body += "\n\n## 시크릿 의심으로 커밋에서 뺀 파일\n" + "\n".join("- %s" % f for f in r["excluded"])

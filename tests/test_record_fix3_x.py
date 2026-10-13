@@ -167,20 +167,24 @@ class TRecNear(RecBase):
         cand_row(self.con, "s2", "o1", {"title": "PR base 는 dev", "content": "작업 PR 의 base 브랜치는 dev"},
                  quote="PR base 는 dev 로 한다", a=23, b=40)
         st = plan(self)
-        self.assertEqual(st["같은 행 있음"], 1)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='decision'").fetchone()[0], 2)
+        # 자동 흡수 폐지 — 같은 결정(s1)도 새 행으로 두고 '중복 의심' 표시만, 다른 결정(s2)은 당연히 새 행
+        self.assertEqual(st["같은 행 있음"], 0)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='decision'").fetchone()[0], 3)
         self.assertIsNotNone(self.row("PR base 는 dev"))
+        self.assertIn("중복 의심", self.row("폴더 이름 Demotool 로")["p"]["검토 사유"])
 
-    def test_absorb_promotes_rec_row_when_owner_approved(self):
+    def test_rec_row_is_kept_when_owner_approved(self):
+        """흡수하지 않는다 — 정산 행이 make_valid 로 유효, rec 행은 미확정 그대로(서로 연결)."""
         self.rec(title="폴더 이름 Demotool", content="폴더 이름은 Demotool 로 간다")  # 허브 rec, 미확정
         self.assertEqual(self.row("폴더 이름 Demotool")["status"], "미확정")
         cand_row(self.con, "s1", "o1", {"title": "폴더 이름 Demotool 로", "content": "폴더 이름은 Demotool 로 간다"},
                  quote="폴더 이름은 Demotool 로 간다", a=0, b=17)
         st = plan(self)
-        self.assertEqual(st.get("rec 유효로"), 1)
-        r = self.row("폴더 이름 Demotool")
-        self.assertEqual((r["status"], r["p"]["결정자"]), ("유효", ["오너"]))
-        self.assertIn("Demotool", r["p"]["확정 인용"])
+        self.assertIsNone(st.get("rec 유효로"))
+        r, new = self.row("폴더 이름 Demotool"), self.row("폴더 이름 Demotool 로")
+        self.assertEqual((r["status"], new["status"]), ("미확정", "유효"))
+        self.assertIn("Demotool", new["p"]["확정 인용"])
+        self.assertEqual(r["p"]["중복 의심 행"], [new["display_id"]])
 
     def test_absorb_does_not_promote_without_owner_quote(self):
         self.rec(title="폴더 이름 Demotool", content="폴더 이름은 Demotool 로 간다")

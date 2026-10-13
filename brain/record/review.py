@@ -132,7 +132,8 @@ def judge_notes(con, c, cost_box, model=None, limit=40, batch=5):
                     local.update(con, r["page_id"], {"검증": "검증됨", "주간 검토 판정": "검증됨: " + x["reason"][:300]},
                                     "주간 검토 검증")
                 else:
-                    up = {"주간 검토 판정": "반려: " + x["reason"][:300], "검토": "확인 필요", "검토 담당": "주간 검토",
+                    up = {"검증": "반려",  # 상태도 반려로 — 공통 상태 필터(rows.is_active)가 주입·recall 에서 뺀다
+                          "주간 검토 판정": "반려: " + x["reason"][:300], "검토": "확인 필요", "검토 담당": "주간 검토",
                           "검토 사유": "주간 검토 반려: " + x["reason"][:200], "검토 다음 행동": "원문과 대조해 고치거나 버린다",
                           "date:검토 올린 날:start": today()}
                     local.update(con, r["page_id"], up, "주간 검토 반려")
@@ -152,7 +153,9 @@ def unlinked_owner_messages(con, days=7, since=None, limit=None):
 
 
 MISSED_CURSOR = "review_missed_cursor"
+MISSED_PIECE = "review_missed_piece"  # 긴 메시지를 조각까지 본 위치 {"uuid", "next"} — 커서(ts)는 메시지를 다 봐야 전진
 MISSED_PER_MSG = 5  # 한 메시지에서 회수하는 항목 최대
+MISSED_PIECE_CHARS = 1500  # 모델에 보이는 오너 메시지 한 조각(넘으면 조각으로 나눠 모두 본다 — 예전엔 뒤를 잘라 버렸다)
 
 
 def missed_backlog(con):
@@ -169,43 +172,68 @@ def linked_records(con, uuid):
            WHERE c.src_uuid=?""", (uuid,))]
 
 
+def _pieces(msgs, n, skip=None):
+    """메시지 → 조각 목록 [(메시지, 조각 번호 0.., 조각 수, 본문)]. skip={"uuid","next"} 면 그 메시지는 next 조각부터."""
+    out = []
+    for m in msgs:
+        t = m["text"] or ""
+        parts = [t[i:i + n] for i in range(0, len(t), n)] or [""]
+        start = skip["next"] if (skip and skip.get("uuid") == m["uuid"]) else 0
+        for j in range(start, len(parts)):
+            out.append((m, j, len(parts), parts[j]))
+    return out
+
+
 def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, since=None, msgs=None):
     """→ 통계. 놓친 것은 '미확정 + 확인 필요(주간 검토)' 행으로(포착 경로 = 주간 검토).
     기간 하한 없이 이어보기 지점(커서)부터 끝까지 이어 본다. 회당 상한 = 묶음 크기(review_missed_batch)×횟수(review_missed_batches),
     그리고 사용량 예산(호출마다 관문 — 막히면 거기서 멈춤). 커서는 묶음 결과 저장과 같은 tx 에서 전진한다.
-    한 메시지에서 여러 항목을 회수할 수 있다(MISSED_PER_MSG)."""
+    한 메시지에서 여러 항목을 회수할 수 있다(MISSED_PER_MSG).
+    응답 완전성 — 모델이 결과를 낸 입력(조각)까지만 저장·전진하고, 결과가 빠진 첫 입력에서 멈춘다(그 뒤는 다음 묶음·회차).
+    긴 메시지는 MISSED_PIECE_CHARS 조각으로 나눠 모두 보이고, 메시지를 다 못 보면 조각 위치(MISSED_PIECE)를 남겨 다음에 이어 본다."""
     from ..search import bm25_rank
     from ..text import tokenize
     from .rows import enqueue, evidence, review
     model = model or c.get("review_model", "haiku")
     batch = batch or c.get("review_missed_batch", 15)
+    pn = c.get("review_missed_piece_chars", MISSED_PIECE_CHARS)
     use_cursor = msgs is None
     left0 = None
+    skip = None
     if use_cursor:
         limit = limit or batch * c.get("review_missed_batches", 60)
         start = since or meta_get(con, MISSED_CURSOR) or "0"
         msgs = unlinked_owner_messages(con, days, start, limit)
         left0 = missed_backlog(con)[0]
+        try:
+            skip = json.loads(meta_get(con, MISSED_PIECE) or "null")
+        except ValueError:
+            skip = None
     elif limit:
         msgs = msgs[:limit]
+    items = _pieces(msgs, pn, skip)
     retro_since = meta_get(con, "since") or ""
     recs = [dict(r) for r in con.execute(
         "SELECT page_id, title, props, status FROM records WHERE db IN ('decision','todo')")]
     docs = [tokenize("%s %s" % (r["title"], json.loads(r["props"] or "{}").get("내용", ""))) for r in recs]
-    st = {"messages": len(msgs), "missed": 0, "fail": 0, "backlog_before": left0}
-    for i in range(0, len(msgs), batch):
-        part = msgs[i:i + batch]
+    st = {"messages": len(msgs), "pieces": len(items), "missed": 0, "fail": 0, "응답 누락": 0, "backlog_before": left0}
+    taken = {}
+    i = 0
+    while i < len(items):
+        part = items[i:i + batch]
         lines, rel = [], set()
-        for k, m in enumerate(part, 1):
+        for k, (m, j, nparts, txt) in enumerate(part, 1):
             hub = con.execute("""SELECT text FROM messages WHERE session_id=? AND role='assistant' AND ts<? ORDER BY ts DESC LIMIT 1""",
-                              (m["session_id"], m["ts"])).fetchone()
-            lines.append("[o%d · %s] 앞 허브: …%s\n오너: %s" % (k, m["ts"][:16], (hub["text"][-600:] if hub else ""), m["text"][:1500]))
-            for _, j in bm25_rank(m["text"][:500], docs)[:3]:
-                rel.add(j)
+                              (m["session_id"], m["ts"])).fetchone() if j == 0 else None
+            tag = (" · 조각 %d/%d" % (j + 1, nparts)) if nparts > 1 else ""
+            lines.append("[o%d · %s%s] 앞 허브: …%s\n오너: %s" % (k, m["ts"][:16], tag,
+                                                             (hub["text"][-600:] if hub else ("(앞 조각에 이어짐)" if j else "")), txt))
+            for _, jj in bm25_rank(txt[:500], docs)[:3]:
+                rel.add(jj)
             for pid, _, _ in linked_records(con, m["uuid"]):  # 이 메시지에서 이미 나온 행은 항상 보여 준다(A 만 저장돼도 B 를 찾게)
-                j = next((x for x, rr in enumerate(recs) if rr["page_id"] == pid), None)
-                if j is not None:
-                    rel.add(j)
+                jj = next((x for x, rr in enumerate(recs) if rr["page_id"] == pid), None)
+                if jj is not None:
+                    rel.add(jj)
         rtxt = "\n".join("- %s [%s] %s" % (recs[j]["page_id"], recs[j]["status"], recs[j]["title"]) for j in sorted(rel)) or "(없음)"
         try:
             out, meta = run_extract(MISS_PROMPT.format(records=rtxt, msgs="\n\n".join(lines)), MISS_SCHEMA, model,
@@ -216,27 +244,39 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
             st["error"] = str(e)[:200]
             if use_cursor:
                 break  # 건너뛰고 뒤 묶음을 보면 이어보기 지점이 실패한 묶음을 넘어간다(사용량 예산에 막힌 경우도 여기서 끝)
+            i += len(part)
             continue
+        res = out.get("results", [])
+        answered = set()
+        for x in res:
+            mm = re.match(r"o(\d+)", x.get("msg", ""))
+            if mm and 1 <= int(mm.group(1)) <= len(part):
+                answered.add(int(mm.group(1)))
+        done = 0  # 앞에서부터 결과가 있는 입력 수 — 여기까지만 저장·전진(응답 완전성)
+        while done < len(part) and (done + 1) in answered:
+            done += 1
+        st["응답 누락"] += len(part) - done
         with tx(con):
-            taken = {}
-            for x in out.get("results", []):
+            for x in res:
                 if not x.get("missed"):
                     continue
                 mm = re.match(r"o(\d+)", x.get("msg", ""))
-                if not mm or not (1 <= int(mm.group(1)) <= len(part)):
+                if not mm or not (1 <= int(mm.group(1)) <= done):
                     continue
-                m = part[int(mm.group(1)) - 1]
+                m, j, nparts, txt = part[int(mm.group(1)) - 1]
                 if taken.get(m["uuid"], 0) >= MISSED_PER_MSG:
                     continue
                 taken[m["uuid"]] = taken.get(m["uuid"], 0) + 1
                 kind = x.get("kind") or "미결 논의"
                 db = "todo" if kind == "할 일" else "decision"
-                cand = {"session_id": m["session_id"], "src_uuid": m["uuid"], "ts": m["ts"], "quote": x.get("quote") or m["text"][:200]}
-                title = (x.get("title") or m["text"][:60])[:200]
+                cand = {"session_id": m["session_id"], "src_uuid": m["uuid"], "ts": m["ts"], "quote": x.get("quote") or txt[:200]}
+                title = (x.get("title") or txt[:60])[:200]
                 retro = bool(retro_since and m["ts"] < retro_since)
                 key = "miss:%s:%s:%s" % (m["uuid"], kind, hashlib.sha1(title.encode()).hexdigest()[:8])
                 props = {"제목": title, "근거": evidence(cand), "축": "미정", "출처": "정산",
                          "포착 경로": ["주간 검토"], "기록 키": key}
+                if nparts > 1:
+                    props["근거"] += " · 조각 %d/%d" % (j + 1, nparts)
                 if retro:
                     props["소급"] = "예"  # 소급 구간에서 나온 미확정은 시작 주입·허브 대기열에서 뺀다
                 if db == "decision":
@@ -251,8 +291,19 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
                 if stt == "기록":
                     st["missed"] += 1
                     changelog(con, "주간 검토 놓친 행", m["uuid"], {"kind": kind, "title": props["제목"]})
-            if use_cursor:
-                meta_set(con, MISSED_CURSOR, part[-1]["ts"])  # 결과 저장과 같은 tx — 저장이 실패하면 지점도 안 간다
+            if use_cursor and done:
+                m, j, nparts, _ = part[done - 1]
+                if j + 1 >= nparts:  # 메시지를 끝 조각까지 봤다 — 커서 전진, 조각 위치 지움
+                    meta_set(con, MISSED_CURSOR, m["ts"])  # 결과 저장과 같은 tx — 저장이 실패하면 지점도 안 간다
+                    con.execute("DELETE FROM meta WHERE k=?", (MISSED_PIECE,))
+                else:  # 긴 메시지 중간까지 — 커서는 앞 메시지에 두고 조각 위치만
+                    prev = next((p_[0] for p_ in reversed(part[:done]) if p_[0]["uuid"] != m["uuid"] and p_[1] + 1 >= p_[2]), None)
+                    if prev:
+                        meta_set(con, MISSED_CURSOR, prev["ts"])
+                    meta_set(con, MISSED_PIECE, json.dumps({"uuid": m["uuid"], "next": j + 1}))
+        if done < len(part):
+            break  # 결과가 빠진 입력 — 거기서 멈추고 다음 회차에 그 입력부터(조용히 넘기지 않는다)
+        i += len(part)
     if use_cursor:
         st["backlog_after"] = missed_backlog(con)[0]
     return st
@@ -346,10 +397,14 @@ def judge_pending(con, c, cost_box, model=None, limit=None, batch=5):
     from . import local
     model = model or c.get("review_model", "haiku")
     limit = limit if limit is not None else c.get("review_pending_limit", 30)
+    from .usage import retro_unconfirmed_ids
+    skip = retro_unconfirmed_ids(con)  # 소급 미확정은 자동 검토 대기열에서 뺀다(후보 연결·props.소급 공통 판별)
     rows = [dict(r) for r in con.execute(
         """SELECT * FROM records WHERE db='decision' AND status='미확정' AND review='확인 필요' AND review_owner='주간 검토'
+           AND COALESCE(kind, '') <> '설정 변경'
            AND COALESCE(json_extract(props, '$._pj_at'), '') < COALESCE(updated_at, '')
-           ORDER BY created_at LIMIT ?""", (limit,))]
+           ORDER BY created_at""")]
+    rows = [r for r in rows if r["page_id"] not in skip][:limit]
     st = {"want": len(rows), "유효": 0, "철회됨": 0, "허브 몫": 0, "fail": 0, "바뀐 행 건너뜀": 0, "임시 경로(make_valid 없음)": 0}
     todo = []
     for r in rows:
@@ -439,7 +494,10 @@ def make_valid(con, c, r, quote, decider, ver, reason, st=None):
         _mv = None
     if _mv is not None:
         ev = evidence({"session_id": (ver or {}).get("session"), "src_uuid": (ver or {}).get("uuid"), "ts": (ver or {}).get("ts"), "quote": quote})
-        res = _mv(con, c, r, quote, decider, ev)
+        kw = {}
+        if (ver or {}).get("uuid"):  # 창에서 대조한 오너 메시지를 그대로 넘긴다(후보의 허브 메시지를 다시 검사하지 않게)
+            kw = {"uuid": ver["uuid"], "session": ver.get("session")}
+        res = _mv(con, c, r, quote, decider, ev, **kw)
         if res is False or (isinstance(res, dict) and not res.get("ok", True)):
             return False, (res.get("why") if isinstance(res, dict) else "") or "make_valid 거부"
         cur = local.get(con, r["page_id"])
@@ -457,6 +515,125 @@ def make_valid(con, c, r, quote, decider, ver, reason, st=None):
     up = dict(_clear_review(), **{"상태": "유효", "결정자": [decider], "주간 검토 판정": "유효: " + reason})
     local.update(con, r["page_id"], up, "주간 검토 판정(유효)")
     return True, ""
+
+
+DUP_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["results"],
+    "properties": {"results": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False, "required": ["id", "verdict", "reason"],
+        "properties": {"id": {"type": "string"},
+                       "verdict": {"type": "string", "enum": ["A 남김", "B 남김", "다른 결정", "허브 몫"]},
+                       "reason": {"type": "string"}}}}}}
+
+DUP_PROMPT = """너는 기록 검토자다. 아래 각 묶음은 '중복 의심'으로 표시된 유효 결정 두 개(A·B)와 각각의 원문 구간이다. 원문의 [user] 가 오너다.
+- A 남김 / B 남김: 두 행이 같은 결정이다(같은 대상에 같은 선택). 원문 [user] 메시지와 더 글자 그대로 맞고 내용이 정확한 쪽을 남긴다.
+- 다른 결정: 같은 메시지에서 나왔어도 대상이나 선택이 다르다(예: 개발 브랜치 dev 고정 / 배포 브랜치 main 고정). 둘 다 남긴다.
+- 허브 몫: 원문만으로 못 정한다. 애매하면 이것.
+판정만 하고 고쳐 쓰지 않는다. reason 은 한 줄.
+
+{items}
+"""
+
+
+def dup_pairs(con):
+    """'중복 의심'으로 이어진 두 결정이 모두 유효(일부 대체 포함)인 쌍 → [(A, B)] (표시 ID 순). 판정 표시(_dj_at)가 두 행 모두
+    갱신 시각보다 뒤면 이미 본 쌍이라 뺀다. 연결 = '중복 의심 행' 칸 또는 검토 사유의 '중복 의심: DEC-n'."""
+    live = {r["page_id"]: dict(r) for r in con.execute(
+        "SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")}
+    seen, out = set(), []
+    for pid, r in sorted(live.items(), key=lambda x: x[1]["created_at"] or ""):
+        p = json.loads(r["props"] or "{}")
+        others = set(p.get("중복 의심 행") or []) | set(re.findall(r"중복 의심: (DEC-\d+)", p.get("검토 사유") or ""))
+        for o in sorted(others):
+            if o not in live or o == pid:
+                continue
+            key = tuple(sorted((pid, o)))
+            if key in seen:
+                continue
+            seen.add(key)
+            a, b = live[key[0]], live[key[1]]
+            judged = all((json.loads(x["props"] or "{}").get("_dj_at") or "") >= (x["updated_at"] or "") for x in (a, b))
+            if not judged:
+                out.append((a, b))
+    return out
+
+
+def _drop_dup_reason(p, other):
+    """검토 사유에서 '중복 의심: other' 를 걷는다 → 바꿀 칸 dict."""
+    reasons = [t for t in (p.get("검토 사유") or "").split(" / ") if t]
+    left = [t for t in reasons if t != "중복 의심: %s" % other]
+    if len(left) == len(reasons):
+        return {}
+    return {"검토 사유": " / ".join(left)} if left else _clear_review()
+
+
+def judge_dups(con, c, cost_box, model=None, limit=None, batch=5):
+    """같은 결정 두 행이 유효로 나란히 있는 '중복 의심' 쌍을 원문과 대조해 하나를 철회한다(자동 흡수를 없앤 대신).
+    처리량 상한(review_dup_limit 쌍)·작업자 잠금(run)·쓰기 직전 재검사(_stale) 규칙은 다른 판정과 같다.
+    '다른 결정'이면 둘 다 두고 중복 의심 사유를 걷는다. 철회는 rows.retract_decision(정식 경로). 다른 행을 대체한 행은 철회하지 않고 허브 몫."""
+    from . import local
+    from .rows import retract_decision
+    model = model or c.get("review_model", "haiku")
+    limit = limit if limit is not None else c.get("review_dup_limit", 20)
+    pairs = dup_pairs(con)[:limit]
+    st = {"want": len(pairs), "철회": 0, "다른 결정": 0, "허브 몫": 0, "fail": 0, "바뀐 행 건너뜀": 0}
+    for i in range(0, len(pairs), batch):
+        part = pairs[i:i + batch]
+        items = []
+        for k, (a, b) in enumerate(part, 1):
+            blk = ["### 묶음 P%d" % k]
+            for tag, r in (("A", a), ("B", b)):
+                p = json.loads(r["props"] or "{}")
+                u = record_source(con, r)
+                blk.append("[%s] %s %s\n내용: %s\n--- 원문 구간\n%s" % (tag, r["page_id"], r["title"], (p.get("내용") or "")[:400],
+                                                                   _fmt_window(window_messages(con, u, 2, 2), u, 1500) if u else "(원문 없음)"))
+            items.append("\n".join(blk))
+        try:
+            out, meta = run_extract(DUP_PROMPT.format(items="\n\n".join(items)), DUP_SCHEMA, model, c["claude_timeout_sec"], c=c)
+            cost_box.append(meta["cost"])
+        except ClaudeError as e:
+            st["fail"] += len(part)
+            st["error"] = str(e)[:200]
+            break
+        got = {x["id"]: x for x in out.get("results", [])}
+        with tx(con):
+            for k, (a, b) in enumerate(part, 1):
+                x = got.get("P%d" % k)
+                if not x:
+                    st["fail"] += 1
+                    continue
+                if _stale(con, a) or _stale(con, b):  # 모델을 기다리는 사이 바뀐 쌍은 건너뛴다
+                    st["바뀐 행 건너뜀"] += 1
+                    continue
+                verdict, reason = x["verdict"], (x.get("reason") or "")[:200]
+                if verdict in ("A 남김", "B 남김"):
+                    keep, drop = (a, b) if verdict == "A 남김" else (b, a)
+                    if json.loads(drop["props"] or "{}").get("대체한 결정"):
+                        verdict, reason = "허브 몫", "철회할 행이 다른 결정을 대체했다 — 손으로 확인 · " + reason
+                    else:
+                        ok, msg = retract_decision(con, drop["page_id"], "주간 검토: 중복 — %s 를 남김(원문 대조) · %s" % (keep["page_id"], reason))
+                        if ok:
+                            local.update(con, drop["page_id"], {"주간 검토 판정": "중복 철회: " + reason}, "주간 검토 판정(중복)")
+                            st["철회"] += 1
+                        else:
+                            verdict, reason = "허브 몫", msg
+                if verdict == "다른 결정":
+                    for r, other in ((a, b), (b, a)):
+                        p = json.loads(local.get(con, r["page_id"])["props"] or "{}")
+                        up = dict(_drop_dup_reason(p, other["page_id"]), **{"주간 검토 판정": "다른 결정(중복 아님): " + reason})
+                        local.update(con, r["page_id"], up, "주간 검토 판정(중복 아님)")
+                    st["다른 결정"] += 1
+                elif verdict == "허브 몫":
+                    for r in (a, b):
+                        local.update(con, r["page_id"], {"검토": "확인 필요", "검토 담당": "허브",
+                                                         "검토 사유": ((json.loads(local.get(con, r["page_id"])["props"] or "{}").get("검토 사유") or "")
+                                                                   + " / 주간 검토(중복 의심): " + reason).strip(" /")[:300]},
+                                     "주간 검토 판정(중복 허브 몫)")
+                    st["허브 몫"] += 1
+                for r in (a, b):
+                    _mark(con, r["page_id"], "_dj_at")
+                changelog(con, "주간 검토 중복 판정", a["page_id"], {"pair": [a["page_id"], b["page_id"]], "verdict": verdict})
+    return st
 
 
 def judge_axes(con, c, cost_box, model=None, limit=None, batch=8):
@@ -546,6 +723,7 @@ def run(con, c, lock=True):
         cb = []
         res["notes"] = judge_notes(con, c, cb)
         res["pending"] = judge_pending(con, c, cb)
+        res["dups"] = judge_dups(con, c, cb)
         res["axes"] = judge_axes(con, c, cb)
         res["missed"] = find_missed(con, c, cb)
         from .send import publish_verified

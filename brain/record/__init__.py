@@ -93,10 +93,8 @@ DEFAULTS = {
     "conv_embed": True,                                # 야간 대화 색인 뒤 새 조각만 bge-m3 임베딩
     "review_model": "haiku",                           # 주간 검토 판정 모델
     "rec_quote_recent": 30,                            # rec 인용 대조: --session 의 최근 오너 메시지 몇 개에서 찾나
-    "rec_near_min": 20,                                # 정산 후보가 같은 세션 이 분 안의 rec 행과 겹치면 '같은 행 있음'
-    "rec_near_sim": 0.2,                               # 같은 세션 rec 행과 같은 행으로 볼 최소 유사도(trigram jaccard)
-    "rec_near_close_sec": 300,                         # 이 초 안에 가까우면 문턱을 rec_near_close_sim 으로 낮춘다(요약 문구가 달라도 묶이게)
-    "rec_near_close_sim": 0.1,
+    "rec_near_min": 20,                                # 정산 행에 '중복 의심' 표시만(흡수 안 함): 같은 세션 이 분 안의 rec 행이면서
+    "rec_near_sim": 0.1,                               # 유사도(trigram jaccard) 이 값 이상이거나, 같은 원문 메시지일 때
 }
 
 KINDS = ["결정", "번복", "철회", "할 일", "할 일 끝남", "지식", "미결 논의", "허브 질문"]

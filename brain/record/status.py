@@ -80,10 +80,13 @@ def summary_lines(con, c, short=False):
     L.append("작업자 단계: " + " · ".join(parts))
     q = {r["status"]: r["n"] for r in con.execute("SELECT status, COUNT(*) n FROM queue GROUP BY status")}
     seg = {r["status"]: r["n"] for r in con.execute("SELECT status, COUNT(*) n FROM segments GROUP BY status")}
-    backlog = seg.get("대기", 0) + seg.get("실패", 0)
+    backlog = seg.get("대기", 0) + seg.get("실패", 0) + seg.get("차단", 0)
     lag = "따라잡는 중" if seg.get("대기", 0) > 2 else "정상"
-    L.append("미처리 구간 %d(실패 %d) · 대기열 대기 %d · 결과 미확인 %d · 대상 거부 %d · 검사 거부 %d · 실패 %d · 오너 편집 %d · 지연 %s" % (
-        backlog, seg.get("실패", 0), q.get("대기", 0), q.get("결과 미확인", 0), q.get("대상 거부", 0),
+    if seg.get("차단"):  # 재시도 소진 — 같은 세션 뒤 구간이 순서 때문에 멈춰 있다
+        from .worker import blocked_line
+        L.append(blocked_line(con))
+    L.append("미처리 구간 %d(실패 %d · 차단 %d) · 대기열 대기 %d · 결과 미확인 %d · 대상 거부 %d · 검사 거부 %d · 실패 %d · 오너 편집 %d · 지연 %s" % (
+        backlog, seg.get("실패", 0), seg.get("차단", 0), q.get("대기", 0), q.get("결과 미확인", 0), q.get("대상 거부", 0),
         q.get("검사 거부", 0), q.get("실패", 0), q.get("오너 편집", 0), lag))
     L += usage_lines(con, c)
     errs = [r for r in con.execute("SELECT path, parse_errors FROM files WHERE parse_errors>0")]
@@ -111,7 +114,7 @@ def summary_lines(con, c, short=False):
         if over:
             L.append("먼저 처리: 기준일 %d일을 넘긴 확인 필요(%s) — 허브 첫 일" % (c["review_overdue_days"], ", ".join(over)))
     if retro:
-        L.append("소급 미확정 %d건 — 시작 주입·확인 필요 대기열에서 제외(recall 보조 결과로만, 주간 검토가 원문 대조로 처리)" % len(retro))
+        L.append("소급 미확정 %d건 — 시작 주입·관련 결정 주입·확인 필요 대기열·자동 검토에서 제외(recall 보조 결과로만)" % len(retro))
     L += missed_lines(con, c)
     return L
 
@@ -119,10 +122,7 @@ def summary_lines(con, c, short=False):
 def _retro_unconfirmed(con):
     from .usage import retro_unconfirmed_ids
     try:
-        ids = retro_unconfirmed_ids(con)
-        ids |= {r["page_id"] for r in con.execute(
-            "SELECT page_id FROM records WHERE status='미확정' AND json_extract(props, '$.\"소급\"') IS NOT NULL")}
-        return ids
+        return retro_unconfirmed_ids(con)  # 후보 연결·props.소급 공통 판별
     except Exception:
         return set()
 

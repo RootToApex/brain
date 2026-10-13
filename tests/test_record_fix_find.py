@@ -114,9 +114,11 @@ class TRecKeyAndTransition(RecBase):
           paths,session_id,ts,status,created_at) VALUES('s1','결정','x','o9',0,1,'오너','오너','승인','ACME',?,'["정산"]','S',
           '2026-10-13T01:05:00Z','대기','x')""", (json.dumps({"title": "PR base 는 dev 로", "content": "작업 브랜치 dev, PR base dev"}),))
         st = rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
-        self.assertEqual(st["같은 행 있음"], 1)
-        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='decision'").fetchone()[0], 1)
-        self.assertIn("정산", self.row("PR base 는 dev")["p"]["포착 경로"])
+        # 흡수 폐지 — 두 행 모두 두고 새 행에 '중복 의심: <rec 행>' + 서로 연결
+        self.assertEqual(st["같은 행 있음"], 0)
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='decision'").fetchone()[0], 2)
+        rec = self.row("PR base 는 dev")
+        self.assertIn("중복 의심: %s" % rec["display_id"], self.row("PR base 는 dev 로")["p"]["검토 사유"])
 
     def test_settlement_close_in_time_lower_threshold(self):
         """같은 승인 직후 요약 문구가 달라 유사도가 낮은 두 행 — 가까우면(20분 안) 문턱을 0.1 로 낮춰 중복 의심으로 찾는다."""
@@ -129,9 +131,10 @@ class TRecKeyAndTransition(RecBase):
         sim = rows.jaccard(rows.trigrams(d["title"] + " " + d["content"]), rows.trigrams(rec["title"] + " " + rec["content"]))
         self.assertTrue(0.1 <= sim < 0.2, sim)
         cand = dict(self.con.execute("SELECT * FROM candidates WHERE req_key='s2'").fetchone())
-        self.c["rec_near_close_sec"] = 0  # 가까움 판정을 끄면 0.2 문턱이라 못 잡는다(예전 동작)
+        # 가까운 rec 행(20분 안·유사도 0.1 이상)은 '중복 의심' 표시 대상으로만 찾는다(흡수 안 함)
+        self.c["rec_near_sim"] = 0.2
         self.assertIsNone(rows.rec_near(self.con, self.c, cand, d))
-        self.c["rec_near_close_sec"] = 300
+        self.c["rec_near_sim"] = 0.1
         self.assertIsNotNone(rows.rec_near(self.con, self.c, cand, d))
 
     def test_retract(self):
