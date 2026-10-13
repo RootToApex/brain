@@ -137,16 +137,59 @@ def guard_call(c, kind):
 
 
 def record_call(c, kind, rate=None, seg_id=None, ok=True):
-    """호출 한 번을 usage_log 에 남긴다(실패한 호출도). 기록이 안 돼도 호출을 막지 않는다."""
-    try:
-        from .db import connect
-        con = connect(c["db"])
+    """호출 한 번을 usage_log 에 남긴다(실패한 호출도). 기록이 안 돼도 호출을 막지 않는다 — 단 작업자가 DB 를 오래 잡고 있어
+    기록이 밀리면 몇 번 다시 시도하고, 끝내 못 하면 로그에 남긴다."""
+    last = None
+    for i in range(4):
         try:
-            log_call(con, kind if ok else kind + "-실패", rate, seg_id)
-        finally:
-            con.close()
+            from .db import connect
+            con = connect(c["db"])
+            try:
+                log_call(con, kind if ok else kind + "-실패", rate, seg_id)
+                return True
+            finally:
+                con.close()
+        except Exception as e:
+            last = e
+            time.sleep(1.5 * (i + 1))
+    try:
+        from . import log
+        log(c, "usage_log 기록 실패(%s): %s" % (kind, str(last)[:120]))
     except Exception:
         pass
+    return False
+
+
+class guard_cfg:
+    """with guard_cfg(c): ... — 안의 claude 호출(claude._guard)이 전역 cfg() 대신 호출부 설정 c 로 관문을 지나고 그 c 의 DB 에 기록한다.
+    (시험·사본 실행이 운영 usage_log 에 쓰지 않게.) c 가 None 이면 아무것도 안 바꾼다."""
+
+    def __init__(self, c):
+        self.c = c
+
+    def __enter__(self):
+        from . import claude
+        self.prev = claude.GUARD_C
+        if self.c is not None:
+            claude.GUARD_C = self.c
+        return self
+
+    def __exit__(self, *a):
+        from . import claude
+        claude.GUARD_C = self.prev
+        return False
+
+
+def retro_unconfirmed_ids(con):
+    """소급(수집 기준 시각 since 이전 원문)에서 나온 '미확정' 행의 표시 ID 집합. 이 행들은 시작 주입과 검토 대기열에서 빼고
+    recall 보조 결과로만 쓴다 — 수백 건이 한꺼번에 '확인 필요'로 쌓이는 것을 막는다. since 가 없으면 빈 집합."""
+    from .db import meta_get
+    since = meta_get(con, "since")
+    if not since:
+        return set()
+    return {r["page_id"] for r in con.execute(
+        """SELECT r.page_id FROM records r JOIN candidates c ON c.req_key=r.record_key
+           WHERE r.status='미확정' AND c.ts IS NOT NULL AND c.ts < ?""", (since,))}
 
 
 def measure(db, n, model=None, mode=None, out=None):

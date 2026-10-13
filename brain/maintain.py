@@ -65,23 +65,13 @@ class BudgetExceeded(Exception):
     pass
 
 
-def claude_json(prompt, model="sonnet", timeout=400):
-    """claude -p --model sonnet (CLAUDECODE 제거, stdin, cwd=tempdir). (text, cost_usd)"""
-    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}
-    cwd = tempfile.mkdtemp()
+def claude_json(prompt, model="sonnet", timeout=400, c=None):
+    """claude -p --model sonnet (llm.call_claude — 사용량 관문·기록·구독 인증 환경). (text, cost_usd). 관문에 막히면 BudgetExceeded."""
+    from .llm import BudgetBlocked, call_claude
     try:
-        p = subprocess.run(["claude", "-p", "--model", model, "--output-format", "json"],
-                           input=prompt, cwd=cwd, env=env, capture_output=True, text=True,
-                           timeout=timeout)
-    finally:
-        shutil.rmtree(cwd, ignore_errors=True)
-    if p.returncode != 0:
-        raise RuntimeError("claude -p 실패(%d): %s" % (p.returncode, p.stderr[:300]))
-    try:
-        o = json.loads(p.stdout)
-        return str(o.get("result", "")), float(o.get("total_cost_usd") or 0.0)
-    except ValueError:
-        return p.stdout, 0.0
+        return call_claude(prompt, model, timeout, kind="maintain", c=c)
+    except BudgetBlocked as e:
+        raise BudgetExceeded(str(e))
 
 
 class Budget:

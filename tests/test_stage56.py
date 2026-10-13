@@ -320,7 +320,7 @@ class TReview(Base):
         local.create(self.con, "knowledge", {"제목": "조사", "종류": "조사", "검증": "초안", "근거": "g"})  # 판정 대상 아님
         seen = {}
 
-        def fake(prompt, schema, model, timeout):
+        def fake(prompt, schema, model, timeout, **k):
             seen.setdefault(id(schema), 0)
             seen[id(schema)] += 1
             if schema is review.JUDGE_SCHEMA:

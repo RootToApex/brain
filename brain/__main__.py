@@ -32,6 +32,7 @@ def main(argv=None):
     t4.add_argument("--qs", help="질문셋 경로(기본 tests/t4_questions.json, 새 검증 = tests/t4_holdout.json)")
     t4.add_argument("--no-all", action="store_true", help="bm25_all(남은 대화 전부 BM25 참고) 생략")
     t4.add_argument("--tag", default="", help="보고서 파일 이름 꼬리표")
+    t4.add_argument("--no-cache", action="store_true", help="질문 넓히기 캐시를 안 쓰고 새로 받음(haiku 호출, 흔들림 측정)")
     ev = sp.add_parser("eval", help="검색 평가(recall@5·MRR) — data/eval_queries.json 재사용")
     ev.add_argument("--regen", action="store_true", help="평가 질문을 claude -p 로 새로 생성")
     sp.add_parser("dupes", help="메모리 중복 묶음")
@@ -97,7 +98,7 @@ def main(argv=None):
             print("재정렬 서버 %s · %s" % ("떠 있음" if conv.ce_alive(conv.ce_cfg(cfg)) else "꺼짐", conv.ce_cfg(cfg)["url"]))
     elif args.cmd == "t4":
         from . import t4
-        rep, md = t4.run(modes=tuple(args.modes.split(",")), qpath=args.qs, with_all=not args.no_all, tag=args.tag)
+        rep, md = t4.run(modes=tuple(args.modes.split(",")), qpath=args.qs, with_all=not args.no_all, tag=args.tag, no_cache=args.no_cache)
         print(md)
     elif args.cmd == "embed":
         from .embed import sync

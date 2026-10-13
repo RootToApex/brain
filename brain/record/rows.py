@@ -260,14 +260,23 @@ def _decision_day(r):
 
 def requestion_check(con, cand, thr=6.0, cover=0.5):
     """허브 질문이 '이미 있던' 결정과 겹치면 재질문(사후 감지, 막는 장치 아님).
-    ① 질문 날짜보다 앞선 결정만 비교(질문 뒤에 나온 결정과 겹쳐도 재질문 아님) ② BM25 점수가 thr 이상이고
-    ③ 그 결정의 제목 낱말 절반 이상(cover)이 질문에 나올 때만 — 허브 질문은 길어서 BM25 점수만으론 65/68 이 걸렸다.
-    옛 규칙보다 잘못 걸리는 일이 적다."""
+    ① 질문 시각보다 앞선 결정만 비교(날짜가 아니라 시각 — 결정의 원문 메시지 ts 를 알면 그 ts < 질문 ts,
+    ts 를 모르면 날짜가 질문 날짜보다 앞설 때만) ② BM25 점수가 thr 이상이고 ③ 그 결정의 제목 낱말 절반 이상(cover)이 질문에 나올 때만.
+    옛 규칙보다 잘못 걸리는 일이 적다. 걸리면 새 규칙 카운터(requestion_v2)를 올린다."""
     from ..search import bm25_rank
     from ..text import tokenize
+    qts = parse_ts(cand.get("ts"))
     qday = (cand.get("ts") or "")[:10]
-    rows = [r for r in _copy_rows(con, "decision") if r["status"] in ("유효", "일부 대체")
-            and _decision_day(r) and (not qday or _decision_day(r) < qday)]
+    ts_of = {r["page_id"]: parse_ts(r["ts"]) for r in con.execute(
+        "SELECT r.page_id, c.ts FROM records r JOIN candidates c ON c.req_key=r.record_key WHERE r.db='decision' AND c.ts IS NOT NULL")}
+
+    def before(r):
+        t = ts_of.get(r["page_id"])
+        if t is not None and qts is not None:
+            return t < qts
+        d = _decision_day(r)
+        return bool(d) and (not qday or d < qday)
+    rows = [r for r in _copy_rows(con, "decision") if r["status"] in ("유효", "일부 대체") and before(r)]
     if not rows:
         return None
     qtok = set(tokenize(cand.get("quote", "")))
@@ -277,6 +286,7 @@ def requestion_check(con, cand, thr=6.0, cover=0.5):
             break
         tt = set(tokenize(rows[i]["title"]))
         if tt and len(tt & qtok) / len(tt) >= cover:
+            bump(con, today(), "requestion_v2")
             return rows[i]
     return None
 

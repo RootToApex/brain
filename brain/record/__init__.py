@@ -20,7 +20,7 @@ DEFAULTS = {
     "daily_extract_cap": 48,                           # cap_mode=segments 일 때만: 하루 추출 호출 상한(초과분은 밀린 분량)
     "cap_mode": "budget",                              # budget = 사용량 예산(usage.py, 5시간·주간 %)으로 / segments = 호출 수로
     "budget": {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "max_age_min": 30, "retro_hours": [1, 7],
-               "probe_when_stale": False},
+               "probe_stale": True},
     "daily_update_cap": 60,                            # 하루 노션 갱신(GitHub 사본·번복 옛 행) 상한
     "max_attempts": 5,
     "retry_sec": 600,

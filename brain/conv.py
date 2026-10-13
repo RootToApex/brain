@@ -401,20 +401,22 @@ def _mq_key(query, model):
     return "v%d|%s|%s" % (MQ_VERSION, model, query.strip())
 
 
-def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90):
+def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90, c=None):
     """→ 바꿔 말한 질문 목록(원 질문 제외, 최대 n). 캐시에 있으면 모델을 부르지 않는다.
     모델 호출이 실패하면 [](원 질문만으로 검색) — 실패는 캐시하지 않는다(다음에 다시 시도)."""
     cache_path = cache_path or MQ_CACHE
     key = _mq_key(query, model)
-    c = _mq_load(cache_path)
-    if key in c:
-        return list(c[key]["queries"])[:n]
+    cache = _mq_load(cache_path)
+    if key in cache:
+        return list(cache[key]["queries"])[:n]
     if runner is None:
         from .record.claude import run_extract
+        from .record.usage import guard_cfg
 
         def runner(prompt):
-            # 관문(사용량 예산)을 지나고 usage_log 에 남는다. 막히면 예외 → 아래에서 [] (원 질문만으로 검색, 오류 아님)
-            return run_extract(prompt, MQ_SCHEMA, model, timeout, kind="conv-넓히기")[0]
+            # 관문(사용량 예산)을 지나고 usage_log 에 남는다(c 를 주면 그 설정의 DB). 막히면 예외 → 아래에서 [] (원 질문만으로 검색, 오류 아님)
+            with guard_cfg(c):
+                return run_extract(prompt, MQ_SCHEMA, model, timeout, kind="conv-넓히기")[0]
     try:
         out = runner(MQ_PROMPT.format(q=query))
     except Exception:
@@ -427,10 +429,10 @@ def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90):
     qs = qs[:n]
     if not qs:
         return []
-    c = _mq_load(cache_path)  # 다른 프로세스가 그사이 쓴 것을 지우지 않게 다시 읽고 합친다
-    c[key] = {"queries": qs, "at": _iso(time.time()) + "Z"}
+    cache = _mq_load(cache_path)  # 다른 프로세스가 그사이 쓴 것을 지우지 않게 다시 읽고 합친다
+    cache[key] = {"queries": qs, "at": _iso(time.time()) + "Z"}
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    _atomic(cache_path, json.dumps(c, ensure_ascii=False, indent=1))
+    _atomic(cache_path, json.dumps(cache, ensure_ascii=False, indent=1))
     return qs
 
 
@@ -717,17 +719,19 @@ RERANK_PROMPT = """질문에 답하는 원문을 고르는 일이다. 아래 후
 """
 
 
-def rerank(query, results, model="haiku", timeout=120):
+def rerank(query, results, model="haiku", timeout=120, c=None):
     """results(검색 상위 20 안팎) → 재정렬한 목록. 실패하면 원래 순서(절대 안 깨짐)."""
     if len(results) < 2:
         return results
     from .record.claude import ClaudeError, run_extract
+    from .record.usage import guard_cfg
     lines = []
     for i, r in enumerate(results, 1):
         lines.append("[r%d · %s · %s] %s" % (i, r["role"], (r["ts"] or "")[:16], re.sub(r"\s+", " ", r["text"])[:500]))
     try:
-        out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout,
-                                kind="conv-재정렬")
+        with guard_cfg(c):
+            out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout,
+                                    kind="conv-재정렬")
     except ClaudeError:
         return results
     order, seen = [], set()

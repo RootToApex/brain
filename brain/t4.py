@@ -100,11 +100,31 @@ def conv_mode(m, query, k, corpus, days=30):
 
 
 def run(*a, **kw):
-    """시험 실행. 교차 재정렬(ce·mqce) 방식을 쓴 시험은 끝나면 띄운 서버를 내린다."""
+    """시험 실행. 교차 재정렬(ce·mqce) 방식을 쓴 시험은 끝나면 띄운 서버를 내린다.
+    no_cache=True 면 질문 넓히기 캐시를 이번 실행용 빈 파일로 바꿔(끝나면 버린다) 넓히기를 새로 받는다 — 흔들림 측정용.
+    그때 보고서에 넓히기 모델 호출 수(expand_calls)를 남긴다."""
     modes = kw.get("modes") or (a[2] if len(a) > 2 else ())
+    no_cache = kw.pop("no_cache", False)
+    old = conv.MQ_CACHE
+    tmp = None
+    if no_cache:
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="t4-mq-")
+        conv.MQ_CACHE = os.path.join(tmp, "mq.json")
     try:
-        return _run(*a, **kw)
+        rep, md = _run(*a, **kw)
+        if no_cache:
+            try:
+                with open(conv.MQ_CACHE, encoding="utf-8") as f:
+                    rep["expand_calls"] = len(json.load(f))
+            except (OSError, ValueError):
+                rep["expand_calls"] = 0
+        return rep, md
     finally:
+        conv.MQ_CACHE = old
+        if tmp:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
         if any(m in ("ce", "mqce") for m in modes):
             conv.ce_server_stop()
 

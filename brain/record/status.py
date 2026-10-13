@@ -1,10 +1,14 @@
 """작업자 상태 — 시작 훅·`rec status` 공용."""
 import datetime
 import json
+import os
+import re
 import time
 
 from . import parse_ts, today
 from .db import counter
+
+REQUESTION_KEY = "requestion_v2"  # rows.requestion_check 가 올린다(옛 카운터 requestion 과 분리)
 
 STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "백업", "지식 발행", "POLICY 사본", "대화 색인"]
 
@@ -16,8 +20,37 @@ def _age_days(d):
         return None
 
 
-def failure_lines(con, days=7):
+# 훅 실패 표식 파일: 기본 = 로그와 같은 폴더의 hook-fail.txt(운영 ~/.local/state/brain/hook-fail.txt), 설정 키 hook_fail_file 로 바꾼다. 한 줄 = 시각·이벤트(훅 스크립트가 DB 와 무관하게 적는다)
+
+
+def hook_fail_line(c=None, days=7, now=None):
+    """DB 가 아니라 표식 파일로 남는 훅 실패(모듈 로딩 실패를 셸이 삼키던 것). 최근 days 일 줄 수와 마지막 줄. 없으면 None."""
+    if not c:
+        return None
+    # 기본 경로 = 로그와 같은 폴더(운영: ~/.local/state/brain/) — 시험이 임시 로그를 쓰면 표식 파일도 임시 폴더라 운영 파일을 안 읽는다
+    p = os.path.expanduser(c.get("hook_fail_file") or os.path.join(os.path.dirname(c.get("log") or os.path.expanduser("~/.local/state/brain/record.log")),
+                                                                  "hook-fail.txt"))
+    try:
+        with open(p, encoding="utf-8", errors="replace") as f:
+            lines = [ln.strip() for ln in f if ln.strip()]
+    except OSError:
+        return None
+    if not lines:
+        return None
+    cut = ((now or datetime.datetime.now()) - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+    recent = []
+    for ln in lines:
+        m = re.search(r"\d{4}-\d{2}-\d{2}", ln)
+        if m is None or m.group(0) >= cut:  # 날짜를 못 읽는 줄은 센다(숨기지 않는다)
+            recent.append(ln)
+    if not recent:
+        return None
+    return "⚠ 훅 실패(표식 파일): 최근 %d일 %d건 · 마지막 %s" % (days, len(recent), recent[-1][:100])
+
+
+def failure_lines(con, days=7, c=None):
     """훅 실패·대화 색인 실패(로그에만 남던 것). 없으면 []. 시작 주입의 작업자 요약 맨 위에 나온다."""
+    hf = hook_fail_line(c, days)
     since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
     parts = []
     for key, name, stage in (("hook_fail", "훅 실패", "훅"), ("conv_index_fail", "대화 색인 실패", "대화 색인")):
@@ -29,11 +62,11 @@ def failure_lines(con, days=7):
         if r and r["last_err"]:
             last = " · 마지막 %s(%s) %s" % (r["last_err"][5:16].replace("T", " "), r["err_kind"] or "-", (r["detail"] or "")[:60])
         parts.append("%s 오늘 %d · %d일간 %d%s" % (name, counter(con, today(), key), days, sum(x["n"] for x in rows), last))
-    return ["⚠ 실패 기록: " + " | ".join(parts)] if parts else []
+    return ([hf] if hf else []) + (["⚠ 실패 기록: " + " | ".join(parts)] if parts else [])
 
 
 def summary_lines(con, c, short=False):
-    L = failure_lines(con)
+    L = failure_lines(con, c=c)
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
         return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c)
@@ -56,15 +89,18 @@ def summary_lines(con, c, short=False):
     errs = [r for r in con.execute("SELECT path, parse_errors FROM files WHERE parse_errors>0")]
     if errs:
         L.append("파서 실패: %d개 파일 %d줄 — 건수 미확인" % (len(errs), sum(r["parse_errors"] for r in errs)))
-    rq = counter(con, today(), "requestion")
+    rq = counter(con, today(), REQUESTION_KEY)  # 새 규칙 카운터만 — 옛 규칙의 'requestion' 은 과잉 판정이라 안 센다
     calls = counter(con, today(), "extract_calls")
     if rq:
         L.append("재질문 발생(오늘) %d" % rq)
-    if seg.get("대기", 0) and calls >= c["daily_extract_cap"]:
+    if c.get("cap_mode", "budget") == "segments" and seg.get("대기", 0) and calls >= c["daily_extract_cap"]:  # 예산 모드에선 하루 상한이 없다
         L.append("밀린 분량: 구간 %d (하루 상한 %d 도달)" % (seg["대기"], c["daily_extract_cap"]))
     # 확인 필요 — 담당별 건수 + 가장 오래된 경과일
     rv = {}
-    for r in con.execute("SELECT review_owner, review_date FROM records WHERE review='확인 필요'"):
+    retro = _retro_unconfirmed(con)
+    for r in con.execute("SELECT page_id, review_owner, review_date FROM records WHERE review='확인 필요'"):
+        if r["page_id"] in retro:  # 소급 미확정은 대기열에서 뺀다(recall 보조 결과로만)
+            continue
         k = r["review_owner"] or "미정"
         a = _age_days(r["review_date"])
         cur = rv.get(k, [0, 0])
@@ -74,7 +110,32 @@ def summary_lines(con, c, short=False):
         over = [k for k, v in rv.items() if v[1] > c["review_overdue_days"]]
         if over:
             L.append("먼저 처리: 기준일 %d일을 넘긴 확인 필요(%s) — 허브 첫 일" % (c["review_overdue_days"], ", ".join(over)))
+    if retro:
+        L.append("소급 미확정 %d건 — 시작 주입·확인 필요 대기열에서 제외(recall 보조 결과로만, 주간 검토가 원문 대조로 처리)" % len(retro))
+    L += missed_lines(con, c)
     return L
+
+
+def _retro_unconfirmed(con):
+    from .usage import retro_unconfirmed_ids
+    try:
+        ids = retro_unconfirmed_ids(con)
+        ids |= {r["page_id"] for r in con.execute(
+            "SELECT page_id FROM records WHERE status='미확정' AND json_extract(props, '$.\"소급\"') IS NOT NULL")}
+        return ids
+    except Exception:
+        return set()
+
+
+def missed_lines(con, c):
+    """놓친 결정 찾기가 못 본 오너 메시지(밀린 건수)와 이어보기 지점 — 조용히 버리지 않고 보여 준다."""
+    from .review import missed_backlog
+    try:
+        n, cur = missed_backlog(con)
+    except Exception:
+        return []
+    per = c.get("review_missed_batch", 15) * c.get("review_missed_batches", 60)
+    return ["놓친 결정 찾기: 아직 못 본 오너 메시지 %d개(이어보기 지점 %s) · 주 1회 최대 %d개씩 사용량 예산 안에서" % (n, (cur or "처음")[:16], per)]
 
 
 def retro_progress(con, c, now=None):
