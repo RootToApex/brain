@@ -45,6 +45,19 @@ def in_night(c, now=None):
     return (lo <= h < hi) if lo <= hi else (h >= lo or h < hi)
 
 
+def _units(con, seg_id):
+    r = con.execute("SELECT units FROM segments WHERE id=?", (seg_id,)).fetchone()
+    return r["units"] if r else "[]"
+
+
+def _is_retro(units_json, since):
+    try:
+        u0 = (json.loads(units_json or "[]") or [{}])[0]
+    except ValueError:
+        return False
+    return bool(u0.get("ts") and since and u0["ts"] < since)
+
+
 def order_segments(segs):
     """추출 순서: 라이브 먼저, 소급 나중 — 단 같은 세션 안은 구간 id 순서(since 경계에 걸친 세션의 순서가 뒤집히지 않게).
     세션 단위 묶음: 세션에 소급 구간이 하나라도 있으면 그 세션 전체가 소급 쪽 묶음에 든다."""
@@ -53,6 +66,56 @@ def order_segments(segs):
     for s in segs:
         first[s["session_id"]] = min(first.get(s["session_id"], s["id"]), s["id"])
     return sorted(segs, key=lambda x: (x["session_id"] in retro_sess, first[x["session_id"]], x["id"]))
+
+
+REORDER_KEY = "reextract_after:"
+REORDER_REASON = "재추출: 같은 세션 앞 구간을 먼저 처리한 뒤 순서대로"
+
+
+def pending_by_session(con):
+    """세션 → 아직 처리 안 한(성공 아닌: 대기·실패·추출 중·재시도 대기·관문 보류) 구간 id 목록(오름차순)."""
+    out = {}
+    for r in con.execute("SELECT id, session_id FROM segments WHERE status<>'성공' ORDER BY id"):
+        out.setdefault(r["session_id"], []).append(r["id"])
+    return out
+
+
+def mark_reordered(con, apply=False):
+    """이미 순서가 뒤집힌 세션(앞 구간 미처리인데 뒤 구간 성공)을 찾아 '앞 구간 처리 뒤 재추출' 표시를 남긴다.
+    → [(세션, 뒤 구간 id, 앞 미처리 구간 id 목록)]."""
+    from .db import tx as _tx
+    pend = pending_by_session(con)
+    out = []
+    for r in con.execute("SELECT id, session_id FROM segments WHERE status='성공' ORDER BY id").fetchall():
+        early = [i for i in pend.get(r["session_id"], []) if i < r["id"]]
+        if early and meta_get(con, REORDER_KEY + str(r["id"])) is None:
+            out.append((r["session_id"], r["id"], early))
+    if apply and out:
+        with _tx(con):
+            for sess, sid, early in out:
+                meta_set(con, REORDER_KEY + str(sid), json.dumps({"session": sess, "earlier": early, "at": now_iso()}))
+    return out
+
+
+def release_reordered(con):
+    """표시된 뒤 구간: 그 세션의 표시 안 된 앞 구간이 모두 끝났으면 옛 산출을 거두고 '대기'로(이번 회차부터 id 순서로 재추출).
+    → 풀린 구간 수."""
+    from .extract import retract_segments
+    marks = {}
+    for r in con.execute("SELECT k FROM meta WHERE k LIKE ?", (REORDER_KEY + "%",)).fetchall():
+        sid = int(r["k"][len(REORDER_KEY):])
+        seg = con.execute("SELECT session_id FROM segments WHERE id=?", (sid,)).fetchone()
+        if seg:
+            marks.setdefault(seg["session_id"], []).append(sid)
+    n = 0
+    for sess, ids in marks.items():
+        first = min(ids)
+        if con.execute("SELECT COUNT(*) FROM segments WHERE session_id=? AND id<? AND status<>'성공'", (sess, first)).fetchone()[0]:
+            continue
+        retract_segments(con, sorted(ids), REORDER_REASON, clear_unresolved=False,
+                         meta_del=[REORDER_KEY + str(i) for i in ids])
+        n += len(ids)
+    return n
 
 
 def _brief(st):
@@ -69,7 +132,14 @@ def _brief(st):
 
 
 def run(c=None, no_sync=False, extract=True, send=True):
+    """작업자 한 회차. 안의 모든 claude 호출(노션 중계·POLICY 사본 등)이 전역 cfg() 가 아니라 이 c 로 관문·기록한다(guard_cfg)."""
+    from .usage import guard_cfg
     c = c or cfg()
+    with guard_cfg(c):
+        return _run(c, no_sync, extract, send)
+
+
+def _run(c, no_sync, extract, send):
     try:
         fd = acquire(c)
     except Locked:
@@ -138,17 +208,26 @@ def run(c=None, no_sync=False, extract=True, send=True):
         from .usage import rcfg as _rcfg, skip_retro_segments
         if _rcfg(c)["enabled"]:
             res["retro_skipped_folders"] = skip_retro_segments(con, c, since)
+        # 순서가 뒤집혔던 뒤 구간: 앞 구간이 다 끝났으면 거두고 다시 대기로(모델 호출 없음)
+        try:
+            res["reorder_released"] = release_reordered(con)
+        except Exception as e:
+            stage_err(con, "추출", "순서 재추출", e)
         # 추출
         if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
+            from .claude import logged_probe
             from .usage import bcfg, gate
-            work = 0  # 라이브 구간만 센다 — 소급 구간은 아래에서 retro_gate(밤 시간대 확인 뒤 gate)가 따로 본다
-            for r in con.execute("SELECT units FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<?",
+            pend = pending_by_session(con)
+            work = 0  # 지금 처리할 수 있는 라이브 구간만 센다 — 같은 세션에 앞 소급 구간이 남았으면 보류
+            for r in con.execute("SELECT id, session_id, units FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<?",
                                  (c["max_attempts"],)):
-                u0 = (json.loads(r["units"] or "[]") or [{}])[0]
-                if not (u0.get("ts") and u0["ts"] < since):
-                    work += 1
+                if _is_retro(r["units"], since):
+                    continue
+                if any(i < r["id"] and _is_retro(_units(con, i), since) for i in pend.get(r["session_id"], [])):
+                    continue
+                work += 1
             # 할 라이브 구간이 없으면 관문(낡은 값이면 probe 호출)도 건너뛴다 — 새 구간 없으면 모델 호출 0
-            okb, why = gate(c) if work else (True, "추출할 구간 없음 — 관문 생략")
+            okb, why = gate(c, probe_fn=logged_probe(c)) if work else (True, "추출할 구간 없음 — 관문 생략")
             res["budget"] = why
             if not okb:
                 extract = False
@@ -166,10 +245,16 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
                 seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
             segs = order_segments(segs)  # 라이브 먼저, 같은 세션 안은 구간 id 순서
-            retro_skipped = 0
+            pend = pending_by_session(con)  # 같은 세션의 앞 구간이 아직 처리 안 됐으면 뒤 구간(라이브 포함)도 보류
+            retro_skipped = held = 0
             for seg in segs:
                 if time.time() > stop_at:
                     break
+                sp = pend.get(seg["session_id"]) or []
+                if sp and sp[0] < seg["id"]:
+                    held += 1
+                    retro_skipped += 1 if seg["_retro"] else 0  # 소급 구간이면 '소급 남은 구간'에도 센다
+                    continue
                 if seg["_retro"]:
                     okr, why_r = retro_gate(con, c)
                     if not okr:
@@ -180,6 +265,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                         with tx(con):  # 제외 규칙 b: 오너 발화 0 구간은 모델을 안 부른다
                             con.execute("UPDATE segments SET status='성공', reason='소급: 오너 발화 없음 — 모델 안 부름', updated_at=? WHERE id=?",
                                         (now_iso(), seg["id"]))
+                        if seg["id"] in sp:
+                            sp.remove(seg["id"])
                         continue
                 if counter(con, today(), "extract_calls") >= cap:
                     res["backlog"] = "하루 상한 %d 도달" % cap
@@ -190,6 +277,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 try:
                     k, meta = extract_segment(con, c, seg)
                     ok += 1
+                    if seg["id"] in sp:
+                        sp.remove(seg["id"])
                     cost_box.append(meta["cost"])
                     if meta.get("calls", 1):
                         log_call(con, "retro" if seg["_retro"] else "live", meta.get("rate"), seg["id"])
@@ -207,8 +296,12 @@ def run(c=None, no_sync=False, extract=True, send=True):
                     with tx(con):
                         con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
                                     ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
+                        # 실패한 추출 호출도 사용량 기록에 남긴다 — 호출이 사용량을 썼을 수 있다
+                        log_call(con, ("retro" if seg["_retro"] else "live") + "-실패", getattr(e, "rate", None), seg["id"])
                     stage_err(con, "추출", kind, "구간 %d: %s" % (seg["id"], str(e)[:200]))
             res.update({"extracted": ok, "extract_failed": fail})
+            if held:
+                res["held_order"] = held  # 같은 세션 앞 구간이 남아 보류한 구간 수
             if retro_skipped:
                 res["retro_waiting"] = retro_skipped
             if ok and not fail:

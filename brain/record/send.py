@@ -216,6 +216,21 @@ KNOWLEDGE_PROPS = {"제목", "종류", "축", "근거", "근거 상세", "증상
                    "원문 생략", "원문 생략 사유", "출처", "재처리 조건"}
 
 
+BODY_SECTIONS = ("내용", "증상", "원인", "해결법", "결과")
+
+
+def publish_body(props, body):
+    """노션 발행 본문: 지식의 내용·증상·원인·해결법·결과를 절로 먼저, 그 뒤에 인용·원문 위치(로컬 본문). 빈 칸은 뺀다."""
+    out = []
+    for k in BODY_SECTIONS:
+        v = (props.get(k) or "").strip() if isinstance(props.get(k), str) else ""
+        if v:
+            out += ["## %s" % k, v, ""]
+    if (body or "").strip():
+        out += ["## 근거", body.strip()]
+    return "\n".join(out).strip()
+
+
 def publish_verified(con, c, allowed_ids=None):
     """로컬 지식 중 검증됨 + 발행 종류(TIL·트러블슈팅·정책) + 아직 노션에 없는 행 → 노션 발행 대기열(쓰기 직전 검사 포함)."""
     from .check import check_payload
@@ -229,9 +244,11 @@ def publish_verified(con, c, allowed_ids=None):
         key = "pub:" + r["display_id"]
         if con.execute("SELECT 1 FROM queue WHERE req_key=?", (key,)).fetchone():
             continue
-        props = {k: v for k, v in json.loads(r["props"] or "{}").items() if k in KNOWLEDGE_PROPS}
+        full = json.loads(r["props"] or "{}")
+        props = {k: v for k, v in full.items() if k in KNOWLEDGE_PROPS}
         props["기록 키"] = key
-        ok, props, content, flags, miss = check_payload("knowledge", props, r["body"] or "", "로컬 %s" % r["display_id"])
+        ok, props, content, flags, miss = check_payload("knowledge", props, publish_body(full, r["body"] or ""),
+                                                        "로컬 %s" % r["display_id"])
         st, err = "대기", None
         if not ok:
             st, err = "검사 거부", "필수 칸 없음: " + ", ".join(miss)

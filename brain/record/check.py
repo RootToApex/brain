@@ -45,9 +45,13 @@ SECRET_PATTERNS = [
     ("gcp-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("stripe-key", r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}\b"),
     ("notion-token", r"\b(?:secret_[A-Za-z0-9]{43}|ntn_[A-Za-z0-9]{40,})\b"),
-    ("private-key", r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"),
+    # PEM 개인키: 머리줄만이 아니라 BEGIN~END 블록 전체(본문 Base64 포함, END 가 없으면 끝까지)
+    ("private-key", r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----|\Z)"),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     ("generic-assignment", r"(?i)\b(?:api[_-]?key|secret|token|passw(?:or)?d|access[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/=]{16,}"),
+    # 한국어 키워드 할당: "비번: …", "비밀번호는 …", "토큰 = …", "API 키: …". 값은 영숫자·기호 한 덩어리(비번류 6자+·숫자 포함, 키·토큰 12자+)
+    ("ko-password", r"(?:비번|비밀번호|패스워드|암호)\s*(?:은|는|이|가)?\s*[:=：]?\s*[\"'`]?(?=[!-~]*\d)[A-Za-z0-9_\-+/=!@#$%^&*.]{6,}"),
+    ("ko-token-key", r"(?:토큰|(?:API|api|시크릿|비밀|액세스|접근|인증|개인|서비스)\s*키)\s*(?:은|는|이|가)?\s*[:=：]\s*[\"'`]?[A-Za-z0-9_\-+/=.]{12,}"),
 ]
 _SECRET_RX = [(n, re.compile(p)) for n, p in SECRET_PATTERNS]
 WORD_RX = re.compile(r"codex|코덱스", re.I)  # 밖으로 나가는 사본에는 검토 도구 이름 대신 역할을 적는다
@@ -140,10 +144,9 @@ def scrub(props, content, location, source_text=None):
     if sec:
         flags["secret"] = sec
         for k, v in list(props.items()):
+            # 시크릿이 탐지된 칸은 통째로 뺀다(부분 가림은 PEM 본문 같은 나머지를 남겼다) — 원문은 로컬에만
             if isinstance(v, str) and k not in TEXT_PROPS_SKIP and find_secrets(v):
-                for _, rx in _SECRET_RX:
-                    v = rx.sub("[시크릿 가림]", v)
-                props[k] = v
+                props[k] = "[시크릿 의심 — 이 칸 원문 생략(%s). 원문 위치: %s]" % (", ".join(find_secrets(v)), location)
         content = "원문 생략(시크릿 의심: %s). 원문은 로컬에만 있다.\n\n원문 위치: %s" % (", ".join(sec), location)
     if any(WORD_RX.search(t) for t in [v for v in props.values() if isinstance(v, str)] + [content or ""]):
         flags["word"] = True

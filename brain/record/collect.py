@@ -14,8 +14,62 @@ from .db import tx
 
 _SR = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 _FRAME = re.compile(r"The report follows:\n(.*?)(?:\n</agent-message>|\Z)", re.S)
-LABEL = {"user": "오너", "assistant": "허브", "agent": "서브에이전트 보고", "meta": "스킬 호출 인자"}
+LABEL = {"user": "오너", "assistant": "허브", "agent": "서브에이전트 보고", "meta": "스킬 호출 인자",
+         "shell": "셸 입출력", "summary": "압축 요약", "system": "시스템 표시"}
+CONTEXT_ROLES = ("shell", "summary", "system")   # 오너 말이 아닌 사용자 줄 — 추출에는 맥락 전용으로만 보인다(항목 귀속 금지)
 SHELL_MAX = 1500
+
+# 오너가 쓴 말이 아닌 사용자 입력: 서브에이전트 보고·작업 알림·시스템 알림·셸 입출력·명령·압축 요약·중단 표시.
+# 프롬프트 훅은 jsonl 객체 없이 본문만 받으므로 본문 앞머리로도 가린다.
+NOT_OWNER_PREFIX = {
+    "agent": ("<agent-message", "Another Claude session sent a message", "[Subagent hand-back]"),
+    "drop": ("<task-notification", "[SYSTEM NOTIFICATION", "<command-", "<local-command", "Caveat: The messages below",
+             "<user-prompt-submit-hook>"),
+    "shell": ("<bash-input>", "<bash-stdout>", "<bash-stderr>"),
+    "summary": ("This session is being continued from a previous conversation",),
+    "system": ("[Request interrupted by user", "Your claude.ai usage limit has reset"),
+}
+OWNER_ORIGINS = (None, "human")   # 오너가 친 줄: origin 없음(옛 형식) 또는 origin.kind=human(새 형식)
+
+
+def text_role(txt):
+    """본문 앞머리만으로 본 역할 → 'user'(오너 말) 또는 agent/drop/shell/summary/system."""
+    t = _SR.sub("", txt or "").lstrip()
+    for role, pre in NOT_OWNER_PREFIX.items():
+        if t.startswith(pre):
+            return role
+    return "user"
+
+
+def is_owner_text(txt):
+    """프롬프트 훅·인용 대조용: 이 본문이 오너가 쓴 말인가(서브에이전트 보고·알림·셸·압축 요약이 아니다)."""
+    return bool((txt or "").strip()) and text_role(txt) == "user"
+
+
+def owner_role(o, txt):
+    """jsonl 사용자 줄 하나의 역할(오너 판별 한 곳). → user(오너) / agent / meta / shell / summary / system / None(수집 안 함).
+    오너 = type=user · 사이드체인 아님 · origin 없음 또는 human · isMeta·isCompactSummary 아님 · tool_result 없음(단 선택지 답은
+    오너가 고른 답이라 오너) · 본문이 NOT_OWNER_PREFIX 로 시작하지 않음."""
+    kind = (o.get("origin") or {}).get("kind")
+    blocks = (o.get("message") or {}).get("content")
+    tool_res = isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
+    tr = text_role(txt)
+    if kind == "task-notification" or tr == "drop":
+        return None
+    if kind == "peer" or tr == "agent":
+        return "agent"
+    if o.get("isCompactSummary") or tr == "summary":
+        return "summary"
+    if o.get("isMeta"):
+        return "meta"
+    if tool_res or o.get("toolUseResult") is not None:
+        tur = o.get("toolUseResult")
+        return "user" if (isinstance(tur, dict) and "answers" in tur and tr == "user") else None
+    if tr in ("shell", "system"):
+        return tr
+    if kind not in OWNER_ORIGINS:
+        return "system"
+    return "user"
 
 
 def _skill_args(txt):
@@ -77,19 +131,17 @@ def parse_line(o):
     if not txt:
         return None
     role = typ
-    kind = (o.get("origin") or {}).get("kind")
     if typ == "user":
-        if kind == "task-notification" or txt.startswith("<task-notification>"):
+        role = owner_role(o, txt)
+        if role is None:
             return None
-        if kind == "peer" or txt.startswith("Another Claude session sent a message"):
+        if role == "agent":
             m = _FRAME.search(txt)
-            txt, role = textwrap.dedent(m.group(1) if m else txt).strip(), "agent"
-        elif o.get("isMeta"):
-            txt, role = _skill_args(txt), "meta"
-        elif txt.startswith(("<bash-stdout>", "<bash-stderr>")):
+            txt = textwrap.dedent(m.group(1) if m else txt).strip()
+        elif role == "meta":
+            txt = _skill_args(txt)
+        elif role == "shell":
             txt = txt[:SHELL_MAX]
-        elif txt.startswith("<command-name>") or txt.startswith("<local-command"):
-            return None
     if not txt:
         return None
     return {"uuid": uuid, "role": role, "text": txt, "ts": o.get("timestamp") or "",

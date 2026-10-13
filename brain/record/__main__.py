@@ -5,7 +5,9 @@
   python3 -m brain.record recall <축> [작업어 ...] [--note] [--kind 할일] [--all]   # 로컬 원본: 결정 + 열린 할 일(+지식)
   python3 -m brain.record done TSK-3 --evidence .. | drop TSK-3 --reason .. | supersede DEC-1 --by DEC-9 --reason ..
   python3 -m brain.record reextract 1-22 --reason .. | fill-note-content
-  python3 -m brain.record show DEC-12 | note-verify KNW-3 | confirm DEC-12 | set-axis DEC-12 <축> | import-notion
+  python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion
+  python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12 --reason ..
+  python3 -m brain.record reclassify [--apply] | reorder-mark [--apply]
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -28,13 +30,14 @@ def rec_key(kind, axis, session, src_uuid, a, b, title, content):
 
 
 def cmd_rec(a, c):
-    """즉시 기록. 결정이 '유효'가 되려면: 결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지,
-    없으면 --session 의 최근 오너 메시지들 — messages 표·세션 jsonl·프롬프트 훅 기록). --status 유효 를 줘도 같은 대조를 거친다.
-    번복·철회는 정산과 같은 상태 전이(rows.resolve_target·apply_transition)를 같은 트랜잭션에서 탄다."""
+    """즉시 기록. 행은 '미확정'으로 만들고, 유효는 rows.make_valid(정산·confirm·주간 검토와 같은 함수)로만 올린다:
+    결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지, 없으면 --session 의 최근 오너 메시지들 —
+    messages 표·세션 jsonl·프롬프트 훅 기록). --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
+    인용이 대조되지 않으면 원문 위치(메시지 UUID)를 자동으로 채우지 않는다 — 세션 마지막 오너 메시지는 '세션 근처 메시지'로만 남긴다."""
     from .check import check_payload
     from .hooks import wake_worker
-    from .rows import (apply_transition, body_md, build_props, ds_of, enqueue, last_owner, location, resolve_target,
-                       review, verify_owner_quote)
+    from .rows import (_append_review, body_md, build_props, ds_of, enqueue, last_owner, location, make_valid,
+                       resolve_target, review, verify_owner_quote)
     from .send import allow_ids
     kind = {"할일": "할 일", "할 일": "할 일", "결정": "결정", "지식": "지식", "번복": "번복", "철회": "철회",
             "미결": "미결 논의"}.get(a.kind)
@@ -51,20 +54,21 @@ def cmd_rec(a, c):
     src_uuid, sa, sb, ts = a.message_uuid, 0, 0, None
     if ver["ok"]:
         src_uuid, sa, sb, ts = ver["uuid"] or a.message_uuid, ver["start"], ver["end"], ver["ts"]
-    if not src_uuid:  # 세션의 마지막 오너 메시지(훅이 남긴 기록 위치 또는 messages 표)
-        src_uuid, ts = last_owner(con, c, a.session)
+    near = None
+    if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 묶기의 가산점)
+        nu, nts = last_owner(con, c, a.session)
+        if nu:
+            near = {"uuid": nu, "ts": nts}
+            ts = ts or nts
     session = a.session or (ver.get("session") if ver["ok"] else "") or ""
     if not session and src_uuid:
         r = con.execute("SELECT session_id FROM messages WHERE uuid=?", (src_uuid,)).fetchone()
         session = r["session_id"] if r else ""
     want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
     fail = None
-    if want:
-        if a.decider != "오너":
-            fail = "결정자가 오너가 아님(%s)" % a.decider
-        elif not ver["ok"]:
-            fail = "오너 원문 대조 실패: %s" % ver["why"]
-    confirmed = want and not fail
+    if want and a.decider != "오너":
+        fail = "결정자가 오너가 아님(%s)" % a.decider
+    confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
     key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
     cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
             "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
@@ -74,6 +78,8 @@ def cmd_rec(a, c):
             "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
             "related": a.related or "", "withdraw_reason": a.withdraw_reason or "", "knowledge_type": a.ktype or "",
             "remaining_scope": a.remaining or "", "partial": bool((a.remaining or "").strip())}
+    if near:
+        data["_near_msg"] = near
     if a.axis and a.axis not in c["axes"]:
         data["_axis_raw"] = a.axis
     db, props = build_props(c, cand, data, ["rec"], "즉시")
@@ -89,7 +95,7 @@ def cmd_rec(a, c):
         return 1
     moved = None
     with tx(con):
-        target = resolve_target(con, kind, data, props)
+        resolve_target(con, kind, data, props)  # 대상 표시(대체한 결정) — 옛 행 전이는 유효가 될 때 make_valid 가
         con.execute("""INSERT OR IGNORE INTO candidates(req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,
           axis,data,paths,session_id,ts,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (key, kind, cand["quote"], src_uuid, sa, sb, cand["speaker"], a.decider,
@@ -98,11 +104,19 @@ def cmd_rec(a, c):
         cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
         st = enqueue(con, c, key, "create", db, ds_of(c, db), props, content, cid, location(con, src_uuid, sa, sb),
                      allow_ids(con, c))
-        if target and st == "기록" and props.get("상태") == "유효":
+        if st == "기록" and props.get("_want_valid"):
             mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (key,)).fetchone()["page_id"]
-            moved = (target["display_id"], apply_transition(con, kind, data, mine, target, "rec"))
-    did = con.execute("SELECT display_id FROM records WHERE record_key=?", (key,)).fetchone()
-    print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st, props.get("상태") or props.get("검증"),
+            res = make_valid(con, c, mine, quote, "오너", a.evidence)
+            if res["ok"]:
+                moved = res.get("moved")
+            else:
+                fail = res["why"]
+                rp = {}
+                review(rp, fail, owner="허브", nxt="오너 원문을 찾아 brain-rec confirm --quote(또는 --message-uuid)")
+                _append_review(con, mine, rp)
+    did = con.execute("SELECT display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
+    print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st,
+                                         (did["status"] if did else None) or props.get("상태") or props.get("검증"),
                                          ", 옛 행 %s → %s" % moved if moved else "",
                                          ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
     if fail:
@@ -127,10 +141,13 @@ def cmd_recall(a, c):
     from ..search import bm25_rank
     from ..text import tokenize
     from .hooks import copy_time
+    from .rows import ACTIVE_STATUS, CLOSED_STATUS as closed, RETRACT_MARK, shown_body
     con = connect(c["db"])
-    kinds = [("결정", "decision", ("유효", "일부 대체", "미확정")), ("할 일", "todo", RECALL_TODO)]
+    # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
+    sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
+    kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
     if a.note:
-        kinds.append(("지식", "note", ("초안", "검증됨")))
+        kinds.append(("지식", "note", sts_of["note"]))
     if a.kind:
         want = {"결정": "결정", "할일": "할 일", "할 일": "할 일", "지식": "지식"}.get(a.kind, a.kind)
         kinds = [k for k in kinds if k[0] == want] or kinds
@@ -153,15 +170,17 @@ def cmd_recall(a, c):
 
     def line(label, score, r):
         p = json.loads(r["props"] or "{}")
-        body = p.get("내용") or p.get("다음 행동") or p.get("해결법") or ""
         cond = (" · 다시 꺼낼 조건: %s" % p["다시 꺼낼 조건"]) if p.get("다시 꺼낼 조건") else ""
         return "- %s [%s·%s·%s] %s — %s%s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
-                                                     re.sub(r"\s+", " ", body)[:200], cond, (p.get("근거") or "")[:120])
+                                                     shown_body(r, p, 200), cond, (p.get("근거") or "")[:120])
+
+    def live(rows):  # 재추출로 거둔 행은 --closed 일 때만
+        return rows if getattr(a, "closed", False) else [r for r in rows if not json.loads(r["props"] or "{}").get(RETRACT_MARK)]
 
     total_hit = 0
     for label, db, sts in kinds:
         q = "SELECT * FROM records WHERE db=? AND axis IN (%s) AND status IN (%s)" % (",".join("?" * len(axes)), ",".join("?" * len(sts)))
-        rows = [dict(r) for r in con.execute(q, (db,) + tuple(axes) + tuple(sts))]
+        rows = live([dict(r) for r in con.execute(q, (db,) + tuple(axes) + tuple(sts))])
         hit, miss = ranked(rows)
         total_hit += len(hit)
         counts.append("%s %d/%d" % (label, len(hit), len(rows)))
@@ -178,7 +197,7 @@ def cmd_recall(a, c):
     if a.axis != "미정":  # 축 미정 행은 보조 결과로(축을 못 정한 소급·정산 행)
         for label, db, sts in kinds:
             q = "SELECT * FROM records WHERE db=? AND axis='미정' AND status IN (%s)" % ",".join("?" * len(sts))
-            rows = [dict(r) for r in con.execute(q, (db,) + tuple(sts))]
+            rows = live([dict(r) for r in con.execute(q, (db,) + tuple(sts))])
             hit, _ = ranked(rows) if words else ([], [])
             aux += [line(label, s, r) for s, r in hit[:10]]
     with tx(con):
@@ -266,49 +285,72 @@ def _seg_ids(spec):
 
 
 def cmd_reextract(a, c):
-    """구간 재추출: 작업자 잠금 → 사용량 관문 → 옛 산출 행 거두기(지우지 않음) → 작업자와 같은 추출 함수 → 행.
-    소급 창(retro_run) 설정은 건드리지 않는다."""
-    from .claude import ClaudeError
+    """구간 재추출: 작업자 잠금 → 사용량 관문(소급 구간이면 retro_gate: 밤 시간대·주간 소급 몫·5시간 창) → 옛 산출 행 거두기
+    (지우지 않음) → 작업자와 같은 추출 함수 → 행. 회차 중에도 호출마다 5시간·주간 85% 를 본다(rate_over). 같은 세션의 앞 구간이
+    아직 미처리면(이번 목록에 없는) 그 구간은 건너뛴다. 실패한 호출·probe 도 usage_log 에 남긴다. 소급 창(retro_run) 설정은 건드리지 않는다."""
+    from .usage import guard_cfg
+    with guard_cfg(c):  # 안의 claude 호출이 전역 cfg() 대신 이 설정으로 관문·기록
+        return _reextract(a, c)
+
+
+def _reextract(a, c):
+    from .claude import ClaudeError, logged_probe
     from .extract import extract_segment, retract_segments
     from .rows import merge_captures, plan_rows
     from .send import allow_ids
-    from .usage import gate, log_call
-    from .worker import Locked, acquire
+    from .usage import gate, log_call, rate_over, retro_gate
+    from .worker import Locked, _is_retro, acquire
     try:
         fd = acquire(c)
     except Locked:
         print("작업자가 도는 중(잠금) — 나중에 다시")
         return 1
     try:
-        okb, why = gate(c)
-        print("사용량 관문: %s" % why)
+        con = connect(c["db"])
+        since = meta_get(con, "since") or ""
+        ids = sorted(_seg_ids(a.segments))
+        segs = {r["id"]: dict(r) for r in con.execute(
+            "SELECT * FROM segments WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
+        retro = any(_is_retro(s["units"], since) for s in segs.values())
+        okb, why = retro_gate(con, c) if retro else gate(c, probe_fn=logged_probe(c))
+        print("사용량 관문(%s): %s" % ("소급" if retro else "라이브", why))
         if not okb:
             return 1
-        con = connect(c["db"])
-        ids = _seg_ids(a.segments)
         if not a.keep_old:
             print("거둠: %s" % json.dumps(retract_segments(con, ids, a.reason), ensure_ascii=False))
-        res = {"ok": 0, "fail": 0, "cost": 0.0}
+        res = {"ok": 0, "fail": 0, "cost": 0.0, "held": 0}
         for sid in ids:
             seg = con.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
             if not seg or seg["status"] == "성공":
                 continue
+            early = [r["id"] for r in con.execute("SELECT id FROM segments WHERE session_id=? AND id<? AND status<>'성공'",
+                                                  (seg["session_id"], sid))]
+            if early:
+                res["held"] += 1
+                print("구간 %d 건너뜀: 같은 세션 앞 구간 %s 가 아직 미처리(순서)" % (sid, early[:5]))
+                continue
+            kind = "retro" if _is_retro(seg["units"], since) else "live"
             try:
                 k, meta = extract_segment(con, c, dict(seg))
                 res["ok"] += 1
                 res["cost"] += meta.get("cost") or 0
                 if meta.get("calls", 1):
-                    log_call(con, "retro", meta.get("rate"), sid)
+                    log_call(con, kind, meta.get("rate"), sid)
                 w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
                 print("구간 %d: 후보 %d · 5시간 %s" % (sid, k, w.get("utilization")))
                 if w.get("utilization") is not None and 100 * w["utilization"] >= a.five_hour_stop:
                     print("5시간 창 %d%% — 멈춤(남은 구간은 '대기')" % round(100 * w["utilization"]))
+                    break
+                over = rate_over(c, meta.get("rate"))  # 회차 중 주간 85%·5시간 상한
+                if over:
+                    print("사용량 예산: %s — 멈춤(남은 구간은 '대기')" % over)
                     break
             except (ClaudeError, ValueError, KeyError, TypeError) as e:
                 res["fail"] += 1
                 with tx(con):
                     con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
                                 ("%s: %s" % (getattr(e, "kind", "파싱 실패"), str(e)[:300]), now_iso(), sid))
+                    log_call(con, kind + "-실패", getattr(e, "rate", None), sid)
                 print("구간 %d 실패: %s" % (sid, str(e)[:200]))
         merge_captures(con, c)
         res["rows"] = plan_rows(con, c, allow_ids(con, c))
@@ -351,27 +393,177 @@ def cmd_note_verify(a, c):
 
 
 def cmd_confirm(a, c):
-    """미확정 결정 → 유효(오너가 확정했음을 허브가 확인한 뒤). 변경 이력(changelog)에 남는다."""
-    from .local import get, update
+    """미확정 결정 → 유효. rows.make_valid 한 곳: 오너 확정은 --quote 필수(오너 원문 대조 — --message-uuid 의 그 메시지,
+    --session 의 최근 오너 메시지, 둘 다 없으면 행을 만든 원문 메시지), 아니면 --decider 허브 --evidence 로만(결정자 '허브' 표기).
+    번복·철회에서 온 행이면 옛 행 전이도 같이. 변경 이력(changelog)에 남는다."""
+    from .local import get
+    from .rows import make_valid
     con = connect(c["db"])
     r = get(con, a.id.upper())
     if not r or r["db"] != "decision":
         print("결정 행 아님: %s" % a.id)
         return 1
-    if r["status"] != "미확정":
-        print("%s 는 이미 %s" % (r["page_id"], r["status"]))
+    if a.decider == "오너" and not (a.quote or "").strip():
+        print("거부: 오너 확정은 --quote(오너 원문 인용)가 있어야 한다 — 오너 말이 없으면 --decider 허브 --evidence ..")
         return 1
-    p = json.loads(r["props"] or "{}")
-    up = {"상태": "유효"}
-    left = [x for x in (p.get("검토 사유") or "").split(" / ") if x and not x.startswith("확정 아님")]
-    if left:
-        up["검토 사유"] = " / ".join(left)
-    else:
-        up.update({k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동",
-                                     "date:검토 올린 날:start", "date:검토 올린 날:is_datetime")})
     with tx(con):
-        update(con, r["page_id"], up, "확정(confirm)")
-    print("%s 유효 (남은 검토 사유: %s)" % (r["page_id"], " / ".join(left) or "없음"))
+        res = make_valid(con, c, r["page_id"], a.quote, a.decider, a.evidence, session=a.session or None,
+                         uuid=a.message_uuid or None)
+    if not res["ok"]:
+        print("유효로 못 올림: %s" % res["why"])
+        return 1
+    r = get(con, r["page_id"])
+    p = json.loads(r["props"] or "{}")
+    print("%s 유효 (결정자 %s%s · 남은 검토 사유: %s)" % (r["page_id"], a.decider,
+                                                 ", 옛 행 %s → %s" % res["moved"] if res.get("moved") else "",
+                                                 p.get("검토 사유") or "없음"))
+    return 0
+
+
+def cmd_demote(a, c):
+    """유효 결정 → 미확정(검토 담당 허브). 소급에서 잘못 유효가 된 행을 되돌리는 정식 경로."""
+    from .rows import demote_decision
+    con = connect(c["db"])
+    with tx(con):
+        ok, msg = demote_decision(con, a.id.upper(), a.reason, owner=a.owner)
+    print(msg)
+    return 0 if ok else 1
+
+
+def cmd_reclassify(a, c):
+    """이미 모은 '오너' 메시지(role=user)의 역할을 오너 판별 함수(collect.owner_role)로 다시 매긴다.
+    원본 jsonl 의 그 줄(messages.line = 바이트 위치)을 다시 읽어 판별하고, 파일·줄이 없으면 본문 앞머리로 본다.
+    바뀐 메시지가 든 미처리 구간(대기·실패·추출 중)은 units·맥락의 역할도 고친다. 이미 성공한 구간에서 그 메시지로 생긴
+    유효 결정은 목록만 낸다. 메시지마다 변경 이력. --apply 없으면 미리보기."""
+    from collections import Counter
+    from .collect import ParseError, parse_line, text_role
+    from .db import changelog
+    con = connect(c["db"])
+    msgs = [dict(r) for r in con.execute("SELECT uuid, file, line, text, seg_id FROM messages WHERE role='user'")]
+    fh, change = {}, {}
+    for m in msgs:
+        new = None
+        try:
+            f = fh.get(m["file"])
+            if f is None:
+                f = fh[m["file"]] = open(m["file"], "rb")
+            f.seek(m["line"] or 0)
+            o = json.loads(f.readline().decode("utf-8", "replace"))
+            if o.get("uuid") != m["uuid"]:
+                raise ValueError("줄 위치가 다른 메시지")
+            pm = parse_line(o)
+            new = pm["role"] if pm else "system"  # 이제는 모으지 않는 줄(작업 알림·명령) — 지울 수 없으니 맥락 전용
+        except (OSError, ValueError, ParseError, KeyError, TypeError):
+            tr = text_role(m["text"])
+            new = {"drop": "system"}.get(tr, tr)
+        if new != "user":
+            change[m["uuid"]] = (new, m["seg_id"])
+    for f in fh.values():
+        f.close()
+    by_role = Counter(v[0] for v in change.values())
+    segs = sorted({v[1] for v in change.values() if v[1]})
+    seg_st = {r["id"]: r["status"] for r in con.execute(
+        "SELECT id, status FROM segments WHERE id IN (%s)" % ",".join("?" * len(segs)), segs)} if segs else {}
+    open_segs = [i for i in segs if seg_st.get(i) != "성공"]
+    done_segs = [i for i in segs if seg_st.get(i) == "성공"]
+    valid = []
+    uu = list(change)
+    for i in range(0, len(uu), 500):
+        part = uu[i:i + 500]
+        valid += [dict(r) for r in con.execute(
+            """SELECT r.display_id, r.status, r.title, c.src_uuid FROM candidates c JOIN records r ON r.record_key=c.req_key
+               WHERE c.src_uuid IN (%s) AND r.db='decision' AND r.status IN ('유효','일부 대체')""" % ",".join("?" * len(part)), part)]
+    print("오너(role=user) %d개 중 오너 아님 %d개: %s" % (len(msgs), len(change), dict(by_role)))
+    print("구간: 미처리 %d개(units 역할 고침) · 이미 성공 %d개 %s" % (len(open_segs), len(done_segs), done_segs[:40]))
+    print("이미 성공한 구간에서 그 메시지를 원문으로 한 유효 결정 %d건:" % len(valid))
+    for v in valid:
+        print("  - %s [%s] %s (메시지 %s → %s)" % (v["display_id"], v["status"], v["title"][:70], v["src_uuid"], change[v["src_uuid"]][0]))
+    if not a.apply:
+        print("(미리보기 — --apply 로 적용)")
+        return 0
+    from .worker import Locked, acquire
+    try:
+        fd = acquire(c)  # 작업자와 겹치지 않게(구간 units 를 고친다)
+    except Locked:
+        print("작업자가 도는 중(잠금) — 나중에 다시")
+        return 1
+    try:
+        _reclassify_apply(con, change, open_segs)
+        fixed = _fix_prompt_meta(con, c)
+    finally:
+        os.close(fd)
+    print("적용: 메시지 %d개 역할 변경 · 미처리 구간 %d개 units 갱신 · 훅 '마지막 오너 프롬프트' 고침 %d개" % (len(change), len(open_segs), fixed))
+    return 0
+
+
+def _fix_prompt_meta(con, c):
+    """옛 훅이 meta prompt:<세션> 에 넣은 오너 아닌 입력(서브에이전트 보고·작업 알림)을 그 세션 jsonl 의 실제 마지막 오너 메시지로
+    바꾼다(없으면 키를 지운다). 변경 이력에 남긴다. → 고친 수."""
+    from .collect import is_owner_text
+    from .db import changelog
+    from .rows import _jsonl_owner, _session_paths
+    n = 0
+    for r in con.execute("SELECT k, v FROM meta WHERE k LIKE 'prompt:%'").fetchall():
+        try:
+            v = json.loads(r["v"])
+        except ValueError:
+            v = {}
+        if is_owner_text(v.get("text")):
+            continue
+        sid = r["k"][len("prompt:"):]
+        got = []
+        for p in _session_paths(con, c, sid):
+            got += _jsonl_owner(p)
+        got.sort(key=lambda x: x[2] or "")
+        with tx(con):
+            if got:
+                last = got[-1]
+                nv = dict(v, ts=last[2], text=(last[1] or "")[:4000], uuid=last[0])
+                con.execute("UPDATE meta SET v=? WHERE k=?", (json.dumps(nv, ensure_ascii=False), r["k"]))
+            else:
+                con.execute("DELETE FROM meta WHERE k=?", (r["k"],))
+            changelog(con, "훅 마지막 오너 프롬프트 고침", r["k"], {"전": (v.get("text") or "")[:120],
+                                                            "후": (got[-1][1][:120] if got else "(지움)")})
+        n += 1
+    return n
+
+
+def _reclassify_apply(con, change, open_segs):
+    from .db import changelog
+    with tx(con):
+        for u, (new, _) in change.items():
+            con.execute("UPDATE messages SET role=? WHERE uuid=? AND role='user'", (new, u))
+            changelog(con, "메시지 역할 재분류", u, {"전": "user", "후": new, "근거": "오너 판별 함수"})
+        for sid_ in open_segs:
+            seg = con.execute("SELECT units, context FROM segments WHERE id=?", (sid_,)).fetchone()
+            units, ctx = json.loads(seg["units"] or "[]"), json.loads(seg["context"] or "[]")
+            for u in units + ctx:
+                if u.get("uuid") in change:
+                    u["role"] = change[u["uuid"]][0]
+            con.execute("UPDATE segments SET units=?, context=?, updated_at=? WHERE id=?",
+                        (json.dumps(units), json.dumps(ctx), now_iso(), sid_))
+
+
+def cmd_reorder_mark(a, c):
+    """같은 세션에서 앞 구간이 미처리인데 뒤 구간이 이미 성공한 경우(순서 역전)를 찾아 '앞 구간 처리 뒤 재추출' 표시를 남긴다.
+    실제 재추출은 작업자가 앞 구간을 다 처리한 뒤 순서대로(모델 호출은 그때). --apply 없으면 미리보기."""
+    from .worker import Locked, acquire, mark_reordered
+    con = connect(c["db"])
+    fd = None
+    if a.apply:
+        try:
+            fd = acquire(c)
+        except Locked:
+            print("작업자가 도는 중(잠금) — 나중에 다시")
+            return 1
+    try:
+        out = mark_reordered(con, apply=a.apply)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    for sess, sid, early in out:
+        print("세션 %s · 뒤 구간 %d (앞 미처리 %d개: %s~%s)" % (sess[:8], sid, len(early), early[0], early[-1]))
+    print("%s %d개" % ("표시함" if a.apply else "(미리보기) 표시할 구간", len(out)))
     return 0
 
 
@@ -519,6 +711,7 @@ def main(argv=None):
     rc.add_argument("--note", action="store_true", help="지식(초안·검증됨)도")
     rc.add_argument("--kind", default="", help="결정 / 할일 / 지식 하나만")
     rc.add_argument("--all", action="store_true", help="일치 없음(점수 0) 행도 보여 준다")
+    rc.add_argument("--closed", action="store_true", help="철회·대체·끝남·미실행 종결·반려 행도(기본은 살아 있는 행만)")
     dn = sp.add_parser("done", help="할 일 끝남(근거 필수)")
     dn.add_argument("id")
     dn.add_argument("--evidence", required=True)
@@ -543,8 +736,21 @@ def main(argv=None):
     sh.add_argument("id")
     nv = sp.add_parser("note-verify")
     nv.add_argument("id")
-    cf = sp.add_parser("confirm", help="미확정 결정 → 유효")
+    cf = sp.add_parser("confirm", help="미확정 결정 → 유효(오너 인용 대조 또는 결정자 허브)")
     cf.add_argument("id")
+    cf.add_argument("--quote", default="", help="오너 원문 인용(결정자 오너면 필수)")
+    cf.add_argument("--decider", default="오너", choices=["오너", "허브"])
+    cf.add_argument("--evidence", default="", help="확정 근거(결정자 허브면 필수)")
+    cf.add_argument("--session", default="")
+    cf.add_argument("--message-uuid", default="")
+    dm = sp.add_parser("demote", help="유효 결정 → 미확정(허브 확인)")
+    dm.add_argument("id")
+    dm.add_argument("--reason", required=True)
+    dm.add_argument("--owner", default="허브")
+    rcl = sp.add_parser("reclassify", help="모은 오너 메시지의 역할을 오너 판별 함수로 다시 매김")
+    rcl.add_argument("--apply", action="store_true")
+    rom = sp.add_parser("reorder-mark", help="순서가 뒤집힌 세션의 뒤 구간에 '앞 구간 뒤 재추출' 표시")
+    rom.add_argument("--apply", action="store_true")
     sa = sp.add_parser("set-axis", help="행의 축 바꾸기(축 목록 안에서)")
     sa.add_argument("id")
     sa.add_argument("axis")
@@ -579,6 +785,8 @@ def main(argv=None):
         return cmd_note_verify(a, c)
     if a.cmd == "confirm":
         return cmd_confirm(a, c)
+    if a.cmd in ("demote", "reclassify", "reorder-mark"):
+        return {"demote": cmd_demote, "reclassify": cmd_reclassify, "reorder-mark": cmd_reorder_mark}[a.cmd](a, c)
     if a.cmd == "set-axis":
         return cmd_set_axis(a, c)
     if a.cmd == "import-notion":

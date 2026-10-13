@@ -113,14 +113,32 @@ def _stream(stdout):
 GUARD_C = None  # 시험·특수 호출이 관문에 쓸 설정을 바꿀 때(기본: 기록 체계 설정)
 
 
+def logged_probe(c):
+    """관문이 값이 낡아 부르는 작은 probe 호출도 usage_log 에 남기는 probe 함수. 실패(값 못 받음)도 'probe-실패'로 남긴다."""
+    def f():
+        from .usage import LAST, _load, probe, record_call
+        p = probe()
+        rate = None
+        if p:
+            last = _load(LAST) or {}  # probe 의 rate_limit_event 는 save_rate 가 리셋 시각과 함께 남긴다
+            rate = {"unifiedWindows": {"five_hour": {"utilization": p.get("f_util"), "resetsAt": last.get("f_rst")},
+                                       "seven_day": {"utilization": p.get("w_util"), "resetsAt": last.get("w_rst")}}}
+        record_call(c, "probe", rate, ok=bool(p))
+        return p
+    return f
+
+
 def _guard(kind):
-    """모델 호출 직전 사용량 관문(모든 claude 호출이 한 곳을 지난다). 막히면 ClaudeError('사용량 예산')."""
+    """모델 호출 직전 사용량 관문(모든 claude 호출이 한 곳을 지난다). 막히면 ClaudeError('사용량 예산').
+    값이 낡아 probe 를 부르면 그 호출도 usage_log 에 남긴다."""
     if not kind:
         return None
     from . import cfg
-    from .usage import guard_call
+    from .usage import gate
     c = GUARD_C or cfg()
-    guard_call(c, kind)
+    ok, why = gate(c, probe_fn=logged_probe(c))
+    if not ok:
+        raise ClaudeError("사용량 예산", why)
     return c
 
 
@@ -146,6 +164,14 @@ def run_extract(prompt, schema, model, timeout, kind=None):
 def _run_extract(prompt, schema, model, timeout):
     p = _run(extract_cmd(model, schema), prompt, timeout)
     d, rate = _stream(p.stdout)
+    try:
+        return _check_extract(p, d, rate)
+    except ClaudeError as e:
+        e.rate = rate  # 실패한 호출도 사용률과 함께 기록되게
+        raise
+
+
+def _check_extract(p, d, rate):
     if d is None:
         raise ClaudeError("모델 출력 파싱 실패", (p.stderr or p.stdout)[-300:])
     limit_hit(d, p.stdout)

@@ -86,8 +86,10 @@ class TRecKeyAndTransition(RecBase):
         self.rec(title="같은 문구", content="같은 내용", axis="ACME")
         self.rec(title="같은 문구", content="같은 내용", axis="backend")
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE title='같은 문구'").fetchone()[0], 2)
-        cd = self.con.execute("SELECT src_uuid FROM candidates WHERE paths LIKE '%rec%' LIMIT 1").fetchone()
-        self.assertEqual(cd["src_uuid"], "o2")  # 인용 없으면 세션의 마지막 오너 메시지
+        cd = self.con.execute("SELECT src_uuid, data FROM candidates WHERE paths LIKE '%rec%' LIMIT 1").fetchone()
+        # 인용이 대조되지 않으면 원문 위치를 자동으로 채우지 않고 세션 마지막 오너 메시지는 '근처'로만
+        self.assertIsNone(cd["src_uuid"])
+        self.assertEqual(json.loads(cd["data"])["_near_msg"]["uuid"], "o2")
 
     def test_rec_reversal_changes_old_row(self):
         mkdec(self.con, "DEC-7", {"제목": "폴더 이름 demotool-old", "상태": "유효", "축": "ACME", "내용": "옛 이름"})

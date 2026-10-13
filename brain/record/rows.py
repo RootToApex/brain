@@ -75,6 +75,123 @@ def body_md(con, cand, paths):
     return "\n".join(out)
 
 
+def want_valid(cand, data, kind):
+    """이 후보가 '유효'를 시도해도 되나(정산·rec 공통 정책). → (시도, 아니면 사유, 검토 담당).
+    오너 승인(확실성 승인·결정자 오너·발화 오너) + 인용 글자 그대로 + 그 자리 진행 지시 아님(lasting) + 소급 '전역' 아님."""
+    if kind not in ("결정", "번복", "철회"):
+        return False, ("미결 논의" if kind == "미결 논의" else ""), "주간 검토"
+    if not (cand.get("certainty") == "승인" and cand.get("decider") == "오너" and cand.get("speaker") == "오너"):
+        return False, "확정 아님(%s · 발화 %s · 결정자 %s)" % (cand.get("certainty"), cand.get("speaker"), cand.get("decider")), "주간 검토"
+    if data.get("_quote_mismatch"):
+        return False, "", "주간 검토"  # 사유는 build_props 가 이미 달았다
+    if kind == "결정" and data.get("lasting") is False:
+        return False, "그 자리 진행 지시(다음 세션에 지킬 규칙 아님) — 결정 아님 의심", "주간 검토"
+    if cand.get("_retro") and (cand.get("axis") == "전역"):
+        return False, "소급 전역 결정 — 지금도 유효한 전역 규칙인지 허브 확인", "허브"
+    return True, "", ""
+
+
+VALID_CLEAR = ("확정 아님", "오너 원문 대조 실패", "인용이 원문과", "그 자리 진행 지시", "소급 전역 결정")
+REVIEW_KEYS = ("검토", "검토 사유", "검토 담당", "검토 다음 행동", "date:검토 올린 날:start", "date:검토 올린 날:is_datetime")
+
+
+def make_valid(con, c, row, quote, decider, evidence, session=None, uuid=None):
+    """미확정 결정 → 유효. 유효로 바꾸는 모든 입구(정산·rec·confirm·주간 검토·rec 흡수)가 이 함수 하나를 지난다.
+    ① 결정자 오너: 인용이 오너 원문 메시지에 실제로 있어야 한다(verify_owner_quote — uuid 를 주면 그 메시지, session 을 주면 그 세션의
+       최근 오너 메시지, 둘 다 없으면 행을 만든 후보의 원문 메시지, 그것도 없으면 후보의 세션). 결정자 허브: 근거만(결정자 '허브' 표기).
+    ② 결정자·확정 근거·확정 인용 기록, 확정 관련 검토 사유 정리 ③ 행이 번복·철회 후보에서 왔으면 옛 행 상태 전이(apply_transition).
+    호출부 트랜잭션 안에서. → dict(ok, why, moved)."""
+    from . import local
+    rid = row if isinstance(row, str) else (row.get("page_id") or row.get("display_id"))
+    r = local.get(con, rid)
+    if not r or r["db"] != "decision":
+        return {"ok": False, "why": "결정 행 아님: %s" % rid}
+    if r["status"] != "미확정":
+        return {"ok": False, "why": "%s 는 %s — 미확정만 유효로 올린다" % (rid, r["status"])}
+    cd = con.execute("SELECT * FROM candidates WHERE req_key=?", (r["record_key"],)).fetchone() if r["record_key"] else None
+    cd = dict(cd) if cd else {}
+    q = (quote or "").strip()
+    ver = None
+    if decider == "오너":
+        if not q:
+            return {"ok": False, "why": "오너 인용 없음 — 인용을 주거나 결정자 허브로"}
+        if uuid or session:
+            ver = verify_owner_quote(con, c, q, session or None, uuid or None)
+        else:
+            ver = verify_owner_quote(con, c, q, cd.get("session_id") or None, cd.get("src_uuid") or None)
+        if not ver.get("ok"):
+            return {"ok": False, "why": "오너 원문 대조 실패: %s" % ver.get("why")}
+        if not (evidence or "").strip():
+            evidence = "오너 인용 대조 · 세션 %s · 메시지 %s · %s" % ((ver.get("session") or "-")[:8], ver.get("uuid") or "-",
+                                                         (ver.get("ts") or "")[:10])
+    elif decider == "허브":
+        if not (evidence or "").strip():
+            return {"ok": False, "why": "결정자 허브는 근거(evidence)가 있어야 한다"}
+    else:
+        return {"ok": False, "why": "결정자는 오너 또는 허브(%s)" % decider}
+    p = json.loads(r["props"] or "{}")
+    up = {"상태": "유효", "결정자": [decider], "확정 근거": evidence}
+    if ver:
+        up["확정 인용"] = "“%s” (메시지 %s)" % (re.sub(r"\s+", " ", q)[:300], ver.get("uuid") or "훅 기록")
+    left = [x for x in (p.get("검토 사유") or "").split(" / ") if x and not x.startswith(VALID_CLEAR)]
+    if left:
+        up["검토 사유"] = " / ".join(left)
+    else:
+        up.update({k: None for k in REVIEW_KEYS})
+    local.update(con, r["page_id"], up, "유효(결정자 %s)" % decider)
+    moved = None
+    if cd.get("kind") in ("번복", "철회"):
+        data = json.loads(cd.get("data") or "{}")
+        rel = p.get("대체한 결정") or []
+        target = local.get(con, rel[0]) if rel else None
+        if not target:
+            target = resolve_target(con, cd["kind"], data, {})
+        if target and target["page_id"] != r["page_id"] and target["status"] not in ("대체됨", "철회됨"):
+            moved = (target["display_id"], apply_transition(con, cd["kind"], data, r["page_id"], target, "확정"))
+    return {"ok": True, "why": "", "moved": moved}
+
+
+def demote_decision(con, did, reason, owner="허브"):
+    """유효 결정 → 미확정(검토 담당 owner). 소급에서 잘못 유효가 된 행을 되돌리는 정식 경로. 옛 행을 대체한 결정은 거부.
+    호출부 트랜잭션 안에서. → (ok, 메시지)."""
+    from . import local
+    r = local.get(con, did)
+    if not r or r["db"] != "decision":
+        return False, "결정 행 아님: %s" % did
+    if r["status"] != "유효":
+        return False, "%s 는 %s — 유효만 되돌린다" % (did, r["status"])
+    p = json.loads(r["props"] or "{}")
+    if p.get("대체한 결정"):
+        return False, "%s 는 %s 를 대체했다 — 되돌리면 옛 행 상태가 어긋난다(손으로 확인)" % (did, p["대체한 결정"])
+    if not (reason or "").strip():
+        return False, "사유가 비었다"
+    up = {"상태": "미확정"}
+    review(up, reason, owner=owner, nxt="원문을 보고 brain-rec confirm(오너 인용) 또는 retract")
+    if p.get("검토 사유"):
+        up["검토 사유"] = p["검토 사유"] + " / " + up["검토 사유"]
+    local.update(con, r["page_id"], up, "미확정으로(demote)")
+    return True, "%s 유효 → 미확정 (%s)" % (did, reason)
+
+
+ACTIVE_STATUS = {"decision": ("유효", "일부 대체", "미확정"), "todo": OPEN_TODO, "note": ("초안", "검증됨")}
+CLOSED_STATUS = {"decision": ("대체됨", "철회됨"), "todo": ("끝남", "미실행 종결", "중복", "대체됨"), "note": ("반려",)}
+
+
+def is_active(r, p=None):
+    """주입·recall 기본 결과에 낼 행인가: 반려 지식·철회됨·대체됨·미실행 종결·끝남·재추출로 거둔 행은 빼고 옵션으로만.
+    (노션에서 가져온 조사·운영법 지식처럼 검증 칸이 없는 행은 살아 있는 것으로 본다.)"""
+    p = p if p is not None else json.loads(r.get("props") or "{}")
+    return r.get("status") not in CLOSED_STATUS.get(r.get("db"), ()) and not p.get(RETRACT_MARK)
+
+
+def shown_body(r, p, n=200):
+    """주입·recall 에 보일 본문. 일부 대체 행은 '남은 범위'를 먼저(옛 내용이 대부분 폐기된 행)."""
+    body = p.get("내용") or p.get("다음 행동") or p.get("근거 상세") or p.get("해결법") or ""
+    if r.get("status") == "일부 대체" and (p.get("남은 범위") or "").strip():
+        body = "남은 범위: %s ‖ 옛 내용(일부 대체됨): %s" % (p["남은 범위"], body)
+    return re.sub(r"\s+", " ", body)[:n]
+
+
 def build_props(c, cand, data, paths, source="정산"):
     """후보 하나 → (db, props). 상태도 여기서 판정한다."""
     kind = cand["kind"]
@@ -85,7 +202,7 @@ def build_props(c, cand, data, paths, source="정산"):
     if p["축"] == "미정":
         review(p, "축 판정 안 됨(%s)" % (data.get("_axis_raw") or "-"))
     if data.get("_quote_mismatch"):
-        review(p, "인용이 원문과 글자 그대로 맞지 않음")
+        review(p, "인용이 원문과 글자 그대로 맞지 않음 — 유효 금지")
     if db == "decision":
         p.update({"종류": "결정", "date:날짜:start": _date(cand.get("ts")), "date:날짜:is_datetime": 0,
                   "내용": data.get("content", ""), "이유": data.get("reason", ""),
@@ -95,14 +212,13 @@ def build_props(c, cand, data, paths, source="정산"):
         p["결정자"] = ["오너"] if dec == "오너" else (["허브"] if dec == "허브" else [])
         if cand.get("speaker") in ("허브", "서브에이전트") or cand.get("proposal_uuid"):
             p["의논 참여자"] = ["허브"]
-        confirmed = (cand.get("certainty") == "승인" and dec == "오너" and cand.get("speaker") == "오너")
-        if kind in ("결정", "번복", "철회") and confirmed:
-            p["상태"] = "유효"
-        else:
-            p["상태"] = "미확정"
-            why = {"미결 논의": "미결 논의"}.get(kind) or "확정 아님(%s · 발화 %s · 결정자 %s)" % (
-                cand.get("certainty"), cand.get("speaker"), dec)
-            review(p, why)
+        # 행은 늘 '미확정'으로 만들고, 유효는 호출부가 make_valid(원문 대조·결정자·전이)로만 올린다
+        p["상태"] = "미확정"
+        ok, why, owner = want_valid(cand, data, kind)
+        if ok:
+            p["_want_valid"] = True
+        elif why:
+            review(p, why, owner=owner)
         if kind == "철회":
             p["철회 근거"] = data.get("withdraw_reason") or cand.get("quote", "")[:300]
         if kind == "번복" and data.get("partial"):
@@ -243,6 +359,16 @@ def merge_captures(con, c):
                 con.execute("UPDATE captures SET status='단독 후보', cand_id=? WHERE id=?", (cur.lastrowid, cap["id"]))
             n += 1
     return n
+
+
+def _append_review(con, did, rp):
+    """이미 있는 행에 검토 사유를 덧붙인다(앞 사유 유지)."""
+    from . import local
+    r = local.get(con, did)
+    old = json.loads(r["props"] or "{}").get("검토 사유") if r else None
+    if old:
+        rp["검토 사유"] = old + " / " + rp["검토 사유"]
+    local.update(con, did, rp, "검토")
 
 
 def _patch_paths(con, cand_key, paths):
@@ -408,7 +534,9 @@ def plan_done(con, cand, data):
 
 
 def rec_near(con, c, cand, data):
-    """정산 후보와 같은 세션·같은 메시지 근처의 rec 행. → rec 후보 dict 또는 None."""
+    """정산 후보와 같은 세션·같은 메시지 근처의 rec 행. → rec 후보 dict 또는 None.
+    흡수는 유사도 문턱을 넘을 때만(한 메시지에 결정이 여럿이면 같은 UUID 라도 서로 다른 행이다). 같은 원문 메시지
+    (rec 인용이 대조된 메시지 또는 rec 가 남긴 '세션 근처 메시지')는 가산점(rec_near_uuid_bonus)일 뿐이다."""
     if "rec" in json.loads(cand.get("paths") or "[]") or not cand.get("session_id"):
         return None
     db = DB_OF.get(cand["kind"])
@@ -419,16 +547,19 @@ def rec_near(con, c, cand, data):
     for r in con.execute("SELECT * FROM candidates WHERE status='행됨' AND session_id=? AND paths LIKE '%%\"rec\"%%' AND kind IN (%s)"
                          % ",".join("?" * len(kinds)), [cand["session_id"]] + kinds):
         r = dict(r)
-        if cand.get("src_uuid") and r["src_uuid"] == cand["src_uuid"]:
-            return r
+        rd = json.loads(r["data"] or "{}")
+        near_uuid = r["src_uuid"] or (rd.get("_near_msg") or {}).get("uuid")
+        same_msg = bool(cand.get("src_uuid") and near_uuid == cand["src_uuid"])
         t1 = parse_ts(r["ts"])
         gap = abs((t0 - t1).total_seconds()) if (t0 and t1) else None
-        if gap is None or gap > c.get("rec_near_min", 20) * 60:
+        if not same_msg and (gap is None or gap > c.get("rec_near_min", 20) * 60):
             continue
-        rd = json.loads(r["data"] or "{}")
         sim = jaccard(tg, trigrams("%s %s" % (rd.get("title", ""), rd.get("content", ""))))
+        if same_msg:
+            sim += c.get("rec_near_uuid_bonus", 0.05)
         # 같은 승인 직후(수 분 안)에 허브가 요약해 넣은 rec 행은 쓴 문구가 달라 유사도가 낮다 — 가까울수록 문턱을 낮춘다
-        need = c.get("rec_near_close_sim", 0.1) if gap <= c.get("rec_near_close_sec", 300) else c.get("rec_near_sim", 0.2)
+        close = same_msg or (gap is not None and gap <= c.get("rec_near_close_sec", 300))
+        need = c.get("rec_near_close_sim", 0.1) if close else c.get("rec_near_sim", 0.2)
         if sim >= need and (best is None or sim > best[0]):
             best = (sim, r)
     return best[1] if best else None
@@ -436,9 +567,12 @@ def rec_near(con, c, cand, data):
 
 def plan_rows(con, c, allowed_ids):
     """대기 후보 → 로컬 원본 행. 반환 dict(건수)."""
+    from .db import meta_get
     stats = {"기록": 0, "묶음": 0, "재질문": 0, "검사 거부": 0, "중복 요청": 0, "같은 행 있음": 0}
+    since = meta_get(con, "since") or ""
     cands = [dict(r) for r in con.execute("SELECT * FROM candidates WHERE status='대기' ORDER BY id")]
     for cand in cands:
+        cand["_retro"] = bool(since and cand.get("ts") and cand["ts"] < since)  # 소급(기준 시각 앞 원문) — 전역 정책
         data = json.loads(cand["data"] or "{}")
         paths = json.loads(cand["paths"] or "[]")
         loc = location(con, cand["src_uuid"], cand["src_start"], cand["src_end"])
@@ -460,7 +594,9 @@ def plan_rows(con, c, allowed_ids):
             # 단, 같은 경로(정산끼리)에서 나온 것은 한 메시지 안 여러 결정이므로 묶지 않는다
             dups = con.execute("""SELECT * FROM candidates WHERE id<>? AND src_uuid=? AND kind=? AND status='행됨'
               AND src_start<? AND src_end>?""", (cand["id"], cand["src_uuid"], cand["kind"], cand["src_end"] or 0, cand["src_start"] or 0)).fetchall()
-            dup = next((d for d in dups if set(json.loads(d["paths"] or "[]")) != set(paths)), None)
+            # rec 행은 위치만으로 묶지 않는다(한 메시지의 다른 결정이 사라졌다) — 아래 rec_near 가 유사도로 본다
+            dup = next((d for d in dups if set(json.loads(d["paths"] or "[]")) != set(paths)
+                        and "rec" not in json.loads(d["paths"] or "[]")), None)
             if dup:
                 dp = json.loads(dup["paths"] or "[]")
                 for x in paths:
@@ -479,9 +615,16 @@ def plan_rows(con, c, allowed_ids):
                         dp.append(x)
                 con.execute("UPDATE candidates SET paths=? WHERE id=?", (json.dumps(dp, ensure_ascii=False), near["id"]))
                 _patch_paths(con, near["req_key"], dp)
-                r = con.execute("SELECT display_id FROM records WHERE record_key=?", (near["req_key"],)).fetchone()
-                con.execute("UPDATE candidates SET status='같은 행 있음', note=? WHERE id=?",
-                            ("rec %s" % (r["display_id"] if r else near["id"]), cand["id"]))
+                r = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (near["req_key"],)).fetchone()
+                note = "rec %s" % (r["display_id"] if r else near["id"])
+                # 정산 쪽이 오너 승인이고 원문 대조를 통과하면 rec 행(미확정)을 유효로 — 같은 전이 함수
+                ok_v, _, _ = want_valid(cand, data, cand["kind"])
+                if r and r["status"] == "미확정" and ok_v:
+                    res = make_valid(con, c, r["page_id"], cand["quote"], "오너", evidence(cand), uuid=cand["src_uuid"])
+                    note += " · 유효로 올림" if res["ok"] else " · 유효 못 올림(%s)" % res["why"][:80]
+                    if res["ok"]:
+                        stats["rec 유효로"] = stats.get("rec 유효로", 0) + 1
+                con.execute("UPDATE candidates SET status='같은 행 있음', note=? WHERE id=?", (note, cand["id"]))
                 stats["같은 행 있음"] += 1
                 continue
             source = "즉시" if "rec" in paths else "정산"
@@ -501,9 +644,15 @@ def plan_rows(con, c, allowed_ids):
             src = con.execute("SELECT text FROM messages WHERE uuid=?", (cand["src_uuid"],)).fetchone() if cand["src_uuid"] else None
             st = enqueue(con, c, cand["req_key"], "create", db, ds_of(c, db), props, content, cand["id"], loc, allowed_ids,
                          (src["text"] if src else "") + "\n" + (cand.get("proposal_quote") or ""))
-            if target and st == "기록" and props.get("상태") == "유효":
+            if st == "기록" and props.get("_want_valid"):  # 유효는 make_valid 한 곳으로(원문 대조·결정자·번복 전이)
                 mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (cand["req_key"],)).fetchone()
-                apply_transition(con, cand["kind"], data, mine["page_id"], target, "정산")
+                res = make_valid(con, c, mine["page_id"], cand["quote"], "오너", evidence(cand), uuid=cand["src_uuid"])
+                if res["ok"]:
+                    stats["유효"] = stats.get("유효", 0) + 1
+                else:
+                    rp = {}
+                    review(rp, res["why"])
+                    _append_review(con, mine["page_id"], rp)
             stats[st] = stats.get(st, 0) + 1
             con.execute("UPDATE candidates SET status='행됨' WHERE id=?", (cand["id"],))
     return stats
@@ -570,6 +719,7 @@ def recent_sessions(con, hours=6):
 def owner_messages(con, c, session=None, uuid=None, n=None):
     """오너 메시지 후보 → [(uuid, text, ts, session_id)] 최근 먼저. uuid 를 주면 그 메시지 하나만.
     출처: messages 표 + 세션 jsonl(작업자가 아직 안 모은 방금 메시지) + 프롬프트 훅이 남긴 마지막 프롬프트."""
+    from .collect import is_owner_text
     from .db import meta_get
     n = n or c.get("rec_quote_recent", 30)
     sessions = [session] if session else recent_sessions(con)
@@ -588,7 +738,8 @@ def owner_messages(con, c, session=None, uuid=None, n=None):
         if h:
             try:
                 v = json.loads(h)
-                got.append((None, v.get("text") or "", v.get("ts") or "", sid))
+                if is_owner_text(v.get("text")):  # 옛 훅이 넣은 서브에이전트 보고·작업 알림은 오너 말이 아니다
+                    got.append((None, v.get("text") or "", v.get("ts") or "", sid))
             except ValueError:
                 pass
         got.sort(key=lambda x: x[2] or "", reverse=True)

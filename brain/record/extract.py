@@ -27,7 +27,7 @@ SCHEMA = {
         "items": {"type": "array", "items": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["kind", "msg", "quote", "speaker", "decider", "certainty", "axis", "title", "content"],
+            "required": ["kind", "msg", "quote", "speaker", "decider", "certainty", "axis", "title", "content", "lasting"],
             "properties": {
                 "kind": {"type": "string", "enum": KINDS},
                 "msg": {"type": "string", "description": "항목의 근거가 되는 본문 메시지 번호(m로 시작). c 번호(맥락 전용) 금지"},
@@ -40,6 +40,8 @@ SCHEMA = {
                 "axis": {"type": "string"},
                 "title": {"type": "string"},
                 "content": {"type": "string"},
+                "lasting": {"type": "boolean", "description": "결정이면: 다음 세션·다음 작업에서도 지켜야 하는 규칙·방침·선택이면 true, "
+                            "그 자리 진행 지시·이번 작업 순서·이번 PR 처리·일회성 승인이면 false. 결정 아닌 종류는 false"},
                 "scope": {"type": "string"},
                 "reason": {"type": "string"},
                 "alternatives": {"type": "string"},
@@ -68,7 +70,9 @@ PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없�
 3-1. 결정 = 이후에도 지켜야 할 규칙·방침·선택(나중에 같은 걸 다시 물으면 안 되는 것). 그 자리의 진행 지시·일회성 승인·요청은 결정이 아니다(그 자리에서 끝나는 일이면 할 일도 아니다).
   결정인 예: "날짜는 모두 UTC 로 저장한다" · "오류 응답 형식은 한 가지로 통일한다" · "로그에는 개인 정보를 남기지 않는다" · "설정 파일 이름은 app.toml".
   결정이 아닌 예: "저장하고 검색 화면 작업으로 넘어가" · "지금 파일은 그대로 두고 진행해" · "바뀐 내용 전부 보여줘" · "이어서 해" · "그거 먼저 해봐" · "정리해서 보고해" · "응 그걸로 진행"(승인 대상 제안이 규칙·방침이면 그 제안 내용이 결정이고, 단순 진행이면 아무것도 아님).
-  판단이 서지 않으면: 다음 세션에서도 지켜야 하나? 아니면 결정으로 뽑지 않는다.
+  이번 작업에만 걸린 처리 방식도 결정이 아니다(남은 일이면 할 일): "이 오타는 지금 작업에 같이 넣어" · "남은 화면 두 개는 동시에 진행해" · "시험을 먼저 돌리고 설명서는 그다음에" · "표 정리는 에이전트에 맡기고 너는 문구를 다듬어" · "이번 목록은 세 번에 나눠 처리해".
+  정하지 않고 미룬 것은 결정이 아니라 미결 논의: "색상 이름은 지금 정하지 말고 나중에 고르자".
+  판단이 서지 않으면: 다음 세션에서도 지켜야 하나? 아니면 결정으로 뽑지 않는다. 결정으로 뽑았으면 lasting 에 그 답(true/false)을 적는다 — false 면 유효로 쓰지 않는다.
 4. certainty: 승인 = 오너가 확정·지시(짧은 '해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 허브 제안을 이유를 대며 반박·거절하고 '그건 이렇게 둔다/안 한다'로 정리한 것도 오너 확정이므로 승인) / 소감 = '괜찮을 것 같은데?' 같은 느낌 / 제안 = 허브·서브에이전트의 제안 / 미응답 = 물었는데 답이 없음.
 5. speaker: [오너] 메시지라도 남의 지시를 붙여 넣은 인용이면 '타인 인용'. decider 는 실제로 정한 사람(제안만 했으면 없음).
 6. quote 는 해당 메시지에서 글자 그대로 복사(줄이지 말 것). 승인이면 proposal_msg·proposal_quote 에 승인 대상 제안을 그대로.
@@ -103,6 +107,8 @@ PROMPT_SLIM = """너는 대화에서 '오너가 정한 것·시킨 것·남긴 �
 2. kind: 결정 / 번복(이전 결정을 바꿈, related·content 에 무엇을) / 철회(withdraw_reason) / 할 일(오너가 시킨 일) / 할 일 끝남(아래 열린 할 일이 끝났다고 오너가 말하거나 허브 완료 보고를 오너가 확인 — related 에 TSK 표시 ID. GitHub 닫힘만으로는 아님) / 미결 논의(오너가 낀 논의 중 정하지 못한 것).
 2-1. 결정 = 이후에도 지켜야 할 규칙·방침·선택(나중에 다시 물으면 안 되는 것). 그 자리의 진행 지시·일회성 승인·요청은 결정 아님(그 자리에서 끝나면 할 일도 아님).
   예: "날짜는 모두 UTC 로 저장한다" = 결정 / "저장하고 검색 화면 작업으로 넘어가"·"지금 파일은 그대로 두고 진행해"·"바뀐 내용 전부 보여줘"·"이어서 해" = 결정 아님.
+  이번 작업에만 걸린 처리("이 오타는 지금 작업에 같이 넣어"·"시험 먼저, 설명서는 그다음"·"표 정리는 에이전트에 맡겨"·"세 번에 나눠 처리해"·"동시에 진행해") = 결정 아님(남은 일이면 할 일). "지금 정하지 말고 나중에" = 미결 논의.
+  결정으로 뽑았으면 lasting = 다음 세션에도 지켜야 하나(true/false). false 면 유효로 쓰지 않는다.
 3. certainty: 승인 = 오너 확정·지시('해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 반박하며 '그건 이렇게 둔다/안 한다'로 정리한 것도 승인) / 소감 = 느낌 / 미응답 = 오너가 물었는데 답 없음.
 4. 같은 메시지에 결정이 여럿이면 각각. 개수 상한 없음. 단순 잡담·진행 확인('어디까지 했어')은 뽑지 않는다.
 5. speaker 는 오너(남의 지시를 붙여 넣은 인용이면 '타인 인용'). decider 는 실제로 정한 사람.
@@ -221,12 +227,15 @@ def render(con, seg):
         idmap[k] = dict(u, context=True)
         lines.append("[%s · %s · %s · 맥락 전용] …%s" % (k, LABEL.get(u["role"], u["role"]), u["ts"][:16],
                                                     text_of(u["uuid"])[u["start"]:u["end"]]))
+    from .collect import CONTEXT_ROLES
     for i, u in enumerate(units, 1):
         k = "m%d" % i
-        idmap[k] = dict(u, context=False)
+        ctx_only = u["role"] in CONTEXT_ROLES  # 셸 입출력·압축 요약·시스템 표시 — 오너 말 아님, 항목 귀속 금지
+        idmap[k] = dict(u, context=ctx_only)
         t = text_of(u["uuid"])[u["start"]:u["end"]]
         part = "" if (u["start"] == 0 and u["end"] >= len(text_of(u["uuid"]))) else " · 조각 %d-%d" % (u["start"], u["end"])
-        lines.append("[%s · %s · %s%s] %s" % (k, LABEL.get(u["role"], u["role"]), u["ts"][:16], part, t))
+        lines.append("[%s · %s · %s%s%s] %s" % (k, LABEL.get(u["role"], u["role"]), u["ts"][:16], part,
+                                               " · 맥락 전용(오너 말 아님)" if ctx_only else "", t))
     return "\n\n".join(lines), idmap
 
 
@@ -292,9 +301,10 @@ def related_todos(con, text, k=8):
                      for _, i in rank)
 
 
-def retract_segments(con, seg_ids, reason):
+def retract_segments(con, seg_ids, reason, clear_unresolved=True, meta_del=()):
     """재추출 준비: 구간들이 낸 행을 지우지 않고 거둔다(결정 철회됨 · 할 일 미실행 종결 · 지식 반려, 사유 = reason),
-    후보는 '재추출 철회', 구간은 '대기'(시도 0), 그 세션들의 미해결 맥락은 비운다. 한 트랜잭션. → 건수 dict."""
+    후보는 '재추출 철회', 구간은 '대기'(시도 0), 그 세션들의 미해결 맥락은 비운다(clear_unresolved=False 면 둔다 — 앞 구간을 막
+    처리한 맥락을 이어 쓸 때). meta_del 의 meta 키도 같은 트랜잭션에서 지운다. 한 트랜잭션. → 건수 dict."""
     from . import local
     from .rows import RETRACT_MARK
     st = {"결정": 0, "할 일": 0, "지식": 0, "후보": 0, "구간": 0}
@@ -328,8 +338,10 @@ def retract_segments(con, seg_ids, reason):
                         ("재추출 대기: " + reason, now_iso(), sid_))
             meta_set(con, "seg_gen:%d" % sid_, str(int(meta_get(con, "seg_gen:%d" % sid_) or 0) + 1))
             st["구간"] += 1
-        for s_ in sids:
+        for s_ in (sids if clear_unresolved else ()):
             con.execute("DELETE FROM unresolved WHERE session_id=?", (s_,))
+        for k in meta_del:
+            con.execute("DELETE FROM meta WHERE k=?", (k,))
     return st
 
 

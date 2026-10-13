@@ -41,10 +41,14 @@ def start_context(con, c):
     """작업자 상태 + '항상 읽기' 결정(먼저, 번호·제목만) + 전역 결정(내용 일부). 결정 날짜 최신순, 줄 단위로 자르고 잘린 건수를 적는다."""
     lines = ["[기록 체계 — 시작 주입]"]
     lines += worker_summary(con, c)
+    from .usage import retro_unconfirmed_ids
+    skip = retro_unconfirmed_ids(con)  # 소급에서 나온 미확정은 시작 주입에서 뺀다(recall 보조 결과로만)
     rows = []
     for r in con.execute("""SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')
            AND (axis='전역' OR always_read=1)"""):
         r = dict(r)
+        if r["page_id"] in skip:
+            continue
         p = json.loads(r["props"] or "{}")
         m = re.search(r"(\d+)$", r["display_id"] or "")
         rows.append((r["always_read"] or 0, _dec_date(r, p), int(m.group(1)) if m else 0, r, p))
@@ -61,8 +65,8 @@ def start_context(con, c):
         if rows[i][0]:  # 항상 읽기: 번호와 제목만(80자 상한) — 내용은 recall 로 본다
             ln = "- %s %s" % (r["display_id"], re.sub(r"\s+", " ", r["title"] or "")[:80])
         else:
-            ln = "- %s [%s·%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], d, r["title"],
-                                              re.sub(r"\s+", " ", p.get("내용", ""))[:160])
+            from .rows import shown_body
+            ln = "- %s [%s·%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], d, r["title"], shown_body(r, p, 160))
         left = len(rows) - i - 1
         tail = len("… 외 %d건 — recall 전역 으로 전부 본다" % (left + 1)) + 1
         if used + len(ln) + 1 + (tail if left else 0) > limit:
@@ -136,19 +140,26 @@ def last_assistant(transcript, max_bytes=400_000):
 
 
 def relevant(con, c, prompt):
-    """로컬 원본 표(결정 + 지식 조사·운영법·초안)를 BM25 로. 노션 발행 지식은 노션에서 읽는다."""
+    """로컬 원본 표(결정 + 지식 조사·운영법·초안)를 BM25 로. 노션 발행 지식은 노션에서 읽는다.
+    공통 상태 필터(rows.is_active): 반려 지식·철회됨·대체됨·재추출로 거둔 행은 주입하지 않는다. 일부 대체는 남은 범위를 먼저."""
     from ..search import bm25_rank
     from ..text import tokenize
-    rows = [dict(r) for r in con.execute(
-        "SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체','미확정')")]
+    from .rows import is_active, shown_body
+    from .usage import retro_unconfirmed_ids
+    skip = retro_unconfirmed_ids(con)  # 소급 미확정은 프롬프트 주입에서도 뺀다
+    rows = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision'") if r["page_id"] not in skip]
     know = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='note'")]
     docs, meta = [], []
     for r in rows:
         p = json.loads(r["props"] or "{}")
-        docs.append(tokenize("%s %s %s" % (r["title"], p.get("내용", ""), p.get("적용 범위", ""))))
-        meta.append((r["display_id"], r["status"], r["axis"], r["title"], p.get("내용", ""), "결정"))
+        if not is_active(r, p):
+            continue
+        docs.append(tokenize("%s %s %s %s" % (r["title"], p.get("내용", ""), p.get("적용 범위", ""), p.get("남은 범위", ""))))
+        meta.append((r["display_id"], r["status"], r["axis"], r["title"], shown_body(r, p, 400), "결정"))
     for r in know:
         p = json.loads(r["props"] or "{}")
+        if not is_active(r, p):
+            continue
         body = p.get("근거 상세") or p.get("해결법") or p.get("내용") or ""
         docs.append(tokenize("%s %s %s" % (r["title"], body, p.get("원인", ""))))
         meta.append((r["display_id"], r["status"] or r["kind"], r["axis"], r["title"], body, "지식(%s)" % (r["kind"] or "?")))
@@ -160,10 +171,12 @@ def on_prompt(con, c, inp):
     prompt = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
-    if sid:  # rec 인용 대조용: 세션의 마지막 오너 프롬프트·기록 위치(작업자가 아직 안 모은 방금 메시지)
+    from .collect import OWNER_ORIGINS, is_owner_text
+    owner = is_owner_text(prompt) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
+    if sid and owner:  # rec 인용 대조용: 세션의 마지막 '오너' 프롬프트(서브에이전트 보고·작업 알림·셸 출력은 넣지 않는다)
         con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                     ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": prompt[:4000]}, ensure_ascii=False)))
-    if is_approval(prompt, load_signals(c["approval_signals"]), c["approval_max_chars"]):
+    if owner and is_approval(prompt, load_signals(c["approval_signals"]), c["approval_max_chars"]):
         puuid, ptext = last_assistant(tr) if tr else (None, "")
         con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
           VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], prompt, now_iso()))
@@ -209,11 +222,42 @@ def wake_worker(c):
     return "detached"
 
 
+HOOK_FAIL_FILE = "~/.local/state/brain/hook-fail.txt"  # DB 와 독립된 실패 표식(셸 rec-hook.sh 와 같은 파일)
+
+
+def fail_file(c=None):
+    """설정 키 hook_fail_file → 환경변수 BRAIN_HOOK_FAIL_FILE → 로그와 같은 폴더의 hook-fail.txt(status.py 와 같은 규칙)."""
+    c = c or {}
+    if c.get("hook_fail_file"):
+        return os.path.expanduser(c["hook_fail_file"])
+    if os.environ.get("BRAIN_HOOK_FAIL_FILE"):
+        return os.path.expanduser(os.environ["BRAIN_HOOK_FAIL_FILE"])
+    if c.get("log"):
+        return os.path.join(os.path.dirname(os.path.expanduser(c["log"])), "hook-fail.txt")
+    return os.path.expanduser(HOOK_FAIL_FILE)
+
+
+def mark_fail_file(ev, detail, c=None):
+    """표식 파일에 '시각 이벤트 내용' 한 줄(UTC ISO). 실패해도 조용히."""
+    try:
+        p = fail_file(c)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a", encoding="utf-8") as f:
+            f.write("%s %s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), ev or "?",
+                                    re.sub(r"\s+", " ", str(detail))[:300]))
+    except Exception:
+        pass
+
+
 def record_failure(ev, e, c=None):
     """훅 실패를 로그와 DB(counters.hook_fail·worker_state '훅')에 남긴다 — `brain-rec status`·시작 주입 첫 줄에 보인다.
-    DB 자체가 실패 원인이면 DB 쪽 기록은 건너뛰고 로그만. 어떤 경우에도 예외를 밖으로 내지 않는다."""
+    DB 자체가 실패 원인이면 DB 대신 표식 파일(hook-fail.txt)에 남긴다. 어떤 경우에도 예외를 밖으로 내지 않는다."""
     try:
         c = c or cfg()
+    except Exception as e2:
+        mark_fail_file(ev, "설정 읽기 실패 %r / %r" % (e2, e))
+        return
+    try:
         log(c, "훅 %s 실패: %r" % (ev, e))
         from .db import bump, stage_err
         from . import today
@@ -223,8 +267,8 @@ def record_failure(ev, e, c=None):
             stage_err(con, "훅", ev, "%r" % (e,))
         finally:
             con.close()
-    except Exception:
-        pass
+    except Exception as e2:
+        mark_fail_file(ev, "DB 기록 실패 %r / 원래 %r" % (e2, e), c)
 
 
 def main(argv=None):

@@ -24,7 +24,8 @@ def mk_cfg(tmp):
               "projects_glob": os.path.join(tmp, "projects", "*", "*.jsonl"),
               "allowlist": os.path.join(tmp, "allow.txt"), "allowlist_append": True,
               "approval_signals": os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ops", "approval-signals.txt"),
-              "segment_chars": 400, "overlap_chars": 50, "uncertain_wait_sec": 0})
+              "segment_chars": 400, "overlap_chars": 50, "uncertain_wait_sec": 0,
+              "hook_fail_file": os.path.join(tmp, "hook-fail.txt")})  # 운영 표식 파일에 시험 실패를 쓰지 않게
     c["config_git"] = dict(c["config_git"], dir=os.path.join(tmp, "dotclaude"))
     c["policy"] = {"enabled": False, "path": os.path.join(tmp, "POLICY.md")}  # 실제 POLICY.md·노션을 건드리지 않게
     c["blog"] = {"enabled": False, "globs": []}
@@ -286,7 +287,8 @@ class TRows(Base):
 
     def test_state_mapping(self):
         db, p = rows.build_props(self.c, self.cand(), {"title": "t", "content": "c"}, ["정산"])
-        self.assertEqual((db, p["상태"], p.get("검토")), ("decision", "유효", None))
+        # 행은 미확정으로 만들고 유효는 make_valid(원문 대조) 한 곳으로 — 오너 승인은 '유효 시도' 표시만
+        self.assertEqual((db, p["상태"], p.get("검토"), p.get("_want_valid")), ("decision", "미확정", None, True))
         for kw in ({"certainty": "소감"}, {"certainty": "제안", "speaker": "허브", "decider": "없음"},
                    {"speaker": "타인 인용"}, {"kind": "미결 논의"}, {"decider": "허브"}):
             db, p = rows.build_props(self.c, self.cand(**kw), {"title": "t", "content": "c"}, ["정산"])
@@ -310,6 +312,8 @@ class TRows(Base):
                                                              c.get("proposal_uuid"), ""))
 
     def test_reversal_targets_and_dup_merge(self):
+        # 유효(→ 옛 행 전이)는 인용이 오너 원문 메시지에 있을 때만 — 원문 메시지를 넣어 둔다
+        self.con.execute("INSERT INTO messages(uuid,file,line,session_id,ts,role,text) VALUES('u1','f',0,'S1','2026-10-12T01:00:00Z','user','해')")
         mkdec(self.con, "DEC-12", {"제목": "첨부 파일 상한 10M", "상태": "유효", "축": "ACME", "내용": "상한 10M"})
         self._insert(req_key="k1", kind="번복", data={"title": "파일 상한 없음 유지", "content": "없음 유지", "related": "D-12"})
         self._insert(req_key="k2", kind="결정", src_uuid="u2", data={"title": "x", "content": "y"})
@@ -485,7 +489,8 @@ class THooks(Base):
         self.assertIn("작업자", s)
         env = dict(os.environ, BRAIN_REC_CONFIG=os.path.join(self.tmp, "bad.json"))
         with open(env["BRAIN_REC_CONFIG"], "w") as f:
-            json.dump({"db": "/nonexistent-dir/x/y.db", "log": os.path.join(self.tmp, "hook.log")}, f)  # 운영 로그에 가짜 실패를 쓰지 않게
+            json.dump({"db": "/nonexistent-dir/x/y.db", "log": os.path.join(self.tmp, "hook.log"),
+                       "hook_fail_file": os.path.join(self.tmp, "hook-fail.txt")}, f)  # 운영 로그·표식 파일에 가짜 실패를 쓰지 않게
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for ev in ("session-start", "prompt", "ask-answer", "config-change"):
             p = subprocess.run([sys.executable, "-m", "brain.record.hooks", ev], input="{broken", capture_output=True,
@@ -662,8 +667,8 @@ class TRecCli(Base):
         r = self.con.execute("SELECT axis, props, record_key FROM records WHERE title='sx'").fetchone()
         p = json.loads(r["props"])
         self.assertEqual((r["axis"], p["축"]), ("backend", "backend"))
-        self.assertNotIn("축 판정 안 됨", p["검토 사유"])  # 다른 사유(확정 아님)는 남는다
-        self.assertIn("확정 아님", p["검토 사유"])
+        self.assertNotIn("축 판정 안 됨", p["검토 사유"])  # 다른 사유(오너 인용 없음 — make_valid)는 남는다
+        self.assertIn("오너 인용 없음", p["검토 사유"])
         self.assertEqual(self.con.execute("SELECT kind FROM changelog ORDER BY id DESC LIMIT 1").fetchone()[0], "로컬 행 축 변경(set-axis)")
 
     def test_confirm(self):
@@ -671,13 +676,16 @@ class TRecCli(Base):
         import argparse
         self.rec(title="e")
         did = self.con.execute("SELECT page_id FROM records WHERE title='e'").fetchone()[0]
-        with mock.patch("sys.stdout"):
-            self.assertEqual(m.cmd_confirm(argparse.Namespace(id=did), self.c), 0)
-            self.assertEqual(m.cmd_confirm(argparse.Namespace(id=did), self.c), 1)  # 이미 유효
+        ns = dict(id=did, quote="", decider="오너", evidence="", session="", message_uuid="")
+        with mock.patch("sys.stdout"):  # 오너 확정은 인용 필수, 아니면 결정자 허브 + 근거
+            self.assertEqual(m.cmd_confirm(argparse.Namespace(**ns), self.c), 1)
+            ns.update(decider="허브", evidence="허브 확인: 문서 기준")
+            self.assertEqual(m.cmd_confirm(argparse.Namespace(**ns), self.c), 0)
+            self.assertEqual(m.cmd_confirm(argparse.Namespace(**ns), self.c), 1)  # 이미 유효
         p = rp(self.con, self.con.execute("SELECT record_key FROM records WHERE title='e'").fetchone()[0])
-        self.assertEqual(p["상태"], "유효")
+        self.assertEqual((p["상태"], p["결정자"]), ("유효", ["허브"]))
         self.assertEqual(self.status_of("e"), "유효")
-        self.assertEqual(self.con.execute("SELECT kind FROM changelog ORDER BY id DESC LIMIT 1").fetchone()[0], "로컬 행 확정(confirm)")
+        self.assertEqual(self.con.execute("SELECT kind FROM changelog ORDER BY id DESC LIMIT 1").fetchone()[0], "로컬 행 유효(결정자 허브)")
 
 
 class TFlags(unittest.TestCase):
