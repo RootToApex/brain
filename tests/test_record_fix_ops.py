@@ -143,6 +143,22 @@ class TWeekWindow(Base):
         u = usage.week_usage(self.con, self.c)
         self.assertEqual((u["live"]["calls"], u["other"]["calls"], u["other"]["estimate"]), (1, 2, 0.0))
 
+    def test_failed_live_retro_count_in_their_share(self):
+        for k in ("live-실패", "retro-실패", "retro-실패", "probe", "probe-실패"):
+            usage.log_call(self.con, k, hot_rate(0.2))
+        u = usage.week_usage(self.con, self.c)
+        self.assertEqual((u["live"]["calls"], u["retro"]["calls"], u["other"]["calls"]), (1, 2, 2))
+
+    def test_retro_gate_passes_logged_probe(self):
+        night = time.mktime(time.strptime("2026-10-13 03:00", "%Y-%m-%d %H:%M"))
+        c = dict(self.c, budget={"enabled": False}, retro_run={"weekly_cap_pct": 10})
+        sentinel = object()
+        with mock.patch.object(claude, "logged_probe", return_value=sentinel) as lp, \
+                mock.patch.object(usage, "gate", return_value=(True, "ok")) as g:
+            usage.retro_gate(self.con, c, now=night)
+        lp.assert_called_once_with(c)
+        self.assertIs(g.call_args.kwargs["probe_fn"], sentinel)
+
 
 class TFailures(Base):
     """실패가 상태·카운터에 남고 status 첫 줄에 보인다."""

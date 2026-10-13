@@ -334,7 +334,8 @@ def week_usage(con, c, now=None):
     out = {k: {"calls": 0, "measured": 0.0, "estimate": 0.0} for k in ("live", "retro", "other")}
     prev = None
     for r in rows:
-        k = r["kind"] if r["kind"] in out else ("other" if r["kind"] else "live")
+        kind = (r["kind"] or "live").removesuffix("-실패")  # 실패한 live·retro 호출도 그 몫(소급 상한)에 센다. probe-실패는 other
+        k = kind if kind in out else "other"
         out[k]["calls"] += 1
         if prev is not None and r["w_util"] is not None and prev["w_util"] is not None and r["w_util"] > prev["w_util"]:
             out[k]["measured"] += 100 * (r["w_util"] - prev["w_util"])
@@ -359,4 +360,5 @@ def retro_gate(con, c, now=None):
     u = week_usage(con, c, now)["retro"]
     if u["used"] >= r["weekly_cap_pct"]:
         return False, "이번 주 소급 몫 %.1f%%p ≥ 상한 %.0f%%p" % (u["used"], r["weekly_cap_pct"])
-    return gate(dict(c, retro=False), now)
+    from .claude import logged_probe  # 순환 import 피하려 지연 import
+    return gate(dict(c, retro=False), now, probe_fn=logged_probe(c))
