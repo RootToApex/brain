@@ -85,22 +85,32 @@ def _hit_record(q, rs):
 
 def conv_mode(m, query, k, corpus, days=30):
     """시험 방식 하나로 대화 검색. rg·bm25·vec·hybrid · rerank(haiku 상위 20) · mq(질문 넓히기) ·
-    ce(혼합 상위 40 교차 재정렬, 앞 순위와 섞음) · mqce(넓히기 + 교차 = 대화 검색 기본값)."""
+    ce(혼합 상위 40 교차 재정렬, 앞 순위와 섞음) · mqce(넓히기 + 교차, `--ce`). 기본 검색 = mq(넓히기만)."""
     if m == "rg":
         return conv.rg_search(query, k, days=days)
     if m == "rerank":
-        return conv.rerank(query, conv.search(query, 20, mode="hybrid", corpus=corpus))[:k]
+        return conv.rerank(query, conv.search(query, 20, mode="hybrid", corpus=corpus, fresh=False))[:k]
     if m == "mq":
-        return conv.deep_search(query, k, corpus=corpus, ce=False)
+        return conv.deep_search(query, k, corpus=corpus, ce=False, fresh=False)
     if m == "ce":
-        return conv.deep_search(query, k, corpus=corpus, expand_q=False)
+        return conv.deep_search(query, k, corpus=corpus, expand_q=False, ce=True, keep_server=True, fresh=False)
     if m == "mqce":
-        return conv.deep_search(query, k, corpus=corpus)
-    return conv.search(query, k, mode=m, corpus=corpus)
+        return conv.deep_search(query, k, corpus=corpus, ce=True, keep_server=True, fresh=False)
+    return conv.search(query, k, mode=m, corpus=corpus, fresh=False)
 
 
-def run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=None, all_corpus=None, log=print,
-        qpath=None, tag=""):
+def run(*a, **kw):
+    """시험 실행. 교차 재정렬(ce·mqce) 방식을 쓴 시험은 끝나면 띄운 서버를 내린다."""
+    modes = kw.get("modes") or (a[2] if len(a) > 2 else ())
+    try:
+        return _run(*a, **kw)
+    finally:
+        if any(m in ("ce", "mqce") for m in modes):
+            conv.ce_server_stop()
+
+
+def _run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=None, all_corpus=None, log=print,
+         qpath=None, tag=""):
     qs = load_questions(qpath or QPATH)
     t0 = time.time()
     corpus = corpus or conv.Corpus()

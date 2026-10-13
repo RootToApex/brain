@@ -206,6 +206,24 @@ def wake_worker(c):
     return "detached"
 
 
+def record_failure(ev, e, c=None):
+    """훅 실패를 로그와 DB(counters.hook_fail·worker_state '훅')에 남긴다 — `brain-rec status`·시작 주입 첫 줄에 보인다.
+    DB 자체가 실패 원인이면 DB 쪽 기록은 건너뛰고 로그만. 어떤 경우에도 예외를 밖으로 내지 않는다."""
+    try:
+        c = c or cfg()
+        log(c, "훅 %s 실패: %r" % (ev, e))
+        from .db import bump, stage_err
+        from . import today
+        con = connect(c["db"])
+        try:
+            bump(con, today(), "hook_fail")
+            stage_err(con, "훅", ev, "%r" % (e,))
+        finally:
+            con.close()
+    except Exception:
+        pass
+
+
 def main(argv=None):
     argv = argv if argv is not None else sys.argv[1:]
     ev = argv[0] if argv else ""
@@ -229,10 +247,7 @@ def main(argv=None):
         elif ev == "config-change":
             on_config_change(con, c, inp)
     except Exception as e:  # 세션을 막지 않는다
-        try:
-            log(cfg(), "훅 %s 실패: %r" % (ev, e))
-        except Exception:
-            pass
+        record_failure(ev, e)
     return 0
 
 

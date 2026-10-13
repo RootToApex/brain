@@ -6,7 +6,7 @@ import time
 from . import parse_ts, today
 from .db import counter
 
-STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "백업", "지식 발행", "POLICY 사본"]
+STAGES = ["작업자", "수집", "추출", "행", "전송", "결과 미확인", "GitHub", "설정 git", "백업", "지식 발행", "POLICY 사본", "대화 색인"]
 
 
 def _age_days(d):
@@ -16,11 +16,27 @@ def _age_days(d):
         return None
 
 
+def failure_lines(con, days=7):
+    """훅 실패·대화 색인 실패(로그에만 남던 것). 없으면 []. 시작 주입의 작업자 요약 맨 위에 나온다."""
+    since = (datetime.date.today() - datetime.timedelta(days=days)).isoformat()
+    parts = []
+    for key, name, stage in (("hook_fail", "훅 실패", "훅"), ("conv_index_fail", "대화 색인 실패", "대화 색인")):
+        rows = con.execute("SELECT day, n FROM counters WHERE key=? AND day>=? ORDER BY day", (key, since)).fetchall()
+        if not rows:
+            continue
+        r = con.execute("SELECT last_err, err_kind, detail FROM worker_state WHERE stage=?", (stage,)).fetchone()
+        last = ""
+        if r and r["last_err"]:
+            last = " · 마지막 %s(%s) %s" % (r["last_err"][5:16].replace("T", " "), r["err_kind"] or "-", (r["detail"] or "")[:60])
+        parts.append("%s 오늘 %d · %d일간 %d%s" % (name, counter(con, today(), key), days, sum(x["n"] for x in rows), last))
+    return ["⚠ 실패 기록: " + " | ".join(parts)] if parts else []
+
+
 def summary_lines(con, c, short=False):
-    L = []
+    L = failure_lines(con)
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
-        return ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c)
+        return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c)
     parts = []
     for s in STAGES:
         r = st.get(s)

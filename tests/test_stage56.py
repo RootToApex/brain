@@ -438,6 +438,7 @@ class TWorker56(Base):
     def setUp(self):
         super().setUp()
         self.c["since"] = "2026-10-01T00:00:00Z"
+        self.c["night_hours"] = [0, 24]  # 시각과 무관하게 야간 일을 돌려 본다(시간대 조건은 test_record_fix_ops)
 
     def test_night_runs_github_backup_conv_without_notion_sync(self):
         with mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
@@ -515,11 +516,18 @@ class TBudget(Base):
             self.assertFalse(usage.gate(c)[0])
         with mock.patch.object(usage, "current", return_value={"f_pct": 20, "w_pct": 30, "src": "x"}):
             self.assertTrue(usage.gate(c)[0])
-        with mock.patch.object(usage, "current", return_value=None):
-            self.assertTrue(usage.gate(c)[0])  # 모르면 진행(설정으로 직접 조회 가능)
+        with mock.patch.object(usage, "current", return_value=None), mock.patch.object(usage, "probe", return_value=None):
+            self.assertFalse(usage.gate(c)[0])  # 모르면 막는다(값이 낡으면 probe, 그것도 안 되면 쉼)
+            self.assertTrue(usage.gate(dict(c, budget=dict(c["budget"], probe_stale=False)))[0])  # 설정으로 옛 동작
+        with mock.patch.object(usage, "current", return_value=None), \
+                mock.patch.object(usage, "probe", return_value={"f_pct": 10, "w_pct": 20, "src": "직접 조회", "saved_at": 1}):
+            self.assertTrue(usage.gate(c)[0])  # 낡았으면 probe 로 갱신해서 판단
+        with mock.patch.object(usage, "current", return_value=None), \
+                mock.patch.object(usage, "probe", return_value={"f_pct": 10, "w_pct": 90, "src": "직접 조회", "saved_at": 1}):
+            self.assertFalse(usage.gate(c)[0])
         noon = time.mktime(time.strptime("2026-10-12 12:00", "%Y-%m-%d %H:%M"))
         night = time.mktime(time.strptime("2026-10-13 03:00", "%Y-%m-%d %H:%M"))
-        with mock.patch.object(usage, "current", return_value=None):
+        with mock.patch.object(usage, "current", return_value={"f_pct": 20, "w_pct": 30, "src": "x"}):
             self.assertFalse(usage.gate(dict(c, retro=True), now=noon)[0])
             self.assertTrue(usage.gate(dict(c, retro=True), now=night)[0])
 
@@ -559,7 +567,7 @@ class TBudget(Base):
 
 class TRetro(Base):
     def rate(self, w, f=0.1):
-        return {"unifiedWindows": {"seven_day": {"utilization": w, "resetsAt": 999}, "five_hour": {"utilization": f}}}
+        return {"unifiedWindows": {"seven_day": {"utilization": w, "resetsAt": int(time.time()) + 86400}, "five_hour": {"utilization": f}}}
 
     def test_week_usage_and_cap(self):
         from brain.record import usage

@@ -485,7 +485,7 @@ class THooks(Base):
         self.assertIn("작업자", s)
         env = dict(os.environ, BRAIN_REC_CONFIG=os.path.join(self.tmp, "bad.json"))
         with open(env["BRAIN_REC_CONFIG"], "w") as f:
-            json.dump({"db": "/nonexistent-dir/x/y.db"}, f)
+            json.dump({"db": "/nonexistent-dir/x/y.db", "log": os.path.join(self.tmp, "hook.log")}, f)  # 운영 로그에 가짜 실패를 쓰지 않게
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         for ev in ("session-start", "prompt", "ask-answer", "config-change"):
             p = subprocess.run([sys.executable, "-m", "brain.record.hooks", ev], input="{broken", capture_output=True,

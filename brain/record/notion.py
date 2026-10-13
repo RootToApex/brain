@@ -30,7 +30,8 @@ def relay(c, tool, args, paginate=False, cost_box=None):
         try:
             r = run_notion(tool, args, model, c["claude_timeout_sec"], paginate=paginate)
         except ClaudeError as e:  # 시간 초과 등: 보냈는지 모름
-            raise NotionError("노션 호출 실패", str(e), uncertain=(tool in (T_CREATE, T_UPDATE)))
+            # 사용량 예산에 막힌 건 보내기 전이라 '결과 미확인'이 아니다
+            raise NotionError("노션 호출 실패", str(e), uncertain=(tool in (T_CREATE, T_UPDATE) and e.kind != "사용량 예산"))
         if cost_box is not None:
             cost_box.append(r["cost"])
         calls = [x for x in r["calls"] if x["name"] == tool]

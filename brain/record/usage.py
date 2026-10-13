@@ -18,7 +18,7 @@ from .claude import CWD, NO_HOOKS, _stream, child_env
 LAST = os.path.expanduser("~/.local/state/brain/usage-last.json")
 STATUSLINE = os.path.expanduser("~/.claude/statusline/usage-cache.json")
 DEFAULT = {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "max_age_min": 30, "retro_hours": [1, 7],
-           "probe_when_stale": False}
+           "probe_stale": True}
 
 
 def bcfg(c):
@@ -73,8 +73,25 @@ def probe(model="haiku", timeout=60):
             "src": "직접 조회", "saved_at": int(time.time())}
 
 
-def gate(c, now=None):
-    """이번 회차에 추출해도 되나. → (허용, 사유). 값을 모르면 허용(설정으로 probe 가능)."""
+def fresh_usage(b, now=None, probe_fn=None):
+    """최근 값이 있으면 그것, 낡았으면 작은 probe(haiku)로 갱신. → (dict 또는 None, 출처 설명).
+    probe 가 막혀 있으면(probe_stale=false) 낡은 값만 보고 None."""
+    now = now or time.time()
+    u = current(b["max_age_min"], now)
+    if u is not None:
+        return u, ""
+    if not b.get("probe_stale", True):
+        return None, "최근 값 없음"
+    p = (probe_fn or probe)()
+    if p:
+        p["age_min"] = 0
+        return p, "직접 조회"
+    return None, "직접 조회 실패"
+
+
+def gate(c, now=None, probe_fn=None):
+    """이번 회차(또는 이번 호출)에 모델을 불러도 되나. → (허용, 사유). 값이 낡았으면 probe 로 갱신하고,
+    그래도 모르면 막는다('모름 → 진행'이 관문 우회였다). 설정 budget.probe_stale=false 일 때만 모르면 진행."""
     b = bcfg(c)
     if not b["enabled"]:
         return True, "예산 꺼짐"
@@ -84,16 +101,52 @@ def gate(c, now=None):
         h = time.localtime(now).tm_hour
         if not (lo <= h < hi):
             return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
-    u = current(b["max_age_min"], now)
-    if u is None and b["probe_when_stale"]:
-        u = probe()
+    u, note = fresh_usage(b, now, probe_fn)
     if u is None:
-        return True, "사용량 모름(최근 값 없음) — 진행"
+        if not b.get("probe_stale", True):
+            return True, "사용량 모름(최근 값 없음) — 진행(probe 꺼짐)"
+        return False, "사용량 확인 실패(%s) — 이번엔 쉼" % note
     if u["f_pct"] >= b["five_hour_max"]:
         return False, "5시간 창 %d%% ≥ %d%% (%s)" % (u["f_pct"], b["five_hour_max"], u["src"])
     if u.get("w_pct") is not None and u["w_pct"] >= b["weekly_max"]:
         return False, "주간 %d%% ≥ %d%% (%s)" % (u["w_pct"], b["weekly_max"], u["src"])
     return True, "5시간 %d%% · 주간 %s%% (%s)" % (u["f_pct"], u.get("w_pct"), u["src"])
+
+
+def rate_over(c, rate):
+    """호출이 돌려준 rate_limit_info 가 5시간·주간 한도를 넘었나(진행 중 확인). → 사유 또는 None."""
+    b = bcfg(c)
+    if not b["enabled"] or not rate:
+        return None
+    w = rate.get("unifiedWindows") or {}
+    f = (w.get("five_hour") or {}).get("utilization")
+    s = (w.get("seven_day") or {}).get("utilization")
+    if f is not None and 100 * f >= b["five_hour_max"]:
+        return "5시간 창 %d%% 도달" % round(100 * f)
+    if s is not None and 100 * s >= b["weekly_max"]:
+        return "주간 %d%% 도달(상한 %d%%)" % (round(100 * s), b["weekly_max"])
+    return None
+
+
+def guard_call(c, kind):
+    """모델을 부르기 직전 관문(claude.py 의 모든 호출이 지난다). 막히면 ClaudeError('사용량 예산')."""
+    from .claude import ClaudeError
+    ok, why = gate(c)
+    if not ok:
+        raise ClaudeError("사용량 예산", why)
+
+
+def record_call(c, kind, rate=None, seg_id=None, ok=True):
+    """호출 한 번을 usage_log 에 남긴다(실패한 호출도). 기록이 안 돼도 호출을 막지 않는다."""
+    try:
+        from .db import connect
+        con = connect(c["db"])
+        try:
+            log_call(con, kind if ok else kind + "-실패", rate, seg_id)
+        finally:
+            con.close()
+    except Exception:
+        pass
 
 
 def measure(db, n, model=None, mode=None, out=None):
@@ -182,25 +235,34 @@ def log_call(con, kind, rate, seg_id=None):
 
 
 def week_usage(con, c, now=None):
-    """이번 주간 창(seven_day resetsAt 같은 것)의 몫별 사용량. 측정 = 호출 사이 주간 util 증가분을 그 호출 몫으로(1%p 단위라 거칠다),
-    추정 = 호출 구간 수 × 구간당 주간 %p(기본 0.06). 쓰는 값 = 둘 중 큰 것. → {kind: {...}}"""
+    """이번 주간 창의 몫별 사용량. 창 = 현재 시각 기준(seven_day resetsAt 이 아직 안 지난 값). 마지막 기록의 창이 이미 지났으면
+    새 주라 모두 0 부터다(마지막 기록의 창으로 정하면 새 주에도 지난주 몫이 풀리지 않았다).
+    측정 = 호출 사이 주간 util 증가분을 그 호출 몫으로(1%p 단위라 거칠다), 추정 = 호출 수 × 구간당 주간 %p(기본 0.06,
+    라이브·소급만 — probe·검토 등 그 밖의 호출은 측정분만). 쓰는 값 = 둘 중 큰 것. → {kind: {...}}"""
+    now = now or time.time()
     rows = [dict(r) for r in con.execute("SELECT * FROM usage_log ORDER BY id")]
-    rst = next((r["w_rst"] for r in reversed(rows) if r["w_rst"]), None)
+    futures = [r["w_rst"] for r in rows if r["w_rst"] and r["w_rst"] > now]
+    known = [r for r in rows if r["w_rst"]]
+    if futures:
+        rst = max(futures)
+        rows = [r for r in rows if r["w_rst"] == rst]
+    elif known:
+        rst = None
+        rows = []  # 기록된 창이 전부 지났다 = 새 주, 아직 호출 없음
+    else:
+        rst = None  # 주간 창 정보가 아예 없는 기록만 — 예전 방식으로 전부 센다
     per = rcfg(c)["per_segment_w_pct"]
-    out = {k: {"calls": 0, "measured": 0.0, "estimate": 0.0} for k in ("live", "retro")}
+    out = {k: {"calls": 0, "measured": 0.0, "estimate": 0.0} for k in ("live", "retro", "other")}
     prev = None
     for r in rows:
-        if rst and r["w_rst"] != rst:
-            prev = None
-            continue
-        k = r["kind"] if r["kind"] in out else "live"
+        k = r["kind"] if r["kind"] in out else ("other" if r["kind"] else "live")
         out[k]["calls"] += 1
         if prev is not None and r["w_util"] is not None and prev["w_util"] is not None and r["w_util"] > prev["w_util"]:
             out[k]["measured"] += 100 * (r["w_util"] - prev["w_util"])
         if r["w_util"] is not None:
             prev = r
     for k, v in out.items():
-        v["estimate"] = round(v["calls"] * per, 2)
+        v["estimate"] = round(v["calls"] * per, 2) if k != "other" else 0.0
         v["measured"] = round(v["measured"], 2)
         v["used"] = max(v["measured"], v["estimate"])
     out["window_reset"] = rst
@@ -215,7 +277,7 @@ def retro_gate(con, c, now=None):
     h = time.localtime(now).tm_hour
     if not (lo <= h < hi):
         return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
-    u = week_usage(con, c)["retro"]
+    u = week_usage(con, c, now)["retro"]
     if u["used"] >= r["weekly_cap_pct"]:
         return False, "이번 주 소급 몫 %.1f%%p ≥ 상한 %.0f%%p" % (u["used"], r["weekly_cap_pct"])
     return gate(dict(c, retro=False), now)

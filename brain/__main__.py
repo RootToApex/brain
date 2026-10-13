@@ -16,9 +16,9 @@ def main(argv=None):
     s.add_argument("--axis", help="축 거르기(기록 = 로컬 결정·할 일·지식 원본만)")
     s.add_argument("--source", choices=["docs", "conv"], default="docs", help="conv = 대화 원문(메시지 단위)")
     s.add_argument("--rerank", action="store_true", help="conv: 상위 20 을 haiku 로 재정렬(질문당 모델 1회)")
-    s.add_argument("--plain", action="store_true", help="conv: 질문 넓히기·교차 재정렬 없이 --mode 그대로(주입 훅·시험용)")
+    s.add_argument("--plain", action="store_true", help="conv: 질문 넓히기 없이 --mode 그대로(주입 훅·시험용)")
     s.add_argument("--no-expand", action="store_true", help="conv: 질문 넓히기(haiku, 질문당 1회·캐시) 끔")
-    s.add_argument("--no-ce", action="store_true", help="conv: 로컬 교차 재정렬(bge-reranker-v2-m3) 끔")
+    s.add_argument("--ce", action="store_true", help="conv: 로컬 교차 재정렬(bge-reranker-v2-m3)도 쓴다 — 서버를 띄웠다 검색 뒤 내림(기본 꺼짐)")
     sp.add_parser("embed", help="청크 임베딩 증분 갱신 (data/vectors.f32)")
     rsv = sp.add_parser("reranker", help="로컬 교차 재정렬 서버(llama-server, bge-reranker-v2-m3) start|stop|status")
     rsv.add_argument("action", choices=["start", "stop", "status"])
@@ -64,8 +64,8 @@ def main(argv=None):
                 rs = conv.rerank(args.query, conv.search(args.query, max(args.k, 20), mode=args.mode))[:args.k]
             elif args.plain or args.mode != "hybrid":
                 rs = conv.search(args.query, args.k, mode=args.mode)
-            else:  # 기본: 질문 넓히기 → 혼합 검색 RRF → 상위 40 교차 재정렬
-                rs = conv.deep_search(args.query, args.k, expand_q=not args.no_expand, ce=not args.no_ce)
+            else:  # 기본: 질문 넓히기 → 혼합 검색 RRF. --ce 를 줄 때만 상위 40 교차 재정렬(서버는 검색 뒤 내림)
+                rs = conv.deep_search(args.query, args.k, expand_q=not args.no_expand, ce=args.ce)
             for r in rs:
                 print(conv.fmt(r))
         else:

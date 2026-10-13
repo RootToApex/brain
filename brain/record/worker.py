@@ -10,7 +10,7 @@ import time
 
 from . import cfg, log, now_iso, parse_ts, today
 from .claude import ClaudeError
-from .db import connect, counter, meta_get, meta_set, stage_err, stage_ok, tx
+from .db import bump, connect, counter, meta_get, meta_set, stage_err, stage_ok, tx
 
 
 class Locked(Exception):
@@ -33,6 +33,26 @@ def acquire(c):
 def _due(con, key, hours):
     t = parse_ts(meta_get(con, key))
     return (not t) or (time.time() - t.timestamp() > hours * 3600)
+
+
+NIGHT_HOURS = [1, 6]  # 야간 일(대화 색인·임베딩·백업·GitHub·지식 발행)을 하는 시간대(로컬 시). c["night_hours"] 로 바꾼다
+
+
+def in_night(c, now=None):
+    """지금이 야간 시간대인가. 밤을 놓치면(맥이 자고 있었다 등) 24시간 조건이 계속 '됨'이라 다음 밤 시간대에 돈다."""
+    lo, hi = c.get("night_hours") or NIGHT_HOURS
+    h = time.localtime(now or time.time()).tm_hour
+    return (lo <= h < hi) if lo <= hi else (h >= lo or h < hi)
+
+
+def order_segments(segs):
+    """추출 순서: 라이브 먼저, 소급 나중 — 단 같은 세션 안은 구간 id 순서(since 경계에 걸친 세션의 순서가 뒤집히지 않게).
+    세션 단위 묶음: 세션에 소급 구간이 하나라도 있으면 그 세션 전체가 소급 쪽 묶음에 든다."""
+    retro_sess = {s["session_id"] for s in segs if s["_retro"]}
+    first = {}
+    for s in segs:
+        first[s["session_id"]] = min(first.get(s["session_id"], s["id"]), s["id"])
+    return sorted(segs, key=lambda x: (x["session_id"] in retro_sess, first[x["session_id"]], x["id"]))
 
 
 def _brief(st):
@@ -97,7 +117,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                            "(SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄'))").fetchone()[0]
         # 야간 일(하루 1회): GitHub 사본(로컬 할 일) · 지식 발행 · 백업 보관본 · 대화 색인. 결정·할 일은 로컬 원본이라 노션 동기화 없음
         from . import policy
-        night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"])
+        night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"]) and in_night(c)
+        night_conv = (not no_sync) and _due(con, "last_conv_sync", c["sync_every_hours"]) and in_night(c)
         try:
             if no_sync:
                 raise OSError("끔")
@@ -116,7 +137,14 @@ def run(c=None, no_sync=False, extract=True, send=True):
         # 추출
         if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
             from .usage import bcfg, gate
-            okb, why = gate(c)
+            work = 0  # 라이브 구간만 센다 — 소급 구간은 아래에서 retro_gate(밤 시간대 확인 뒤 gate)가 따로 본다
+            for r in con.execute("SELECT units FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<?",
+                                 (c["max_attempts"],)):
+                u0 = (json.loads(r["units"] or "[]") or [{}])[0]
+                if not (u0.get("ts") and u0["ts"] < since):
+                    work += 1
+            # 할 라이브 구간이 없으면 관문(낡은 값이면 probe 호출)도 건너뛴다 — 새 구간 없으면 모델 호출 0
+            okb, why = gate(c) if work else (True, "추출할 구간 없음 — 관문 생략")
             res["budget"] = why
             if not okb:
                 extract = False
@@ -127,13 +155,13 @@ def run(c=None, no_sync=False, extract=True, send=True):
             from .usage import bcfg
             cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
             ok = fail = 0
-            from .usage import log_call, rcfg, retro_gate
+            from .usage import log_call, rate_over, rcfg, retro_gate
             segs = [dict(r) for r in con.execute(
                 "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
             for seg in segs:
                 u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
                 seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
-            segs.sort(key=lambda x: (x["_retro"], x["id"]))  # 라이브 먼저
+            segs = order_segments(segs)  # 라이브 먼저, 같은 세션 안은 구간 id 순서
             retro_skipped = 0
             for seg in segs:
                 if time.time() > stop_at:
@@ -161,14 +189,17 @@ def run(c=None, no_sync=False, extract=True, send=True):
                     cost_box.append(meta["cost"])
                     if meta.get("calls", 1):
                         log_call(con, "retro" if seg["_retro"] else "live", meta.get("rate"), seg["id"])
-                    w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
-                    if bcfg(c)["enabled"] and w.get("utilization") is not None and \
-                            100 * w["utilization"] >= bcfg(c)["five_hour_max"]:
-                        res["backlog"] = "사용량 예산: 5시간 창 %d%% 도달 — 남은 구간은 다음 회차" % round(100 * w["utilization"])
+                    over = rate_over(c, meta.get("rate"))  # 진행 중에도 5시간 창·주간 한도 확인
+                    if over:
+                        res["backlog"] = "사용량 예산: %s — 남은 구간은 다음 회차" % over
                         break
                 except (ClaudeError, ValueError, KeyError, TypeError) as e:
-                    fail += 1
                     kind = getattr(e, "kind", "파싱 실패")
+                    if kind == "사용량 예산":  # 관문에 막힌 것 — 구간 실패가 아니다(시도 횟수도 안 씀)
+                        res["backlog"] = "사용량 예산: %s" % str(e)[:120]
+                        stage_err(con, "추출", kind, str(e)[:200])
+                        break
+                    fail += 1
                     with tx(con):
                         con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
                                     ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
@@ -231,6 +262,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 stage_ok(con, "백업", "%s 행 %s · 남김 %d" % (d[-10:], man["counts"], len(kept)))
             except Exception as e:
                 stage_err(con, "백업", "백업", e)
+            meta_set(con, "last_sync", now_iso())
+        if night_conv:  # 대화 색인·임베딩 — 실패하면 last_conv_sync 를 안 올려 다음 회차에 다시(실패는 상태·카운터에 남김)
             try:
                 from .. import conv
                 m = conv.build(days=c.get("conv_days"))
@@ -238,9 +271,13 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 if c.get("conv_embed", True):  # 새 조각만 임베딩(해시 같으면 재사용)
                     e = conv.embed_sync()
                     res["conv_index"].update({"embed_new": e["new"], "embed_sec": round(e["sec"])})
+                meta_set(con, "last_conv_sync", now_iso())
+                stage_ok(con, "대화 색인", "조각 %s" % m["pieces"])
             except Exception as e:
                 log(c, "대화 색인 실패 %s" % e)
-            meta_set(con, "last_sync", now_iso())
+                stage_err(con, "대화 색인", "색인", "%r" % (e,))
+                bump(con, today(), "conv_index_fail")
+                res["conv_index_error"] = str(e)[:200]
         # 로컬 md 사본(POLICY·블로그 글·보고서): 원본 해시가 바뀐 것만, 사용량 예산 안에서
         if send and pol:
             try:

@@ -110,8 +110,40 @@ def _stream(stdout):
     return final, rate
 
 
-def run_extract(prompt, schema, model, timeout):
-    """→ (structured dict, meta). 실패는 예외(0건이 아니다)."""
+GUARD_C = None  # 시험·특수 호출이 관문에 쓸 설정을 바꿀 때(기본: 기록 체계 설정)
+
+
+def _guard(kind):
+    """모델 호출 직전 사용량 관문(모든 claude 호출이 한 곳을 지난다). 막히면 ClaudeError('사용량 예산')."""
+    if not kind:
+        return None
+    from . import cfg
+    from .usage import guard_call
+    c = GUARD_C or cfg()
+    guard_call(c, kind)
+    return c
+
+
+def _note(c, kind, rate, ok):
+    if kind and c is not None:
+        from .usage import record_call
+        record_call(c, kind, rate, ok=ok)
+
+
+def run_extract(prompt, schema, model, timeout, kind=None):
+    """→ (structured dict, meta). 실패는 예외(0건이 아니다).
+    kind 를 주면 관문(사용량 예산)을 지나고 usage_log 에 남긴다(실패한 호출도). 작업자 추출은 호출부가 따로 하므로 주지 않는다."""
+    gc = _guard(kind)
+    try:
+        r = _run_extract(prompt, schema, model, timeout)
+    except Exception as e:
+        _note(gc, kind, getattr(e, "rate", None), False)
+        raise
+    _note(gc, kind, r[1].get("rate"), True)
+    return r
+
+
+def _run_extract(prompt, schema, model, timeout):
     p = _run(extract_cmd(model, schema), prompt, timeout)
     d, rate = _stream(p.stdout)
     if d is None:
@@ -139,7 +171,7 @@ def run_notion(tool, args, model, timeout, paginate=False):
         tool,
         "If the result has has_more=true, call the same tool again with the same arguments plus start_cursor=next_cursor until has_more is false." if paginate else "Call it once.",
         json.dumps(args, ensure_ascii=False))
-    return _relay_stream(_run(notion_cmd(model, [tool]), prompt, timeout))
+    return _guarded_relay(notion_cmd(model, [tool]), prompt, timeout)
 
 
 def run_notion_multi(items, model, timeout):
@@ -150,11 +182,22 @@ def run_notion_multi(items, model, timeout):
               "arguments — do not change, translate, reorder or add anything, and do not paginate. Do not call any other "
               "tool. After the last call returns, reply only DONE.\n\n" + "\n".join(lines))
     tools = sorted({t for t, _ in items})
-    return _relay_stream(_run(notion_cmd(model, tools), prompt, timeout))
+    return _guarded_relay(notion_cmd(model, tools), prompt, timeout)
+
+
+def _guarded_relay(cmd, prompt, timeout, kind="notion"):
+    gc = _guard(kind)
+    try:
+        r = _relay_stream(_run(cmd, prompt, timeout))
+    except Exception as e:
+        _note(gc, kind, None, False)
+        raise
+    _note(gc, kind, r.get("rate"), True)
+    return r
 
 
 def _relay_stream(p):
-    calls, pending, cost, final = [], {}, 0, None
+    calls, pending, cost, final, rate = [], {}, 0, None, None
     for ln in p.stdout.splitlines():
         try:
             ev = json.loads(ln)
@@ -177,9 +220,10 @@ def _relay_stream(p):
             final = ev
             cost = ev.get("total_cost_usd") or 0
         elif t == "rate_limit_event":
-            save_rate(ev.get("rate_limit_info"))
+            rate = ev.get("rate_limit_info")
+            save_rate(rate)
     if final is None:
         raise ClaudeError("노션 호출 결과 없음", (p.stderr or p.stdout)[-300:])
     limit_hit(final, p.stdout)
     return {"calls": calls, "cost": cost, "denials": final.get("permission_denials") or [],
-            "is_error": final.get("is_error")}
+            "is_error": final.get("is_error"), "rate": rate}

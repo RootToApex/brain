@@ -277,13 +277,95 @@ def _ranked(query, mode, corpus, cfg, qvec=None, store=None, weights=None, inclu
     return out, via
 
 
-def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False):
+# ---------- 당일 보완: 색인 뒤에 바뀐 대화는 검색할 때 증분 BM25 로(임베딩 없이) ----------
+# 야간(01~06시)에만 색인을 다시 만들어서 그날 한 대화는 색인에 없다. 검색 때 색인 시각 이후 바뀐 jsonl 의 새 메시지만
+# 그 자리에서 BM25 로 찾아(df 는 색인 + 새 조각) 결과에 섞는다. 운영 색인(CONV_DIR)에만 — 시험용 색인은 건드리지 않는다.
+
+FRESH_WEIGHT = 1.0
+
+
+def _built_ts(corpus):
+    import calendar
+    try:
+        return calendar.timegm(time.strptime(corpus.meta["built_at"][:19], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, ValueError, TypeError):
+        return None
+
+
+def fresh_results(query, corpus, k=3, size=PIECE_CHARS, files=None):
+    """→ 색인에 없는 새 메시지 중 질문 낱말이 맞는 상위 k(결과 dict, via='bm25+당일'). 해당 없으면 []."""
+    if files is None:
+        if os.path.abspath(corpus.dir) != os.path.abspath(CONV_DIR):
+            return []
+        bt = _built_ts(corpus)
+        if bt is None:
+            return []
+        files = list_files(bt - 60)
+    if not files:
+        return []
+    have = getattr(corpus, "_uuid_set", None)
+    if have is None:
+        have = corpus._uuid_set = {pc["uuid"] for pc in corpus.pieces}
+    pcs = []
+    for m in iter_messages(files):
+        if m["uuid"] in have or m["role"] == "agent":
+            continue
+        for a, b in split_pieces(m["text"], size):
+            pcs.append({"uuid": m["uuid"], "session_id": m["session_id"], "file": m["file"], "line": m["line"], "ts": m["ts"],
+                        "role": m["role"], "start": a, "end": b, "text": m["text"][a:b]})
+    if not pcs:
+        return []
+    q = list(dict.fromkeys(tokenize(" ".join(keywords(query)) or query)))
+    tfs = [Counter(tokenize(pc["text"])) for pc in pcs]
+    dl = [sum(t.values()) for t in tfs]
+    avg = (sum(dl) / len(dl)) or 1.0
+    n = len(corpus.pieces) + len(pcs)
+    sc = {}
+    for w in q:
+        df = len(corpus.post.get(w) or []) + sum(1 for t in tfs if w in t)
+        if not df:
+            continue
+        idf = math.log(1 + (n - df + 0.5) / (df + 0.5))
+        for i, t in enumerate(tfs):
+            f = t.get(w)
+            if f:
+                sc[i] = sc.get(i, 0.0) + idf * f * 2.5 / (f + 1.5 * (0.25 + 0.75 * dl[i] / avg))
+    out, seen = [], set()
+    for i, s_ in sorted(sc.items(), key=lambda x: -x[1] * (OWNER_BOOST if pcs[x[0]]["role"] == "user" else 1.0)):
+        if pcs[i]["uuid"] in seen or _skip(pcs[i]):
+            continue
+        if sum(1 for w in q if w in tfs[i]) < max(1, len(q) / 2):
+            continue  # 질문 낱말의 절반 이상이 맞아야 보완 결과로 쓴다(흔한 낱말 하나로 끼어들지 않게)
+        seen.add(pcs[i]["uuid"])
+        out.append(_result(pcs[i], s_, "bm25+당일", dict(corpus.meta, built_at=None)))
+        if len(out) >= k:
+            break
+    return out
+
+
+def merge_fresh(results, fresh, k, cfg=None, weight=FRESH_WEIGHT):
+    """본 검색 결과에 당일 보완 결과를 RRF(낮은 가중)로 섞어 상위 k."""
+    if not fresh:
+        return results[:k]
+    from .embed import rrf
+    by = {r["uuid"]: r for r in results}
+    by.update({r["uuid"]: r for r in fresh if r["uuid"] not in by})
+    fused = rrf([[r["uuid"] for r in results], [r["uuid"] for r in fresh]], (cfg or {}).get("embed", {}).get("rrf_k", 60),
+                [1.0, weight])
+    return [by[u] for _, u in fused][:k]
+
+
+def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False, fresh=True):
     """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인).
-    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배."""
+    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배.
+    fresh=True 면 색인 뒤에 바뀐 대화(당일)를 증분 BM25 로 보완해 섞는다(운영 색인일 때만)."""
     corpus = corpus or Corpus()
     cfg = cfg or load_config()
     ranked, via = _ranked(query, mode, corpus, cfg, qvec, store, weights, include_all)
-    return [_result(corpus.pieces[i], s, via, corpus.meta) for s, i in ranked[:k]]
+    res = [_result(corpus.pieces[i], s, via, corpus.meta) for s, i in ranked[:k]]
+    if fresh:
+        res = merge_fresh(res, fresh_results(query, corpus), k, cfg)
+    return res
 
 
 # ---------- 질문 넓히기(multi-query): 작은 모델로 바꿔 말한 질문 몇 개 → 각각 혼합 검색 → RRF ----------
@@ -331,7 +413,8 @@ def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90):
         from .record.claude import run_extract
 
         def runner(prompt):
-            return run_extract(prompt, MQ_SCHEMA, model, timeout)[0]
+            # 관문(사용량 예산)을 지나고 usage_log 에 남는다. 막히면 예외 → 아래에서 [] (원 질문만으로 검색, 오류 아님)
+            return run_extract(prompt, MQ_SCHEMA, model, timeout, kind="conv-넓히기")[0]
     try:
         out = runner(MQ_PROMPT.format(q=query))
     except Exception:
@@ -356,7 +439,7 @@ MQ_KEEP = 2           # 원 질문 혼합 검색 상위 2개는 자리를 지킨
 
 
 def search_multi(query, k=5, corpus=None, cfg=None, rewrites=None, model="haiku", orig_weight=MQ_ORIG_WEIGHT,
-                 keep=MQ_KEEP, depth=100, store=None, qvecs=None, cache_path=None, runner=None):
+                 keep=MQ_KEEP, depth=100, store=None, qvecs=None, cache_path=None, runner=None, fresh=True):
     """질문 넓히기 검색: [원 질문] + 바꿔 말한 질문 각각 혼합 검색 → 메시지 단위 RRF(원 질문 가중 orig_weight),
     원 질문 상위 keep 개는 맨 앞에 둔다. rewrites 를 주면 모델을 안 부른다. 넓히기 실패면 search 와 같은 결과."""
     corpus = corpus or Corpus()
@@ -390,7 +473,10 @@ def search_multi(query, k=5, corpus=None, cfg=None, rewrites=None, model="haiku"
         fused = [u for _, u in rrf(lists, cfg.get("embed", {}).get("rrf_k", 60),
                                    [orig_weight] + [1.0] * (len(lists) - 1))]
         order = list(dict.fromkeys(lists[0][:keep] + fused))
-    return [_result(corpus.pieces[best[u]], 1.0 / (n + 1), via, corpus.meta) for n, u in enumerate(order[:k])]
+    res = [_result(corpus.pieces[best[u]], 1.0 / (n + 1), via, corpus.meta) for n, u in enumerate(order[:k])]
+    if fresh:
+        res = merge_fresh(res, fresh_results(query, corpus), k, cfg)
+    return res
 
 
 # ---------- 로컬 교차 인코더 재정렬(bge-reranker-v2-m3 GGUF, llama-server /v1/rerank) ----------
@@ -502,15 +588,22 @@ def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, ble
     return res + tail
 
 
-def deep_search(query, k=5, corpus=None, cfg=None, expand_q=True, ce=True, **kw):
-    """대화 검색 기본(허브가 직접 부를 때): 질문 넓히기 → 상위 40 교차 재정렬(앞 순위와 섞음) → 상위 k.
-    넓히기 실패면 원 질문만, 교차 서버가 없으면 그 단계만 건너뛴다."""
+def deep_search(query, k=5, corpus=None, cfg=None, expand_q=True, ce=False, keep_server=False, fresh=True, **kw):
+    """대화 검색 기본(허브가 직접 부를 때): 질문 넓히기 + 혼합 검색(RRF) → 상위 k. 교차 재정렬(ce=True, `--ce`)은 켠 때만:
+    서버가 안 떠 있으면 띄우고 검색이 끝나면 내린다(메모리에 계속 남지 않게). keep_server=True 면 내리지 않는다(시험이 연속 호출할 때).
+    넓히기 실패(또는 예산 관문에 막힘)면 원 질문만, 교차 서버가 없으면 그 단계만 건너뛴다."""
     cfg = cfg or load_config()
     top = ce_cfg(cfg)["top"]
     n = max(k, top) if ce else k
-    rs = search_multi(query, n, corpus=corpus, cfg=cfg, **kw) if expand_q else search(query, n, corpus=corpus, cfg=cfg)
+    rs = (search_multi(query, n, corpus=corpus, cfg=cfg, fresh=fresh, **kw) if expand_q
+          else search(query, n, corpus=corpus, cfg=cfg, fresh=fresh))
     if ce:
-        rs = ce_rerank(query, rs, cfg, top=top)
+        started = not ce_alive(ce_cfg(cfg))
+        try:
+            rs = ce_rerank(query, rs, cfg, top=top, autostart=True)
+        finally:
+            if started and not keep_server:
+                ce_server_stop()
     return rs[:k]
 
 
@@ -633,7 +726,8 @@ def rerank(query, results, model="haiku", timeout=120):
     for i, r in enumerate(results, 1):
         lines.append("[r%d · %s · %s] %s" % (i, r["role"], (r["ts"] or "")[:16], re.sub(r"\s+", " ", r["text"])[:500]))
     try:
-        out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout)
+        out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout,
+                                kind="conv-재정렬")
     except ClaudeError:
         return results
     order, seen = [], set()

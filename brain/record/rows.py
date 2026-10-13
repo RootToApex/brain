@@ -253,16 +253,31 @@ def _patch_paths(con, cand_key, paths):
         local.update(con, r["page_id"], {"포착 경로": paths}, "포착 경로 추가")
 
 
-def requestion_check(con, cand, thr=6.0):
-    """허브 질문이 이미 있는 결정과 겹치면 '재질문 발생'(사후 감지, 막는 장치 아님)."""
+def _decision_day(r):
+    p = json.loads(r["props"] or "{}")
+    return (p.get("date:날짜:start") or "")[:10] or (r.get("created_at") or "")[:10]
+
+
+def requestion_check(con, cand, thr=6.0, cover=0.5):
+    """허브 질문이 '이미 있던' 결정과 겹치면 재질문(사후 감지, 막는 장치 아님).
+    ① 질문 날짜보다 앞선 결정만 비교(질문 뒤에 나온 결정과 겹쳐도 재질문 아님) ② BM25 점수가 thr 이상이고
+    ③ 그 결정의 제목 낱말 절반 이상(cover)이 질문에 나올 때만 — 허브 질문은 길어서 BM25 점수만으론 65/68 이 걸렸다.
+    옛 규칙보다 잘못 걸리는 일이 적다."""
     from ..search import bm25_rank
     from ..text import tokenize
-    rows = [r for r in _copy_rows(con, "decision") if r["status"] in ("유효", "일부 대체")]
+    qday = (cand.get("ts") or "")[:10]
+    rows = [r for r in _copy_rows(con, "decision") if r["status"] in ("유효", "일부 대체")
+            and _decision_day(r) and (not qday or _decision_day(r) < qday)]
     if not rows:
         return None
+    qtok = set(tokenize(cand.get("quote", "")))
     rank = bm25_rank(cand.get("quote", ""), [tokenize("%s %s" % (r["title"], json.loads(r["props"] or "{}").get("내용", ""))) for r in rows])
-    if rank and rank[0][0] >= thr:
-        return rows[rank[0][1]]
+    for score, i in rank:
+        if score < thr:
+            break
+        tt = set(tokenize(rows[i]["title"]))
+        if tt and len(tt & qtok) / len(tt) >= cover:
+            return rows[i]
     return None
 
 

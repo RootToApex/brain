@@ -144,6 +144,12 @@ def send_creates(con, c, cost_box, stop_at=None):
     ids = allow_ids(con, c)
     items = [dict(r) for r in con.execute("SELECT * FROM queue WHERE status='대기' AND op='create' ORDER BY id")]
     sent = failed = 0
+    if items:  # 사용량 예산 관문 — 막히면 '보냄'으로 바꾸기 전에 멈춘다(대기 그대로, 다음 회차)
+        from .usage import gate
+        okb, why = gate(c)
+        if not okb:
+            log(c, "노션 전송 쉼: %s" % why)
+            return 0, 0
     by_db = {}
     for it in items:
         by_db.setdefault(it["db"], []).append(it)
