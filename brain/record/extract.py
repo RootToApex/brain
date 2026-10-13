@@ -15,9 +15,9 @@ import hashlib
 import json
 import os
 
-from . import KINDS, now_iso, today
+from . import EXTRACT_VER, KINDS, now_iso, today
 from .claude import ClaudeError, run_extract
-from .db import bump, tx
+from .db import bump, meta_get, meta_set, tx
 
 SCHEMA = {
     "type": "object",
@@ -43,7 +43,7 @@ SCHEMA = {
                 "scope": {"type": "string"},
                 "reason": {"type": "string"},
                 "alternatives": {"type": "string"},
-                "related": {"type": "string", "description": "번복·철회 대상 기존 결정의 표시 ID 또는 설명"},
+                "related": {"type": "string", "description": "번복·철회 대상 기존 결정의 표시 ID 또는 설명 / 할 일 끝남이면 대상 TSK 표시 ID"},
                 "remaining_scope": {"type": "string"},
                 "withdraw_reason": {"type": "string"},
                 "partial": {"type": "boolean", "description": "번복이 일부만 바꾸면 true"},
@@ -64,7 +64,11 @@ PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없�
 계약
 1. [m..] 은 본문, [c..] 는 앞 구간 꼬리(맥락 전용), [u..] 는 직전 미해결 제안·질문(맥락 전용)이다. 항목의 msg 는 반드시 m 번호. c·u 는 '응, 그걸로' 같은 답을 이해하는 데만 쓴다.
 2. 개수 상한 없음. 생략 없음. 같은 메시지에 결정이 여럿이면 각각 따로.
-3. kind: 결정 / 번복(이전 결정을 바꿈, 무엇을 바꿨는지 related·content 에) / 철회(이전 결정을 거둠, withdraw_reason) / 할 일 / 지식(문제 해결 경위·배운 것) / 미결 논의(정하지 못하고 남은 것) / 허브 질문(허브가 오너에게 정해 달라고 물은 것).
+3. kind: 결정 / 번복(이전 결정을 바꿈, 무엇을 바꿨는지 related·content 에) / 철회(이전 결정을 거둠, withdraw_reason) / 할 일 / 할 일 끝남(아래 '관련 열린 할 일' 중 하나가 끝났다고 오너가 말했거나, 허브의 완료 보고를 오너가 확인한 것. related 에 그 TSK 표시 ID, content 에 끝난 근거. GitHub 이슈·PR 이 닫혔다는 것만으로는 아님) / 지식(문제 해결 경위·배운 것) / 미결 논의(정하지 못하고 남은 것) / 허브 질문(허브가 오너에게 정해 달라고 물은 것).
+3-1. 결정 = 이후에도 지켜야 할 규칙·방침·선택(나중에 같은 걸 다시 물으면 안 되는 것). 그 자리의 진행 지시·일회성 승인·요청은 결정이 아니다(그 자리에서 끝나는 일이면 할 일도 아니다).
+  결정인 예: "날짜는 모두 UTC 로 저장한다" · "오류 응답 형식은 한 가지로 통일한다" · "로그에는 개인 정보를 남기지 않는다" · "설정 파일 이름은 app.toml".
+  결정이 아닌 예: "저장하고 검색 화면 작업으로 넘어가" · "지금 파일은 그대로 두고 진행해" · "바뀐 내용 전부 보여줘" · "이어서 해" · "그거 먼저 해봐" · "정리해서 보고해" · "응 그걸로 진행"(승인 대상 제안이 규칙·방침이면 그 제안 내용이 결정이고, 단순 진행이면 아무것도 아님).
+  판단이 서지 않으면: 다음 세션에서도 지켜야 하나? 아니면 결정으로 뽑지 않는다.
 4. certainty: 승인 = 오너가 확정·지시(짧은 '해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 허브 제안을 이유를 대며 반박·거절하고 '그건 이렇게 둔다/안 한다'로 정리한 것도 오너 확정이므로 승인) / 소감 = '괜찮을 것 같은데?' 같은 느낌 / 제안 = 허브·서브에이전트의 제안 / 미응답 = 물었는데 답이 없음.
 5. speaker: [오너] 메시지라도 남의 지시를 붙여 넣은 인용이면 '타인 인용'. decider 는 실제로 정한 사람(제안만 했으면 없음).
 6. quote 는 해당 메시지에서 글자 그대로 복사(줄이지 말 것). 승인이면 proposal_msg·proposal_quote 에 승인 대상 제안을 그대로.
@@ -76,12 +80,15 @@ PROMPT = """너는 대화 기록에서 '정한 것·논의한 것'을 빠짐없�
 관련 기존 결정(사본, 참고):
 {related}
 
+관련 열린 할 일(참고, '할 일 끝남' 의 대상):
+{todos}
+
 대화 ({session}):
 {body}
 """
 
 
-SLIM_KINDS = ["결정", "번복", "철회", "할 일", "미결 논의"]
+SLIM_KINDS = ["결정", "번복", "철회", "할 일", "할 일 끝남", "미결 논의"]
 SCHEMA_SLIM = json.loads(json.dumps(SCHEMA))
 SCHEMA_SLIM["properties"]["items"]["items"]["properties"]["kind"]["enum"] = SLIM_KINDS
 SCHEMA_TS = json.loads(json.dumps(SCHEMA))
@@ -93,7 +100,9 @@ PROMPT_SLIM = """너는 대화에서 '오너가 정한 것·시킨 것·남긴 �
 입력은 오너 발화 중심 조각이다: [m..·오너] 는 오너 메시지(본문), [m..·허브 직전 응답] 은 그 오너 말 바로 앞 허브 응답의 끝부분(승인 대상 제안을 이해하는 용도), [u..] 는 직전 미해결 제안(맥락 전용).
 계약
 1. 항목의 msg 는 오너 메시지 번호. 허브 응답 번호는 proposal_msg 로만 쓴다. 허브가 혼자 낸 제안·조사·질문은 뽑지 않는다.
-2. kind: 결정 / 번복(이전 결정을 바꿈, related·content 에 무엇을) / 철회(withdraw_reason) / 할 일(오너가 시킨 일) / 미결 논의(오너가 낀 논의 중 정하지 못한 것).
+2. kind: 결정 / 번복(이전 결정을 바꿈, related·content 에 무엇을) / 철회(withdraw_reason) / 할 일(오너가 시킨 일) / 할 일 끝남(아래 열린 할 일이 끝났다고 오너가 말하거나 허브 완료 보고를 오너가 확인 — related 에 TSK 표시 ID. GitHub 닫힘만으로는 아님) / 미결 논의(오너가 낀 논의 중 정하지 못한 것).
+2-1. 결정 = 이후에도 지켜야 할 규칙·방침·선택(나중에 다시 물으면 안 되는 것). 그 자리의 진행 지시·일회성 승인·요청은 결정 아님(그 자리에서 끝나면 할 일도 아님).
+  예: "날짜는 모두 UTC 로 저장한다" = 결정 / "저장하고 검색 화면 작업으로 넘어가"·"지금 파일은 그대로 두고 진행해"·"바뀐 내용 전부 보여줘"·"이어서 해" = 결정 아님.
 3. certainty: 승인 = 오너 확정·지시('해','ㅇㅇ','진행해','맞아' 도 직전 제안에 대한 승인. 오너가 반박하며 '그건 이렇게 둔다/안 한다'로 정리한 것도 승인) / 소감 = 느낌 / 미응답 = 오너가 물었는데 답 없음.
 4. 같은 메시지에 결정이 여럿이면 각각. 개수 상한 없음. 단순 잡담·진행 확인('어디까지 했어')은 뽑지 않는다.
 5. speaker 는 오너(남의 지시를 붙여 넣은 인용이면 '타인 인용'). decider 는 실제로 정한 사람.
@@ -104,6 +113,9 @@ PROMPT_SLIM = """너는 대화에서 '오너가 정한 것·시킨 것·남긴 �
 
 관련 기존 결정(로컬 원본):
 {related}
+
+관련 열린 할 일:
+{todos}
 
 조각 ({session}):
 {body}
@@ -233,16 +245,23 @@ def locate(con, unit, quote):
     return unit["start"], unit["end"], False
 
 
-def req_key(src_uuid, a, b, kind, n):
-    """요청 키 = 메시지 UUID + 원문 범위 + 항목 순번(세션 ID 제외)."""
-    return hashlib.sha1(("%s:%d-%d:%s:%d" % (src_uuid, a, b, kind, n)).encode()).hexdigest()[:20]
+def req_key(src_uuid, a, b, kind, n, ver=EXTRACT_VER, gen=0):
+    """요청 키 = 메시지 UUID + 원문 범위 + 항목 순번(세션 ID 제외) + 추출 계약 판(2 부터) + 재추출 차수(구간별, 1 부터).
+    같은 판·같은 차수의 재시도는 같은 키(중복 0), 계약 개정·재추출은 새 키(거둔 행과 섞이지 않게)."""
+    raw = "%s:%d-%d:%s:%d" % (src_uuid, a, b, kind, n)
+    if ver and ver > 1:
+        raw += ":v%d" % ver
+    if gen:
+        raw += ":g%d" % gen
+    return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
 
 def related_rows(con, text, k=8):
     from ..search import bm25_rank
     from ..text import tokenize
-    rows = [dict(r) for r in con.execute(
-        "SELECT page_id, display_id, title, status, axis, props FROM records WHERE db='decision'")]
+    from .rows import retired
+    rows = [r for r in (dict(x) for x in con.execute(
+        "SELECT page_id, display_id, title, status, axis, props FROM records WHERE db='decision'")) if not retired(r)]
     if not rows:
         return "(없음)"
     docs = []
@@ -254,6 +273,64 @@ def related_rows(con, text, k=8):
         return "(없음)"
     return "\n".join("- %s [%s · %s] %s" % (rows[i]["display_id"], rows[i]["status"],
                                             rows[i]["axis"], rows[i]["title"]) for _, i in rank)
+
+
+def related_todos(con, text, k=8):
+    """열린 할 일 중 구간과 겹치는 것(BM25) — '할 일 끝남' 대상 후보."""
+    from ..search import bm25_rank
+    from ..text import tokenize
+    from .rows import OPEN_TODO
+    rows = [dict(r) for r in con.execute("SELECT display_id, title, status, axis, props FROM records WHERE db='todo' AND status IN (%s)"
+                                         % ",".join("?" * len(OPEN_TODO)), OPEN_TODO)]
+    if not rows:
+        return "(없음)"
+    docs = [tokenize("%s %s" % (r["title"], json.loads(r["props"] or "{}").get("다음 행동", ""))) for r in rows]
+    rank = bm25_rank(text[:4000], docs)[:k]
+    if not rank:
+        return "(없음)"
+    return "\n".join("- %s [%s · %s] %s" % (rows[i]["display_id"], rows[i]["status"], rows[i]["axis"], rows[i]["title"])
+                     for _, i in rank)
+
+
+def retract_segments(con, seg_ids, reason):
+    """재추출 준비: 구간들이 낸 행을 지우지 않고 거둔다(결정 철회됨 · 할 일 미실행 종결 · 지식 반려, 사유 = reason),
+    후보는 '재추출 철회', 구간은 '대기'(시도 0), 그 세션들의 미해결 맥락은 비운다. 한 트랜잭션. → 건수 dict."""
+    from . import local
+    from .rows import RETRACT_MARK
+    st = {"결정": 0, "할 일": 0, "지식": 0, "후보": 0, "구간": 0}
+    clear = {k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동", "date:검토 올린 날:start",
+                               "date:검토 올린 날:is_datetime")}
+    with tx(con):
+        sids = set()
+        for sid_ in seg_ids:
+            seg = con.execute("SELECT * FROM segments WHERE id=?", (sid_,)).fetchone()
+            if not seg:
+                continue
+            sids.add(seg["session_id"])
+            for cd in con.execute("SELECT * FROM candidates WHERE seg_id=? AND status NOT IN ('재추출 철회')", (sid_,)).fetchall():
+                r = con.execute("SELECT * FROM records WHERE record_key=?", (cd["req_key"],)).fetchone()
+                if r:
+                    up = dict(clear)
+                    up[RETRACT_MARK] = today()
+                    if r["db"] == "decision":
+                        up.update({"상태": "철회됨", "철회 근거": reason})
+                        st["결정"] += 1
+                    elif r["db"] == "todo":
+                        up.update({"상태": "미실행 종결", "종결 사유": reason})
+                        st["할 일"] += 1
+                    else:
+                        up.update({"검증": "반려", "주간 검토 판정": "반려: " + reason})
+                        st["지식"] += 1
+                    local.update(con, r["page_id"], up, "재추출 철회")
+                con.execute("UPDATE candidates SET status='재추출 철회', note=? WHERE id=?", (reason, cd["id"]))
+                st["후보"] += 1
+            con.execute("UPDATE segments SET status='대기', attempts=0, reason=?, updated_at=? WHERE id=?",
+                        ("재추출 대기: " + reason, now_iso(), sid_))
+            meta_set(con, "seg_gen:%d" % sid_, str(int(meta_get(con, "seg_gen:%d" % sid_) or 0) + 1))
+            st["구간"] += 1
+        for s_ in sids:
+            con.execute("DELETE FROM unresolved WHERE session_id=?", (s_,))
+    return st
 
 
 def hints_for(con, seg, idmap):
@@ -290,14 +367,15 @@ def extract_segment(con, c, seg, mode=None):
     model = c["extract_model"] if mode == "full" else c.get("slim_model", c["extract_model"])
     if mode == "full":
         body, idmap = render(con, seg)
-        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), session=session_label(c, seg),
-                               body=body, hints=hints_for(con, seg, idmap)), SCHEMA, idmap)]
+        jobs = [(PROMPT.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body), todos=related_todos(con, body),
+                               session=session_label(c, seg), body=body, hints=hints_for(con, seg, idmap)), SCHEMA, idmap)]
     else:
         body, idmap, owners = render_slim(con, seg, c.get("slim_hub_chars", 1500))
         jobs = []
         if owners:
             jobs.append((PROMPT_SLIM.format(axes=axes, axis_hints=hints_ax, related=related_rows(con, body),
-                                            session=session_label(c, seg), body=body, hints=hints_for(con, seg, idmap)),
+                                            todos=related_todos(con, body), session=session_label(c, seg), body=body,
+                                            hints=hints_for(con, seg, idmap)),
                          SCHEMA_SLIM, idmap))
         tsu = ts_units(con, seg) if c.get("ts_path", True) else []
         if tsu:
@@ -352,6 +430,7 @@ def extract_segment(con, c, seg, mode=None):
     for x in out.get("unresolved") or []:
         uu = x.pop("_map").get(x.get("msg", ""))
         unres.append({"uuid": uu["uuid"] if uu else None, "text": x.get("text", "")})
+    gen = int(meta_get(con, "seg_gen:%d" % seg["id"]) or 0)
     with tx(con):
         for it, u, a, b, exact, pu, n, idmap in rows:
             axis = it.get("axis") if it.get("axis") in c["axes"] else "미정"
@@ -368,7 +447,7 @@ def extract_segment(con, c, seg, mode=None):
             con.execute("""INSERT OR IGNORE INTO candidates(seg_id,req_key,kind,quote,src_uuid,src_start,src_end,proposal_uuid,
               proposal_quote,speaker,decider,certainty,axis,data,paths,session_id,ts,status,created_at)
               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (seg["id"], req_key(u["uuid"], a, b, it["kind"], n), it["kind"], it.get("quote", ""),
+                        (seg["id"], req_key(u["uuid"], a, b, it["kind"], n, gen=gen), it["kind"], it.get("quote", ""),
                          u["uuid"], a, b, pu["uuid"] if pu else None, it.get("proposal_quote") or "",
                          it.get("speaker"), it.get("decider"), it.get("certainty"), axis,
                          json.dumps(data, ensure_ascii=False), json.dumps(["정산"]), seg["session_id"], u["ts"],

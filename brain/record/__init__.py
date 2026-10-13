@@ -92,9 +92,12 @@ DEFAULTS = {
     "conv_days": None,                                 # 대화 색인 범위(None = 남은 대화 전부)
     "conv_embed": True,                                # 야간 대화 색인 뒤 새 조각만 bge-m3 임베딩
     "review_model": "haiku",                           # 주간 검토 판정 모델
+    "rec_quote_recent": 30,                            # rec 인용 대조: --session 의 최근 오너 메시지 몇 개에서 찾나
+    "rec_near_min": 20,                                # 정산 후보가 같은 세션 이 분 안의 rec 행과 겹치면 '같은 행 있음'
 }
 
-KINDS = ["결정", "번복", "철회", "할 일", "지식", "미결 논의", "허브 질문"]
+KINDS = ["결정", "번복", "철회", "할 일", "할 일 끝남", "지식", "미결 논의", "허브 질문"]
+EXTRACT_VER = 2                                        # 추출 계약 판(일회성 진행 승인은 결정 아님). 요청 키에 들어간다
 
 
 def cfg():

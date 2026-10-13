@@ -633,6 +633,7 @@ class TRecCli(Base):
         return r["status"]
 
     def test_default_status_and_exit_code(self):
+        write_tr(self.tmp, "S.jsonl", [line("ou1", "user", "오너 원문 그대로 둔다", sid="S")])  # 유효 = 인용이 오너 원문에 있을 때만
         self.assertEqual(self.rec("quote", "오너 원문", title="a"), 0)  # 기록 → 성공(0)
         self.assertEqual(self.status_of("a"), "유효")
         self.assertEqual(self.rec(title="b"), 0)  # 인용 없음 → 미확정

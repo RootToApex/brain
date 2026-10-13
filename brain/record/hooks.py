@@ -32,21 +32,44 @@ def copy_time(con):
     return "로컬 원본 갱신 %s" % ((newest(con) or "없음")[:16])
 
 
+def _dec_date(r, p):
+    """결정 날짜: 행의 결정 날짜(날짜 칸) → 없으면 처음 만든 시각. 소급·갱신(updated_at)으로 순서가 흔들리지 않게."""
+    return (p.get("date:날짜:start") or (r.get("created_at") or ""))[:10]
+
+
 def start_context(con, c):
+    """작업자 상태 + '항상 읽기' 결정(먼저) + 전역 결정. 결정 날짜 최신순, 줄 단위로 자르고 잘린 건수를 적는다."""
     lines = ["[기록 체계 — 시작 주입]"]
     lines += worker_summary(con, c)
-    rows = [dict(r) for r in con.execute(
-        """SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')
-           AND (axis='전역' OR always_read=1) ORDER BY updated_at DESC""")]
+    rows = []
+    for r in con.execute("""SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')
+           AND (axis='전역' OR always_read=1)"""):
+        r = dict(r)
+        p = json.loads(r["props"] or "{}")
+        m = re.search(r"(\d+)$", r["display_id"] or "")
+        rows.append((r["always_read"] or 0, _dec_date(r, p), int(m.group(1)) if m else 0, r, p))
+    rows.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
     lines.append("결정 %s · 질문하기 전에 recall <축> <낱말> 로 찾는다" % copy_time(con))
-    if rows:
-        lines.append("전역·항상 읽기 결정 %d건:" % len(rows))
-        for r in rows:
-            p = json.loads(r["props"] or "{}")
-            lines.append("- %s [%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], r["title"],
-                                                  re.sub(r"\s+", " ", p.get("내용", ""))[:160]))
-    s = "\n".join(lines)
-    return s[:c["start_inject_chars"]]
+    if not rows:
+        return "\n".join(lines)[:c["start_inject_chars"]]
+    na = sum(1 for x in rows if x[0])
+    lines.append("항상 읽기 %d건 · 전역 %d건 (항상 읽기 먼저, 결정 날짜 최신순):" % (na, len(rows) - na))
+    limit = c["start_inject_chars"]
+    used = sum(len(x) + 1 for x in lines)
+    shown = 0
+    for i, (_, d, _, r, p) in enumerate(rows):
+        ln = "- %s [%s·%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], d, r["title"],
+                                          re.sub(r"\s+", " ", p.get("내용", ""))[:160])
+        left = len(rows) - i - 1
+        tail = len("… 외 %d건 — recall 전역 으로 전부 본다" % (left + 1)) + 1
+        if used + len(ln) + 1 + (tail if left else 0) > limit:
+            break
+        lines.append(ln)
+        used += len(ln) + 1
+        shown += 1
+    if shown < len(rows):
+        lines.append("… 외 %d건 — recall 전역 으로 전부 본다" % (len(rows) - shown))
+    return "\n".join(lines)
 
 
 # ---------- UserPromptSubmit: 관련 결정 주입 + 승인 신호 ----------
@@ -134,6 +157,9 @@ def on_prompt(con, c, inp):
     prompt = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
+    if sid:  # rec 인용 대조용: 세션의 마지막 오너 프롬프트·기록 위치(작업자가 아직 안 모은 방금 메시지)
+        con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": prompt[:4000]}, ensure_ascii=False)))
     if is_approval(prompt, load_signals(c["approval_signals"]), c["approval_max_chars"]):
         puuid, ptext = last_assistant(tr) if tr else (None, "")
         con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
