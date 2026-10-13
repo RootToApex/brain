@@ -134,6 +134,10 @@ def run(c=None, no_sync=False, extract=True, send=True):
                 prev = prev or "인증"
                 stage_err(con, "작업자", "인증", "authMethod=%s — 모델 호출 안 함" % am)
                 extract = send = False
+        # 건너뛸 프로젝트 폴더의 소급 구간은 모델 없이 넘긴다(시간대·예산과 무관 — 호출이 없다)
+        from .usage import rcfg as _rcfg, skip_retro_segments
+        if _rcfg(c)["enabled"]:
+            res["retro_skipped_folders"] = skip_retro_segments(con, c, since)
         # 추출
         if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
             from .usage import bcfg, gate

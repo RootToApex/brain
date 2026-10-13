@@ -337,6 +337,20 @@ def supersede(con, old_did, new_did, reason):
     return bool(st), "%s → %s (대체한 결정 %s)" % (old_did, st, new_did)
 
 
+def retract_decision(con, did, reason):
+    """결정 철회(중복·잘못 들어감): 새 행 없이 옛 행만 '철회됨' + 철회 근거. 호출부 트랜잭션 안에서. → (ok, 메시지)."""
+    from . import local
+    r = local.get(con, did)
+    if not r or r["db"] != "decision":
+        return False, "결정 행 아님: %s" % did
+    if r["status"] in ("대체됨", "철회됨"):
+        return False, "%s 는 이미 %s" % (did, r["status"])
+    if not (reason or "").strip():
+        return False, "사유가 비었다"
+    local.update(con, r["page_id"], {"상태": "철회됨", "철회 근거": reason}, "철회(retract)")
+    return True, "%s → 철회됨 (%s)" % (did, reason)
+
+
 def close_todo(con, did, state, text, why):
     """할 일 닫기(끝남: 끝남 근거 / 미실행 종결: 종결 사유). 호출부 트랜잭션 안에서. → (ok, 메시지)."""
     from . import local
@@ -398,11 +412,14 @@ def rec_near(con, c, cand, data):
         if cand.get("src_uuid") and r["src_uuid"] == cand["src_uuid"]:
             return r
         t1 = parse_ts(r["ts"])
-        if not (t0 and t1) or abs((t0 - t1).total_seconds()) > c.get("rec_near_min", 20) * 60:
+        gap = abs((t0 - t1).total_seconds()) if (t0 and t1) else None
+        if gap is None or gap > c.get("rec_near_min", 20) * 60:
             continue
         rd = json.loads(r["data"] or "{}")
         sim = jaccard(tg, trigrams("%s %s" % (rd.get("title", ""), rd.get("content", ""))))
-        if sim >= 0.2 and (best is None or sim > best[0]):
+        # 같은 승인 직후(수 분 안)에 허브가 요약해 넣은 rec 행은 쓴 문구가 달라 유사도가 낮다 — 가까울수록 문턱을 낮춘다
+        need = c.get("rec_near_close_sim", 0.1) if gap <= c.get("rec_near_close_sec", 300) else c.get("rec_near_sim", 0.2)
+        if sim >= need and (best is None or sim > best[0]):
             best = (sim, r)
     return best[1] if best else None
 

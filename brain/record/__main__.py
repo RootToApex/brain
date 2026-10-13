@@ -228,6 +228,16 @@ def cmd_supersede(a, c):
     return 0 if ok else 1
 
 
+def cmd_retract(a, c):
+    """결정 철회(중복·잘못 들어간 행): 새 행 없이 옛 행만 '철회됨'(사유 필수, 변경 이력)."""
+    from .rows import retract_decision
+    con = connect(c["db"])
+    with tx(con):
+        ok, msg = retract_decision(con, a.id.upper(), a.reason)
+    print(msg)
+    return 0 if ok else 1
+
+
 def cmd_fill_note_content(a, c):
     """지식 행 '내용' 칸 채우기: 정산이 빠뜨린 내용을 후보 data 에서. 정식 update 경로(변경 이력)."""
     from .local import update
@@ -519,6 +529,9 @@ def main(argv=None):
     su.add_argument("id")
     su.add_argument("--by", required=True)
     su.add_argument("--reason", required=True)
+    rt = sp.add_parser("retract", help="결정 철회(중복·잘못 들어감) → 철회됨(사유 필수)")
+    rt.add_argument("id")
+    rt.add_argument("--reason", required=True)
     sp.add_parser("fill-note-content", help="지식 행 내용 칸을 후보 data 에서 채움")
     rx = sp.add_parser("reextract", help="구간 재추출(옛 산출 행은 거두고 새 계약으로)")
     rx.add_argument("segments", help="예: 1-22 또는 3,5,7")
@@ -557,8 +570,8 @@ def main(argv=None):
         return cmd_recall(a, c)
     if a.cmd == "status":
         return cmd_status(a, c)
-    if a.cmd in ("done", "drop", "supersede", "fill-note-content", "reextract"):
-        return {"done": cmd_done, "drop": cmd_drop, "supersede": cmd_supersede, "fill-note-content": cmd_fill_note_content,
+    if a.cmd in ("done", "drop", "supersede", "retract", "fill-note-content", "reextract"):
+        return {"done": cmd_done, "drop": cmd_drop, "retract": cmd_retract, "supersede": cmd_supersede, "fill-note-content": cmd_fill_note_content,
                 "reextract": cmd_reextract}[a.cmd](a, c)
     if a.cmd == "show":
         return cmd_show(a, c)

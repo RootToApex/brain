@@ -116,6 +116,29 @@ class TRecKeyAndTransition(RecBase):
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='decision'").fetchone()[0], 1)
         self.assertIn("정산", self.row("PR base 는 dev")["p"]["포착 경로"])
 
+    def test_settlement_close_in_time_lower_threshold(self):
+        """같은 승인 직후 요약 문구가 달라 유사도가 낮은 두 행 — 가까우면(20분 안) 문턱을 0.1 로 낮춰 중복 의심으로 찾는다."""
+        rec = {"title": "목록 화면 정리안 모두 반영", "content": "목록은 최신순으로 보이고 긴 글은 줄인다. 빈 목록에는 안내를 넣는다. 입력칸은 형식을 확인하고 중복을 막는다. 저장 실패는 화면에 표시한다. 다른 서비스로 옮기지 않는다."}
+        d = {"title": "목록 화면 정리안(목록·입력·표시) 모두 반영", "content": "최신순으로 보이고 나머지는 건수만 적는다. 빈 목록에는 안내를 둔다. 형식이 맞는 값만 저장한다. 지난 항목은 지우지 않고 보관함으로 옮긴다. 저장 실패는 알린다. 주간 점검 순서를 바꾼다."}
+        self.rec(title=rec["title"], content=rec["content"], quote="폴더 이름은 Demotool", decider="오너")
+        self.con.execute("""INSERT INTO candidates(req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,axis,data,
+          paths,session_id,ts,status,created_at) VALUES('s2','결정','ㄱㄱ','o9',0,1,'오너','오너','승인','ACME',?,'["정산"]','S',?,'대기','x')""",
+                         (json.dumps(d), "2026-10-13T01:01:20Z"))
+        sim = rows.jaccard(rows.trigrams(d["title"] + " " + d["content"]), rows.trigrams(rec["title"] + " " + rec["content"]))
+        self.assertTrue(0.1 <= sim < 0.2, sim)
+        cand = dict(self.con.execute("SELECT * FROM candidates WHERE req_key='s2'").fetchone())
+        self.c["rec_near_close_sec"] = 0  # 가까움 판정을 끄면 0.2 문턱이라 못 잡는다(예전 동작)
+        self.assertIsNone(rows.rec_near(self.con, self.c, cand, d))
+        self.c["rec_near_close_sec"] = 300
+        self.assertIsNotNone(rows.rec_near(self.con, self.c, cand, d))
+
+    def test_retract(self):
+        mkdec(self.con, "DEC-1", {"제목": "중복 결정", "상태": "유효", "축": "전역"})
+        self.assertEqual(run(m.cmd_retract, argparse.Namespace(id="DEC-1", reason="DEC-9 와 중복"), self.c), 0)
+        p = json.loads(local.get(self.con, "DEC-1")["props"])
+        self.assertEqual((p["상태"], p["철회 근거"]), ("철회됨", "DEC-9 와 중복"))
+        self.assertEqual(run(m.cmd_retract, argparse.Namespace(id="DEC-1", reason="again"), self.c), 1)
+
     def test_supersede(self):
         mkdec(self.con, "DEC-1", {"제목": "옛 문서 절차", "상태": "유효", "축": "전역"})
         mkdec(self.con, "DEC-2", {"제목": "새 규칙", "상태": "유효", "축": "전역"})
@@ -194,7 +217,40 @@ class TStartContext(Base):
         self.assertEqual(int(last.split("외 ")[1].split("건")[0]), 63 - shown)
         for ln in s.split("\n"):
             if ln.startswith("- DEC-"):
-                self.assertTrue(ln.endswith("가" * 10) or ln.endswith("b") or ln.endswith("a") or ln.endswith("— "), ln)
+                self.assertTrue(ln.endswith("가" * 10) or ln.endswith("b") or ln.endswith("a") or ln.endswith("— ") or ln.endswith("항상 읽기 ACME"), ln)
+
+
+class TStartAlwaysTitleOnly(Base):
+    """항상 읽기는 번호·제목(80자 상한)만, 전역은 내용 일부."""
+
+    def test_always_title_only(self):
+        mkdec(self.con, "DEC-1", {"제목": "제" * 100, "상태": "유효", "축": "ACME", "항상 읽기": "__YES__", "내용": "숨은내용"})
+        mkdec(self.con, "DEC-2", {"제목": "전역 결정", "상태": "유효", "축": "전역", "내용": "보이는내용"})
+        s = hooks.start_context(self.con, self.c)
+        self.assertIn("- DEC-1 " + "제" * 80 + "\n", s)
+        self.assertNotIn("숨은내용", s)
+        self.assertIn("보이는내용", s)
+
+
+class TRetroSkipFolders(Base):
+    """소급에서 제외한 폴더: 모델 없이 '성공(소급 제외)'. 라이브(since 이후)는 그대로."""
+
+    def seg(self, folder, ts):
+        self.con.execute("INSERT INTO segments(file,session_id,units,status,attempts,created_at) VALUES(?,?,?,'대기',0,'x')",
+                         ("/h/.claude/projects/%s/s.jsonl" % folder, "S", json.dumps([{"ts": ts, "role": "user", "text": "x"}])))
+
+    def test_skip(self):
+        from brain.record import usage
+        since = "2026-10-12T00:00:00Z"
+        self.seg("-Users-dev-Developer--archive-testDemo", "2026-08-01T00:00:00Z")      # 이름에 -archive-
+        self.seg("-Users-dev-Developer-projects-testDemo", "2026-08-01T00:00:00Z")         # 축 매핑
+        self.seg("-Users-dev-Developer-docs", "2026-08-01T00:00:00Z")               # 소급이지만 활성 폴더
+        self.seg("-Users-dev-Developer--archive-testDemo", "2026-10-13T00:00:00Z")      # 라이브
+        self.assertEqual(usage.skip_retro_segments(self.con, self.c, since), 2)
+        got = [(r[0], r[1]) for r in self.con.execute("SELECT status, reason FROM segments ORDER BY id")]
+        self.assertEqual(got[0], ("성공", usage.SKIP_REASON))
+        self.assertEqual(got[1], ("성공", usage.SKIP_REASON))
+        self.assertEqual((got[2][0], got[3][0]), ("대기", "대기"))
 
 
 class TRecall(Base):

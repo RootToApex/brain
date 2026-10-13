@@ -38,7 +38,7 @@ def _dec_date(r, p):
 
 
 def start_context(con, c):
-    """작업자 상태 + '항상 읽기' 결정(먼저) + 전역 결정. 결정 날짜 최신순, 줄 단위로 자르고 잘린 건수를 적는다."""
+    """작업자 상태 + '항상 읽기' 결정(먼저, 번호·제목만) + 전역 결정(내용 일부). 결정 날짜 최신순, 줄 단위로 자르고 잘린 건수를 적는다."""
     lines = ["[기록 체계 — 시작 주입]"]
     lines += worker_summary(con, c)
     rows = []
@@ -53,13 +53,16 @@ def start_context(con, c):
     if not rows:
         return "\n".join(lines)[:c["start_inject_chars"]]
     na = sum(1 for x in rows if x[0])
-    lines.append("항상 읽기 %d건 · 전역 %d건 (항상 읽기 먼저, 결정 날짜 최신순):" % (na, len(rows) - na))
+    lines.append("항상 읽기 %d건 · 전역 %d건 (항상 읽기는 제목만, 먼저 · 결정 날짜 최신순):" % (na, len(rows) - na))
     limit = c["start_inject_chars"]
     used = sum(len(x) + 1 for x in lines)
     shown = 0
     for i, (_, d, _, r, p) in enumerate(rows):
-        ln = "- %s [%s·%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], d, r["title"],
-                                          re.sub(r"\s+", " ", p.get("내용", ""))[:160])
+        if rows[i][0]:  # 항상 읽기: 번호와 제목만(80자 상한) — 내용은 recall 로 본다
+            ln = "- %s %s" % (r["display_id"], re.sub(r"\s+", " ", r["title"] or "")[:80])
+        else:
+            ln = "- %s [%s·%s·%s] %s — %s" % (r["display_id"], r["status"], r["axis"], d, r["title"],
+                                              re.sub(r"\s+", " ", p.get("내용", ""))[:160])
         left = len(rows) - i - 1
         tail = len("… 외 %d건 — recall 전역 으로 전부 본다" % (left + 1)) + 1
         if used + len(ln) + 1 + (tail if left else 0) > limit:

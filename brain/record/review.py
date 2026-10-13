@@ -93,7 +93,7 @@ def judge_notes(con, c, cost_box, model=None, limit=40, batch=5):
             txt = p.get("근거", "") + " " + (r["body"] or "")
             uu = re.findall(r"메시지 ([0-9A-Za-z-]{2,})", txt) + UUID_RX.findall(txt)
             src = source_window(con, uu[0]) if uu else ""
-            fields = "\n".join("%s: %s" % (k, p.get(k)) for k in ("제목", "종류", "증상", "원인", "해결법", "결과") if p.get(k))
+            fields = "\n".join("%s: %s" % (k, p.get(k)) for k in ("제목", "종류", "내용", "증상", "원인", "해결법", "결과") if p.get(k))
             items.append("### 초안 %s\n%s\n--- 원문 구간\n%s" % (r["page_id"], fields, src or "(원문 없음)"))
         try:
             out, meta = run_extract(JUDGE_PROMPT.format(items="\n\n".join(items)), JUDGE_SCHEMA, model, c["claude_timeout_sec"])

@@ -218,7 +218,43 @@ if __name__ == "__main__":
 # ---------- 라이브·소급 몫 주간 사용량(소급은 주간 상한 안에서만) ----------
 
 RETRO_DEFAULT = {"enabled": True, "since": "2026-01-01T00:00:00Z", "hours": [1, 7], "weekly_cap_pct": 10.0,
-                 "per_segment_w_pct": 0.06}
+                 "per_segment_w_pct": 0.06,
+                 # 건너뛸 프로젝트(작업 폴더 이름에 패턴이 들어가거나 folder_axes 가 이 축들을 가리킴)의 소급 구간은 모델을 안 부른다
+                 "skip_folders": ["-archive-"], "skip_axes": ["testDemo"]}
+SKIP_REASON = "소급 제외: 건너뛸 프로젝트"
+
+
+def skip_folder(c, file):
+    """소급 구간의 작업 폴더가 건너뛸 프로젝트인가(폴더 이름 패턴 또는 폴더→축 매핑)."""
+    import os
+    r = rcfg(c)
+    folder = os.path.basename(os.path.dirname(file or ""))
+    if not folder:
+        return False
+    if any(p and p in folder for p in r.get("skip_folders") or []):
+        return True
+    return (c.get("folder_axes") or {}).get(folder) in (r.get("skip_axes") or [])
+
+
+def is_retro_seg(since, units_json):
+    try:
+        u0 = (json.loads(units_json or "[]") or [{}])[0]
+    except ValueError:
+        return False
+    return bool(u0.get("ts") and since and u0["ts"] < since)
+
+
+def skip_retro_segments(con, c, since):
+    """건너뛸 프로젝트의 소급 구간(대기·실패·추출 중)을 모델 호출 없이 '성공'(사유 SKIP_REASON)으로. → 건수. 라이브 구간은 그대로."""
+    from . import now_iso
+    from .db import tx
+    ids = [r["id"] for r in con.execute("SELECT id, file, units FROM segments WHERE status IN ('대기','실패','추출 중')")
+           if is_retro_seg(since, r["units"]) and skip_folder(c, r["file"])]
+    if ids:
+        with tx(con):
+            for i in ids:
+                con.execute("UPDATE segments SET status='성공', reason=?, updated_at=? WHERE id=?", (SKIP_REASON, now_iso(), i))
+    return len(ids)
 
 
 def rcfg(c):
