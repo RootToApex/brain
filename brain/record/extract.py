@@ -18,6 +18,7 @@ import os
 from . import EXTRACT_VER, KINDS, now_iso, parse_ts, today
 from .claude import ClaudeError, run_extract
 from .db import bump, meta_get, meta_set, tx
+from .search_text import CONTRACT as SEARCH_TEXT_CONTRACT, MAX_CHARS as SEARCH_TEXT_MAX_CHARS
 
 SCHEMA = {
     "type": "object",
@@ -27,7 +28,7 @@ SCHEMA = {
         "items": {"type": "array", "items": {
             "type": "object",
             "additionalProperties": False,
-            "required": ["kind", "msg", "quote", "speaker", "decider", "certainty", "axis", "title", "content", "lasting"],
+            "required": ["kind", "msg", "quote", "speaker", "decider", "certainty", "axis", "title", "content", "lasting", "search_text"],
             "properties": {
                 "kind": {"type": "string", "enum": KINDS},
                 "msg": {"type": "string", "description": "항목의 근거가 되는 본문 메시지 번호(m로 시작). c 번호(맥락 전용) 금지"},
@@ -40,6 +41,7 @@ SCHEMA = {
                 "axis": {"type": "string"},
                 "title": {"type": "string"},
                 "content": {"type": "string"},
+                "search_text": {"type": "string", "maxLength": SEARCH_TEXT_MAX_CHARS},
                 "lasting": {"type": "boolean", "description": "결정이면: 다음 세션·다음 작업에서도 지켜야 하는 규칙·방침·선택이면 true, "
                             "그 자리 진행 지시·이번 작업 순서·이번 PR 처리·일회성 승인이면 false. 결정 아닌 종류는 false"},
                 "scope": {"type": "string"},
@@ -135,6 +137,10 @@ axis 는 {axes} 중 하나. unresolved 는 빈 목록.
 대화 ({session}):
 {body}
 """
+
+PROMPT += '\n' + SEARCH_TEXT_CONTRACT
+PROMPT_SLIM += '\n' + SEARCH_TEXT_CONTRACT
+PROMPT_TS += '\n' + SEARCH_TEXT_CONTRACT
 
 # 트러블슈팅 신호(문제·원인·해결이 다 있는 응답만)
 TS_PROBLEM = r"(오류|에러|\berror\b|실패했|실패한|traceback|exception|버그|깨졌|멈췄|죽었)"
@@ -388,6 +394,8 @@ def session_label(c, seg):
 def extract_segment(con, c, seg, mode=None):
     """구간 하나 추출. 성공이면 (후보 수, meta), 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로.
     mode: slim(기본 — 오너 발화 중심 + 트러블슈팅 따로) / full(구간 전체, 모든 종류)."""
+    if not c.get("llm_extract", False):
+        raise ClaudeError("설정", "전체 추출 꺼짐(설정)")
     mode = mode or c.get("extract_mode", "slim")
     hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
     axes = " / ".join(c["axes"] + ["미정"])

@@ -169,7 +169,7 @@ def list_files(c):
     return sorted(out)
 
 
-def scan_file(con, c, path, since):
+def scan_file(con, c, path, since, changed=None):
     """새 줄을 읽어 messages 에 넣는다. 반환 (새 메시지 수, 파서 실패 수)."""
     try:
         st = os.stat(path)
@@ -216,6 +216,8 @@ def scan_file(con, c, path, since):
             if cur.rowcount:
                 new += 1
                 last = m["uuid"]
+                if changed is not None:
+                    changed.append(dict(m, file=path, line=lineno, location_kind='byte'))
                 link_captures(con, m)
         con.execute("""INSERT INTO files(path,offset,last_uuid,size,parse_errors,updated_at) VALUES(?,?,?,?,?,?)
           ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, last_uuid=COALESCE(excluded.last_uuid, files.last_uuid),
@@ -239,11 +241,11 @@ def link_captures(con, m):
                     (m["uuid"], m["session_id"], m["text"]))
 
 
-def collect(con, c, since):
+def collect(con, c, since, changed=None):
     tot_new = tot_err = 0
     bad = []
     for p in list_files(c):
-        n, e = scan_file(con, c, p, since)
+        n, e = scan_file(con, c, p, since, changed=changed)
         tot_new += n
         tot_err += e
         if e:

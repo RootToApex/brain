@@ -18,6 +18,8 @@ def call_claude(prompt, model="sonnet", timeout=300, kind="brain", c=None):
     from .record.claude import ClaudeError, _stream, child_env
     from .record.usage import guard_call, record_call
     c = c if c is not None else record_cfg()
+    if kind == "maintain" and not c.get("llm_extract", False):
+        raise BudgetBlocked("전체 추출 꺼짐(설정)")
     try:
         guard_call(c, kind)
     except ClaudeError as e:

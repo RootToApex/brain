@@ -248,6 +248,22 @@ def is_active(r, p=None):
     return r.get("status") not in CLOSED_STATUS.get(r.get("db"), ()) and not p.get(RETRACT_MARK)
 
 
+def current_search_body(r, p):
+    """현재 검색·주입용 본문. 일부 대체는 남은 범위만, 없으면 현재 후보 제외(None)."""
+    if r.get("status") == "일부 대체":
+        remaining = (p.get("남은 범위") or "").strip()
+        return "남은 범위: %s" % remaining if remaining else None
+    if r.get("db") == "note":
+        return p.get("근거 상세") or p.get("해결법") or p.get("내용") or ""
+    return p.get("내용") or p.get("다음 행동") or p.get("근거 상세") or p.get("해결법") or ""
+
+
+def search_sentence(r, p):
+    """검색 전용. 현재 원문과 지문이 맞는 검색 문장만 읽고, 나머지는 현재 본문으로."""
+    from .search_text import fresh
+    return p['검색 문장'] if fresh(r, p) else current_search_body(r, p)
+
+
 def shown_body(r, p, n=200):
     """주입·recall 에 보일 본문. 일부 대체 행은 '남은 범위'를 먼저(옛 내용이 대부분 폐기된 행)."""
     body = p.get("내용") or p.get("다음 행동") or p.get("근거 상세") or p.get("해결법") or ""
@@ -263,6 +279,8 @@ def build_props(c, cand, data, paths, source="정산"):
     title = (c.get("title_prefix") or "") + _strip_prefix(c, data.get("title") or cand.get("quote", "")[:60])
     p = {"제목": title[:200], "근거": evidence(cand), "축": cand.get("axis") or "미정",
          "출처": source, "기록 키": cand["req_key"]}
+    if data.get("documents"):
+        p["문서 반영"] = data["documents"]
     if p["축"] == "미정":
         review(p, "축 판정 안 됨(%s)" % (data.get("_axis_raw") or "-"))
     if data.get("_quote_mismatch"):
@@ -296,6 +314,12 @@ def build_props(c, cand, data, paths, source="정산"):
         kt = data.get("knowledge_type") or ("트러블슈팅" if data.get("symptom") else "TIL")
         p.update({"종류": kt, "검증": "초안", "내용": data.get("content", ""), "증상": data.get("symptom", ""),
                   "원인": data.get("cause", ""), "해결법": data.get("fix", ""), "결과": data.get("result", "")})
+    from .search_text import options, properties, source as search_source, validate
+    if options(c)['enabled'] and data.get('search_text'):
+        row = dict(title=p['제목'], db='note' if db == 'knowledge' else db,
+                   status=p.get('상태') or p.get('검증'), props=p)
+        if validate(search_source(row), data['search_text']):
+            p.update(properties(row, data['search_text']))
     return db, {k: v for k, v in p.items() if v not in ("", None)}
 
 
@@ -388,16 +412,16 @@ def enqueue(con, c, key, op, db, target, props, content, cand_id, location_s, al
 
 
 def merge_captures(con, c):
-    """훅 후보(승인 신호·선택지 답)를 원문 위치로 정산 후보와 묶는다. 정산이 못 뽑았으면 미확정+검토 후보로."""
+    """수집된 답 UUID로 훅 포착을 후보와 묶는다. 구간 추출과 무관하며 후보가 없으면 단독 미확정으로."""
     n = 0
     for cap in [dict(r) for r in con.execute("SELECT * FROM captures WHERE status='대기' AND answer_uuid IS NOT NULL")]:
-        seg = con.execute("SELECT s.status FROM messages m JOIN segments s ON s.id=m.seg_id WHERE m.uuid=?",
-                          (cap["answer_uuid"],)).fetchone()
-        if not seg or seg["status"] != "성공":
-            continue  # 정산이 아직 이 구간을 안 봤다
+        ans = con.execute("SELECT * FROM messages WHERE uuid=?", (cap["answer_uuid"],)).fetchone()
+        if not ans:
+            continue  # 원문 UUID가 수집되기 전에는 대기
         hits = [dict(r) for r in con.execute(
-            "SELECT * FROM candidates WHERE (src_uuid=? OR (proposal_uuid IS NOT NULL AND proposal_uuid=?)) AND kind IN ('결정','번복','철회','미결 논의')",
-            (cap["answer_uuid"], cap["proposal_uuid"] or "-"))]
+            "SELECT * FROM candidates WHERE src_uuid=? AND (kind IN ('결정','번복','철회','미결 논의') "
+            "OR EXISTS (SELECT 1 FROM json_each(candidates.paths) WHERE value='rec'))",
+            (cap["answer_uuid"],))]
         with tx(con):
             if hits:
                 for h in hits:
@@ -408,7 +432,6 @@ def merge_captures(con, c):
                     _patch_paths(con, h["req_key"], paths)
                 con.execute("UPDATE captures SET status='묶음', cand_id=? WHERE id=?", (hits[0]["id"], cap["id"]))
             else:
-                ans = con.execute("SELECT * FROM messages WHERE uuid=?", (cap["answer_uuid"],)).fetchone()
                 key = hashlib.sha1(("cap:%s:%s" % (cap["answer_uuid"], cap["path"])).encode()).hexdigest()[:20]
                 data = {"title": "%s: %s" % (cap["path"], (cap["answer_text"] or "")[:40]),
                         "content": "제안: %s\n답: %s" % ((cap["proposal_text"] or "")[:1500], cap["answer_text"] or ""),
@@ -886,9 +909,10 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None):
         t = _ws(text)
         hit = (q == t or q.rstrip(".!?~ ") == t.rstrip(".!?~ ")) if len(q) < 4 else (q in t)
         if hit:
-            i = (text or "").find(quote.strip())
-            a, b = (i, i + len(quote.strip())) if i >= 0 else (0, len(text or ""))
-            return {"ok": True, "uuid": mu, "start": a, "end": b, "session": sid, "ts": ts, "why": ""}
+            match = re.search(r"\s+".join(re.escape(w) for w in quote.strip().split()), text or "")
+            a, b = match.span() if match else (0, len(text or ""))
+            return {"ok": True, "uuid": mu, "start": a, "end": b, "quote": (text or "")[a:b],
+                    "session": sid, "ts": ts, "why": ""}
     return {"ok": False, "why": "인용이 %s 오너 메시지 %d개에 없음" % ("지정한" if uuid else "최근", len(msgs))}
 
 
@@ -906,3 +930,37 @@ def last_owner(con, c, session):
     for mu, _, ts, _ in msgs[:1]:
         return mu, ts
     return None, None
+
+
+def rec_proposal(con, c, session, owner_uuid, proposal_uuid=None):
+    """같은 세션의 오너 답 이전 허브 응답. 수집 전에는 세션 원문에서 찾는다."""
+    if not session or not owner_uuid:
+        return None
+    from .collect import ParseError, parse_line
+    msgs = {}
+    for path in _session_paths(con, c, session):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        m = parse_line(json.loads(line))
+                    except (ValueError, TypeError, ParseError):
+                        continue
+                    if m and m.get("session_id") == session and m.get("uuid"):
+                        msgs[m["uuid"]] = m
+        except OSError:
+            continue
+    for r in con.execute("SELECT uuid,role,text,ts FROM messages WHERE session_id=? ORDER BY ts,rowid", (session,)):
+        msgs[r["uuid"]] = dict(r)
+    ordered = sorted(msgs.values(), key=lambda m: m.get("ts") or "")
+    previous = []
+    for m in ordered:
+        if m["uuid"] == owner_uuid:
+            break
+        if m["role"] == "assistant":
+            previous.append(m)
+    else:
+        return None
+    if proposal_uuid:
+        return next((m for m in previous if m["uuid"] == proposal_uuid), None)
+    return previous[-1] if previous else None

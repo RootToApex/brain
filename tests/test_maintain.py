@@ -1,3 +1,4 @@
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import datetime
 import json
 import os
@@ -5,6 +6,7 @@ import re
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from brain import maintain as M  # noqa: E402
@@ -259,8 +261,9 @@ class T(unittest.TestCase):
                     "seeded": False, "_seed": {}}
             base.update(counts)
             called = []
-            go, why, rec, _ = M.auto(dict(M.DEFAULTS), check_fn=lambda *a: base,
-                                     run_fn=lambda: called.append(1), state_path=sp)
+            with mock.patch.object(M, "ensure_index"):
+                go, why, rec, _ = M.auto(dict(M.DEFAULTS), check_fn=lambda *a: base,
+                                         run_fn=lambda: called.append(1), state_path=sp)
             self.assertEqual((go, len(called)), (ran, 1 if ran else 0))
             self.assertTrue(os.path.exists(os.path.join(td, "last_check.json")))
             self.assertFalse(any(n.endswith("report.md") for _, _, fs in os.walk(td) for n in fs))  # 리포트는 안 만든다
@@ -309,6 +312,96 @@ class T(unittest.TestCase):
             p = os.path.join(td, "2026-10-01", "report.md")  # 같은 날 재실행(내용·mtime 변경) → 다시 알림
             os.utime(p, (os.stat(p).st_atime, os.stat(p).st_mtime + 10))
             self.assertIsNotNone(N.message(td))
+
+
+class DailyIndex(unittest.TestCase):
+    def setUp(self):
+        from brain import indexer
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.td = self.tmp.name
+        for module in (M, indexer):
+            p = mock.patch.object(module, "DATA", self.td)
+            p.start()
+            self.addCleanup(p.stop)
+        self.cfg = dict(M.DEFAULTS)
+
+    def auto_closed(self, check=None, run=None):
+        sp = os.path.join(self.td, "maintain", "state.json")
+        os.makedirs(os.path.dirname(sp), exist_ok=True)
+        with open(sp, "w") as f:
+            json.dump({"last_run": datetime.datetime.now().isoformat()}, f)
+        counts = {"new_merge": 0, "new_promote": 0, "deferred": 0,
+                  "broken_active": 0, "handoff_over": 0}
+        return M.auto(self.cfg, check_fn=check or (lambda *a: counts),
+                      run_fn=run or mock.Mock(), state_path=sp)
+
+    def test_closed_gate_refreshes_before_check_and_reuses_fresh_index(self):
+        from brain import indexer
+        ip = os.path.join(self.td, "index.json")
+        with open(ip, "w") as f:
+            f.write("{}")
+        os.utime(ip, (1, 1))
+
+        def build(**kw):
+            self.assertTrue(kw["embed"])
+            os.utime(ip, None)
+            return {"files": 0, "embed": {"new": 0}}
+
+        def check(*a):
+            self.assertGreater(os.stat(ip).st_mtime, 1)
+            return {"new_merge": 0, "new_promote": 0, "deferred": 0}
+
+        run = mock.Mock()
+        with mock.patch.object(indexer, "build", side_effect=build) as b:
+            self.assertFalse(self.auto_closed(check, run)[0])
+            M.ensure_index(self.cfg)  # run()의 중복 호출도 재생성하지 않는다
+            b.assert_called_once_with(embed=True)
+        run.assert_not_called()
+
+    def test_embed_failure_persists_and_is_visible_until_recovery(self):
+        from brain import indexer
+        from brain.record import hooks, status
+        from brain.record.db import connect
+        cfg = {"index_md_max_lines": 100}
+        with mock.patch.object(indexer, "collect", return_value=[]), \
+                mock.patch.object(indexer, "record_chunks", return_value=[]), \
+                mock.patch.object(indexer, "load_config", return_value=cfg), \
+                mock.patch("brain.embed.sync", side_effect=RuntimeError("ollama off")):
+            self.auto_closed()
+        with open(os.path.join(self.td, "maintain", "index_refresh.json")) as f:
+            rec = json.load(f)
+        self.assertEqual((rec["index"], rec["embed"]), ("success", "failed"))
+        self.assertTrue(os.path.exists(os.path.join(self.td, "index.json")))
+        con = connect(os.path.join(self.td, "test.db"))
+        self.addCleanup(con.close)
+        c = {"log": os.path.join(self.td, "record.log"), "start_inject_chars": 6000}
+        self.assertIn("ollama off", "\n".join(status.summary_lines(con, c)))
+        self.assertIn("ollama off", hooks.start_context(con, c))
+        with mock.patch.object(indexer, "build") as b:
+            M.ensure_index(self.cfg)
+            b.assert_not_called()
+        with mock.patch.object(M, "auto", return_value=(False, "관문 닫힘", {}, None)), \
+                mock.patch("builtins.print") as output:
+            self.assertEqual(M.main(["--auto"]), 1)
+            self.assertIn("ollama off", str(output.call_args_list))
+        os.utime(os.path.join(self.td, "index.json"), (1, 1))
+        with mock.patch.object(indexer, "build", return_value={"embed": {"new": 0}}):
+            M.ensure_index(self.cfg)
+        self.assertNotIn("ollama off", "\n".join(status.summary_lines(con, c)))
+
+    def test_skipped_embedding_and_locked_index_are_not_success(self):
+        from brain import indexer
+        for result, expected in (({"files": 1, "embed": {"skipped": "offline"}}, ("success", "skipped")),
+                                 ({"skipped": "locked"}, ("skipped", "skipped"))):
+            with mock.patch.object(indexer, "build", return_value=result):
+                self.auto_closed()
+            with open(os.path.join(self.td, "maintain", "index_refresh.json")) as f:
+                rec = json.load(f)
+            self.assertEqual((rec["index"], rec["embed"]), expected)
+            with mock.patch.object(M, "auto", return_value=(False, "관문 닫힘", {}, None)), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(M.main(["--auto"]), 1)
 
 
 if __name__ == "__main__":

@@ -62,7 +62,7 @@ def create(con, db, props, body="", display_id=None, notion_page_id=None, create
 
 
 def update(con, did, up, why="갱신"):
-    r = con.execute("SELECT props FROM records WHERE page_id=?", (did,)).fetchone()
+    r = con.execute("SELECT * FROM records WHERE page_id=?", (did,)).fetchone()
     if not r:
         return False
     props = json.loads(r["props"] or "{}")
@@ -72,6 +72,11 @@ def update(con, did, up, why="갱신"):
         if v is None:
             props.pop(k, None)  # None = 칸 지우기
     c = _cols(props)
+    if props.get('검색 문장'):
+        from .search_text import fresh
+        current = dict(r, title=c['title'], status=c['status'], props=props)
+        if not fresh(current, props):
+            props['검색 문장 상태'] = '갱신 필요'
     con.execute("""UPDATE records SET title=?,axis=?,status=?,kind=?,always_read=?,review=?,review_owner=?,review_date=?,
       props=?,updated_at=? WHERE page_id=?""", (c["title"], c["axis"], c["status"], c["kind"], c["always_read"], c["review"],
                                                c["review_owner"], c["review_date"], json.dumps(props, ensure_ascii=False),

@@ -1,4 +1,5 @@
 """기록 체계 시험(찾기·입력·처리). 임시 DB·임시 로그만."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import argparse
 import json
 import os

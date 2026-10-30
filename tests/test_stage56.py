@@ -1,5 +1,6 @@
 """기록 체계 단위 시험: 로컬 원본·가져오기 · 지식 발행 · 백업·복원 · POLICY 사본 · 대화 검색(시험 틀).
 모델·노션 호출은 전부 가짜. 실제 POLICY.md·노션·~/.claude 를 건드리지 않는다."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import json
 import os
 import sys
@@ -630,8 +631,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class TConvExpand(unittest.TestCase):
-    """질문 넓히기(캐시·RRF 합치기·모델 실패 시 원 질문만) · 교차 재정렬(섞기·실패 시 원래 순서)."""
+class TConvLocalSearch(unittest.TestCase):
+    """기본 혼합 검색 · 교차 재정렬(섞기·실패 시 원래 순서)."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -647,53 +648,13 @@ class TConvExpand(unittest.TestCase):
         now = time.mktime(time.strptime("2026-10-12", "%Y-%m-%d"))
         conv.build(days=30, out_dir=self.out, files=[f], now=now)
         self.cp = conv.Corpus(self.out)
-        self.cache = os.path.join(self.tmp, "mq.json")
         self.cfg = {"embed": {"topn": 50}, "rerank": {"url": "http://127.0.0.1:9", "autostart": False}}
-        self.calls = []
 
-    def runner(self, prompt):
-        self.calls.append(prompt)
-        return {"queries": ["repository naming", "폴더 이름 뭐로 하기로 했지", "repository naming", " 저장소   명칭 "]}
-
-    def test_expand_cache_no_second_call(self):
+    def test_default_matches_hybrid(self):
         q = "폴더 이름 뭐로 하기로 했지"
-        qs = conv.expand(q, cache_path=self.cache, runner=self.runner)
-        self.assertEqual(qs, ["repository naming", "저장소 명칭"])  # 원 질문·중복 빠짐, 공백 정리
-        self.assertEqual(len(self.calls), 1)
-        self.assertEqual(conv.expand(q, cache_path=self.cache, runner=self.runner), qs)
-        self.assertEqual(len(self.calls), 1)  # 같은 질문 → 캐시, 모델 재호출 0
-        with open(self.cache, encoding="utf-8") as fh:
-            self.assertIn(conv._mq_key(q, "haiku"), json.load(fh))
-        conv.expand("다른 질문", cache_path=self.cache, runner=self.runner)
-        self.assertEqual(len(self.calls), 2)
-
-    def test_model_failure_falls_back_to_original_only(self):
-        def boom(prompt):
-            self.calls.append(prompt)
-            raise ClaudeError("시간 초과", "90s")
-        q = "폴더 이름 뭐로 하기로 했지"
-        self.assertEqual(conv.expand(q, cache_path=self.cache, runner=boom), [])
-        self.assertFalse(os.path.exists(self.cache))  # 실패는 캐시 안 함 — 다음에 다시 시도
-        conv.expand(q, cache_path=self.cache, runner=boom)
-        self.assertEqual(len(self.calls), 2)
-        rs = conv.search_multi(q, 5, corpus=self.cp, cfg=self.cfg, cache_path=self.cache, runner=boom)
+        rs = conv.deep_search(q, 5, corpus=self.cp, cfg=self.cfg)
         base = conv.search(q, 5, mode="hybrid", corpus=self.cp, cfg=self.cfg)
-        self.assertEqual([r["uuid"] for r in rs], [r["uuid"] for r in base])
-        self.assertNotIn("넓히기", rs[0]["via"])
-
-    def test_rrf_merge_adds_rewrite_hits_keeps_original_top(self):
-        q = "폴더 이름"
-        base = [r["uuid"] for r in conv.search(q, 5, mode="hybrid", corpus=self.cp, cfg=self.cfg)]
-        self.assertNotIn("u3", base)  # 영어로만 적힌 메시지는 원 질문으로 못 찾음
-        rs = conv.search_multi(q, 5, corpus=self.cp, cfg=self.cfg, rewrites=["repository naming"])
-        got = [r["uuid"] for r in rs]
-        self.assertIn("u3", got)
-        self.assertEqual(got[:2], base[:2])  # 원 질문 상위 2 는 자리 유지
-        self.assertEqual(len(set(got)), len(got))
-        self.assertIn("넓히기1", rs[0]["via"])
-        # RRF 자체: 원 질문 가중이 크면 같은 순위에서 원 질문 쪽이 앞
-        from brain.embed import rrf
-        self.assertEqual([u for _, u in rrf([["a", "b"], ["c", "a"]], 60, [3.0, 1.0])], ["a", "b", "c"])
+        self.assertEqual(rs, base)
 
     def test_ce_rerank_blend_and_failure(self):
         rs = [{"uuid": "x%d" % i, "text": "t%d" % i, "role": "assistant", "via": "hybrid"} for i in range(4)]
@@ -718,8 +679,5 @@ class TConvExpand(unittest.TestCase):
         self.assertIs(conv.ce_rerank("q", rs, self.cfg, top=3), rs)
 
     def test_deep_search_survives_no_model_no_server(self):
-        def boom(prompt):
-            raise ClaudeError("실행 실패", "claude 없음")
-        rs = conv.deep_search("폴더 이름 뭐로 하기로 했지", 3, corpus=self.cp, cfg=self.cfg,
-                              cache_path=self.cache, runner=boom)
+        rs = conv.deep_search("폴더 이름 뭐로 하기로 했지", 3, corpus=self.cp, cfg=self.cfg)
         self.assertEqual(rs[0]["uuid"], "u1")

@@ -67,9 +67,20 @@ def failure_lines(con, days=7, c=None):
 
 def summary_lines(con, c, short=False):
     L = failure_lines(con, c=c)
+    if not c.get("llm_extract", False):
+        n = con.execute("SELECT COUNT(*) FROM segments WHERE status!='성공'").fetchone()[0]
+        L.append("전체 추출 꺼짐(설정) · 미처리 구간 %d · 정기 모델 검토 중지" % n)
+    docs = sum(1 for r in con.execute("SELECT props FROM records")
+               for d in json.loads(r["props"] or "{}").get("문서 반영", []) if d.get("status") == "미반영")
+    if docs:
+        L.append("문서 반영 대기 %d건 — 대상 문서를 확인한 뒤 반영 근거를 남긴다" % docs)
+    from ..maintain import index_refresh_warning
+    warning = index_refresh_warning()
+    if warning:
+        L.append(warning)
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
-        return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c)
+        return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c) + missed_lines(con, c)
     parts = []
     for s in STAGES:
         r = st.get(s)
@@ -82,6 +93,8 @@ def summary_lines(con, c, short=False):
     seg = {r["status"]: r["n"] for r in con.execute("SELECT status, COUNT(*) n FROM segments GROUP BY status")}
     backlog = seg.get("대기", 0) + seg.get("실패", 0) + seg.get("차단", 0)
     lag = "따라잡는 중" if seg.get("대기", 0) > 2 else "정상"
+    if not c.get("llm_extract", False):
+        lag = "전체 추출 꺼짐(설정)"
     if seg.get("차단"):  # 재시도 소진 — 같은 세션 뒤 구간이 순서 때문에 멈춰 있다
         from .worker import blocked_line
         L.append(blocked_line(con))
@@ -129,12 +142,14 @@ def _retro_unconfirmed(con):
 
 def missed_lines(con, c):
     """놓친 결정 찾기가 못 본 오너 메시지(밀린 건수)와 이어보기 지점 — 조용히 버리지 않고 보여 준다."""
-    from .review import missed_backlog
     try:
+        from .review import missed_backlog
         n, cur = missed_backlog(con)
     except Exception:
         return []
     per = c.get("review_missed_batch", 15) * c.get("review_missed_batches", 60)
+    if not c.get("llm_extract", False):
+        return ["놓친 결정 찾기: 아직 못 본 오너 메시지 %d개(이어보기 지점 %s) · 전체 추출 꺼짐(설정)" % (n, (cur or "처음")[:16])]
     return ["놓친 결정 찾기: 아직 못 본 오너 메시지 %d개(이어보기 지점 %s) · 주 1회 최대 %d개씩 사용량 예산 안에서" % (n, (cur or "처음")[:16], per)]
 
 
@@ -178,6 +193,9 @@ def usage_lines(con, c):
             w["retro"]["used"], r["weekly_cap_pct"])]
     p = retro_progress(con, c)
     if p:
+        if not c.get("llm_extract", False):
+            L.append("소급: 남은 구간 %d · 전체 추출 꺼짐(설정)" % p["left"])
+            return L
         L.append("소급: 남은 구간 %d · 주당 최대 %d구간(%s) · 지난 7일 처리 %d · 예상 완료 %s · 밤 %02d~%02d시만" % (
             p["left"], p["per_week"], p["basis"], p["done7"], p["eta"] or "-", r["hours"][0], r["hours"][1]))
     return L

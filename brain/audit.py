@@ -643,6 +643,9 @@ def shared_docs(fscores, a, first=()):
 def run(transcript, since=None, max_items=40, runner=None, now=None):
     t0 = time.time()
     cfg = load_config()
+    if not cfg.get("record", {}).get("llm_extract", False):
+        print("전체 추출 꺼짐(설정) — audit Claude 추출 생략")
+        return 0
     a = acfg(cfg)
     model, to = cfg["claude_model"], cfg["claude_timeout_sec"]
     if runner is None:
@@ -653,7 +656,8 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
     if not turns:
         print("트랜스크립트에 대화 텍스트가 없다.")
         return 0
-    if not os.path.exists(os.path.join(DATA, "chunks.jsonl")):
+    from .indexer import document_generation
+    if not os.path.exists(os.path.join(document_generation(DATA), "chunks.jsonl")):
         build(cfg)
     items, st = extract_items(turns, a, meter, max_items)
     if not items and st["errors"]:

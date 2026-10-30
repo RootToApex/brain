@@ -167,6 +167,30 @@ def _brief(st):
     return " · ".join(parts)
 
 
+def _sync_vectors(con, c, res):
+    if not c.get("vectors", True) and not c.get('semantic_tick', False):
+        return
+    try:
+        from .. import load_config
+        if c.get('semantic_tick', False):
+            from .semantic import tick
+            conf = load_config()
+            conf['record'] = c
+            res['semantic_tick'] = tick(conf, record_con=con)
+            return
+        from .vectors import sync_records, projection_config, projection_enabled
+        conf = load_config()
+        conf["record"] = c
+        res["record_vectors"] = sync_records(con, conf)
+        stage_ok(con, "기록 벡터", str(res["record_vectors"]))
+        if projection_enabled(conf):
+            res['record_projections'] = sync_records(con, projection_config(conf))
+            stage_ok(con, '기록 투영 벡터', str(res['record_projections']))
+    except Exception as e:
+        stage_err(con, "기록 벡터", "변환", type(e).__name__)
+        res["record_vectors_error"] = type(e).__name__
+
+
 def run(c=None, no_sync=False, extract=True, send=True):
     """작업자 한 회차. 안의 모든 claude 호출(노션 중계·POLICY 사본 등)이 전역 cfg() 가 아니라 이 c 로 관문·기록한다(guard_cfg)."""
     from .usage import guard_cfg
@@ -176,6 +200,8 @@ def run(c=None, no_sync=False, extract=True, send=True):
 
 
 def _run(c, no_sync, extract, send):
+    llm_extract = c.get("llm_extract", False)
+    extract = extract and llm_extract
     try:
         fd = acquire(c)
     except Locked:
@@ -184,6 +210,8 @@ def _run(c, no_sync, extract, send):
     stop_at = t0 + c["run_max_sec"]
     con = connect(c["db"])
     res = {"cost": 0.0}
+    if not llm_extract:
+        res["extract"] = "전체 추출 꺼짐(설정)"
     cost_box = []
     try:
         prev = meta_get(con, "run_open")
@@ -194,6 +222,8 @@ def _run(c, no_sync, extract, send):
         if not since:
             since = now_iso()
         meta_set(con, "since", since)
+        if not no_sync:
+            _sync_vectors(con, c, res)  # 매 시작 전체 대조: 로그 밖 변경도 exact hash로 복구
         from .send import allow_ids
         ids = allow_ids(con, c)
         # 설정 git(로컬, 모델 호출 없음)
@@ -219,8 +249,8 @@ def _run(c, no_sync, extract, send):
         except Exception as e:
             stage_err(con, "수집", "작업자", e)
         # 모델을 부를 일이 있을 때만 인증 확인 — 구독(claude.ai)이 아니면 모델 호출 0(API 과금 경로 차단)
-        need = con.execute("SELECT (SELECT COUNT(*) FROM segments WHERE status IN ('대기','실패','추출 중')) + "
-                           "(SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄'))").fetchone()[0]
+        need = (extract and con.execute("SELECT COUNT(*) FROM segments WHERE status IN ('대기','실패','추출 중')").fetchone()[0]) or (
+            send and con.execute("SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄')").fetchone()[0])
         # 야간 일(하루 1회): GitHub 사본(로컬 할 일) · 지식 발행 · 백업 보관본 · 대화 색인. 결정·할 일은 로컬 원본이라 노션 동기화 없음
         from . import policy
         night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"]) and in_night(c)
@@ -242,11 +272,12 @@ def _run(c, no_sync, extract, send):
                 extract = send = False
         # 건너뛸 프로젝트 폴더의 소급 구간은 모델 없이 넘긴다(시간대·예산과 무관 — 호출이 없다)
         from .usage import rcfg as _rcfg, skip_retro_segments
-        if _rcfg(c)["enabled"]:
+        if llm_extract and _rcfg(c)["enabled"]:
             res["retro_skipped_folders"] = skip_retro_segments(con, c, since)
         # 순서가 뒤집혔던 뒤 구간: 앞 구간이 다 끝났으면 거두고 다시 대기로(모델 호출 없음)
         try:
-            res["reorder_released"] = release_reordered(con)
+            if llm_extract:
+                res["reorder_released"] = release_reordered(con)
         except Exception as e:
             stage_err(con, "추출", "순서 재추출", e)
         # 추출
@@ -344,7 +375,8 @@ def _run(c, no_sync, extract, send):
                 stage_ok(con, "추출", "구간 %d" % ok)
         # 재시도를 다 쓴 구간은 '차단'으로 표시하고 경고 — 같은 세션 뒤 구간이 순서 보류로 조용히 멈추지 않게
         try:
-            mark_blocked(con, c)
+            if llm_extract:
+                mark_blocked(con, c)
             bl = blocked_line(con)
             if bl:
                 res["blocked"] = bl
@@ -359,6 +391,8 @@ def _run(c, no_sync, extract, send):
             stage_ok(con, "행", str(res["rows"]))
         except Exception as e:
             stage_err(con, "행", "작업자", e)
+        if not no_sync:
+            _sync_vectors(con, c, res)  # 행 갱신 commit 뒤; 실패해도 전송 단계와 분리
         # 전송
         if send:
             from .send import mark_stale_sent, resolve_uncertain, retry_failed, send_creates
@@ -405,6 +439,7 @@ def _run(c, no_sync, extract, send):
             except Exception as e:
                 stage_err(con, "백업", "백업", e)
             meta_set(con, "last_sync", now_iso())
+            _sync_vectors(con, c, res)
         if night_conv:  # 대화 색인·임베딩 — 실패하면 last_conv_sync 를 안 올려 다음 회차에 다시(실패는 상태·카운터에 남김)
             try:
                 from .. import conv

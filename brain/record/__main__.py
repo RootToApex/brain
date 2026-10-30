@@ -37,7 +37,7 @@ def cmd_rec(a, c):
     from .check import check_payload
     from .hooks import wake_worker
     from .rows import (_append_review, body_md, build_props, ds_of, enqueue, last_owner, location, make_valid,
-                       resolve_target, review, verify_owner_quote)
+                       rec_proposal, resolve_target, review, verify_owner_quote)
     from .send import allow_ids
     kind = {"할일": "할 일", "할 일": "할 일", "결정": "결정", "지식": "지식", "번복": "번복", "철회": "철회",
             "미결": "미결 논의"}.get(a.kind)
@@ -54,6 +54,7 @@ def cmd_rec(a, c):
     src_uuid, sa, sb, ts = a.message_uuid, 0, 0, None
     if ver["ok"]:
         src_uuid, sa, sb, ts = ver["uuid"] or a.message_uuid, ver["start"], ver["end"], ver["ts"]
+        quote = ver["quote"]
     near = None
     if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 행의 '중복 의심' 표시용)
         nu, nts = last_owner(con, c, a.session)
@@ -64,6 +65,11 @@ def cmd_rec(a, c):
     if not session and src_uuid:
         r = con.execute("SELECT session_id FROM messages WHERE uuid=?", (src_uuid,)).fetchone()
         session = r["session_id"] if r else ""
+    proposal_uuid = getattr(a, "proposal_uuid", "")
+    proposal = rec_proposal(con, c, session, src_uuid, proposal_uuid)
+    if proposal_uuid and not proposal:
+        print("거부: 같은 세션의 오너 답 이전 허브 제안 UUID를 못 찾음", file=sys.stderr)
+        return 1
     want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
     fail = None
     if want and a.decider != "오너":
@@ -73,11 +79,16 @@ def cmd_rec(a, c):
     cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
             "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
             "speaker": "오너" if confirmed else "허브", "decider": a.decider,
-            "certainty": "승인" if confirmed else "제안", "axis": axis, "proposal_quote": "", "proposal_uuid": None}
+            "certainty": "승인" if confirmed else "제안", "axis": axis,
+            "proposal_quote": proposal["text"] if proposal else "", "proposal_uuid": proposal["uuid"] if proposal else None}
     data = {"title": a.title, "content": a.content, "reason": a.reason or "", "scope": a.scope or "",
             "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
             "related": a.related or "", "withdraw_reason": a.withdraw_reason or "", "knowledge_type": a.ktype or "",
             "remaining_scope": a.remaining or "", "partial": bool((a.remaining or "").strip())}
+    docs = [{"path": path, "status": "반영" if getattr(a, "doc_applied", False) else "미반영",
+             "evidence": getattr(a, "doc_evidence", "")} for path in getattr(a, "doc", [])]
+    if docs:
+        data["documents"] = docs
     if near:
         data["_near_msg"] = near
     if a.axis and a.axis not in c["axes"]:
@@ -97,10 +108,10 @@ def cmd_rec(a, c):
     with tx(con):
         resolve_target(con, kind, data, props)  # 대상 표시(대체한 결정) — 옛 행 전이는 유효가 될 때 make_valid 가
         con.execute("""INSERT OR IGNORE INTO candidates(req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,
-          axis,data,paths,session_id,ts,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+          axis,data,paths,session_id,ts,status,created_at,proposal_uuid,proposal_quote) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (key, kind, cand["quote"], src_uuid, sa, sb, cand["speaker"], a.decider,
                      cand["certainty"], cand["axis"], json.dumps(data, ensure_ascii=False), json.dumps(["rec"]),
-                     cand["session_id"], cand["ts"], "행됨", now_iso()))
+                     cand["session_id"], cand["ts"], "행됨", now_iso(), cand["proposal_uuid"], cand["proposal_quote"]))
         cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
         st = enqueue(con, c, key, "create", db, ds_of(c, db), props, content, cid, location(con, src_uuid, sa, sb),
                      allow_ids(con, c))
@@ -114,7 +125,18 @@ def cmd_rec(a, c):
                 rp = {}
                 review(rp, fail, owner="허브", nxt="오너 원문을 찾아 brain-rec confirm --quote(또는 --message-uuid)")
                 _append_review(con, mine, rp)
-    did = con.execute("SELECT display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
+    did = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
+    if did and c.get('vectors', True):
+        try:
+            from .. import load_config
+            from .vectors import project_row, repair_rows
+            vector_cfg = load_config()
+            vector_cfg = dict(vector_cfg, record=dict(vector_cfg.get('record', {}), **c))
+            row = project_row(dict(con.execute('SELECT * FROM records WHERE page_id=?', (did['page_id'],)).fetchone()))
+            if row is not None:
+                repair_rows([row], vector_cfg)
+        except Exception:
+            pass  # 기록은 이미 commit됐다. 벡터 실패가 등록 성공을 바꾸지 않는다.
     print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st,
                                          (did["status"] if did else None) or props.get("상태") or props.get("검증"),
                                          ", 옛 행 %s → %s" % moved if moved else "",
@@ -311,6 +333,9 @@ def cmd_reextract(a, c):
 
 
 def _reextract(a, c):
+    if not c.get("llm_extract", False):
+        print("전체 추출 꺼짐(설정) — 기존 구간·기록 유지")
+        return 1
     from .claude import ClaudeError, logged_probe
     from .extract import extract_segment, retract_segments
     from .rows import merge_captures, plan_rows
@@ -740,6 +765,17 @@ def cmd_review(a, c):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="brain.record")
     sp = ap.add_subparsers(dest="cmd", required=True)
+    stxt = sp.add_parser('search-text', help='검색 문장 채우기(기본 꺼짐, 원문 보존)')
+    stxt.add_argument('--limit', type=int)
+    stxt.add_argument('--ids', nargs='+', help='표시 ID 목록(공백 또는 쉼표 구분)')
+    stxt.add_argument('--dry-run', action='store_true', help='모델·예산 조회 없이 대상과 예상 입력 글자 수만')
+    stxt.add_argument('--enable', action='store_true', help='이번 명령에서만 명시적으로 생성 켬')
+    stxt.add_argument('--sample', type=int, help='자동 주입 대상 풀의 균등 무작위 표본 크기')
+    stxt.add_argument('--seed', type=int, default=1026)
+    stxt.add_argument('--review-out', help='명시적으로 원문·생성문을 저장할 새 허브 로컬 JSONL 파일')
+    st = sp.add_parser('semantic-tick', help='로컬 대화 의미 색인 한 회차(전송·추출 없음)')
+    st.add_argument('--fixture')
+    st.add_argument('--json', action='store_true')
     w = sp.add_parser("worker")
     w.add_argument("--no-sync", action="store_true")
     w.add_argument("--no-send", action="store_true")
@@ -759,6 +795,10 @@ def main(argv=None):
         r.add_argument("--" + k, default="")
     r.add_argument("--always", action="store_true", help="결정: 항상 읽기(시작 훅 주입)")
     r.add_argument("--no-wake", action="store_true")
+    r.add_argument("--proposal-uuid", default="", help="승인 대상 허브 메시지 UUID(생략하면 같은 세션의 직전 응답)")
+    r.add_argument("--doc", action="append", default=[], help="반영할 문서 경로(여러 번 지정 가능, 기본 미반영)")
+    r.add_argument("--doc-applied", action="store_true", help="지정 문서의 반영 여부를 명시 표시")
+    r.add_argument("--doc-evidence", default="", help="문서 반영 근거 위치")
     rc = sp.add_parser("recall")
     rc.add_argument("axis")
     rc.add_argument("words", nargs="*")
@@ -820,7 +860,41 @@ def main(argv=None):
     i = sp.add_parser("init")
     i.add_argument("--since")
     a = ap.parse_args(argv)
+    if a.cmd == 'semantic-tick':
+        from .semantic import tick
+        if a.fixture:
+            from pathlib import Path
+            fixture = Path(a.fixture)
+            with (fixture / 'messages.json').open(encoding='utf-8') as f:
+                messages = json.load(f)
+            conf = {'embed': {'model': 'fixture', 'max_chars': 2000}, 'record': {'vectors': False}}
+            res = tick(conf, out_dir=str(fixture / 'semantic'), messages=messages,
+                       embed_fn=lambda ts: [[1.0, 0.0] for _ in ts])
+        else:
+            res = tick()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
     c = cfg()
+    if a.cmd == 'search-text':
+        import sqlite3
+        from urllib.parse import quote
+        from .search_text import backfill, options as search_text_options
+        if a.enable:
+            c = dict(c, search_text=dict(search_text_options(c), enabled=True))
+        # dry-run/꺼짐은 스키마 생성·DB journal 변경조차 하지 않는다.
+        if a.dry_run or not search_text_options(c)['enabled']:
+            con = sqlite3.connect('file:' + quote(os.path.abspath(os.path.expanduser(c['db']))) + '?mode=ro', uri=True)
+            con.row_factory = sqlite3.Row
+        else:
+            con = connect(c['db'])
+        try:
+            ids = [x for part in a.ids for x in part.split(',') if x] if a.ids is not None else None
+            result = backfill(con, c, limit=a.limit, dry_run=a.dry_run, ids=ids, sample=a.sample, seed=a.seed,
+                              review_out=a.review_out)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0 if not result.get('stopped') and not result.get('oversized') else 1
+        finally:
+            con.close()
     if a.cmd == "worker":
         from .worker import run
         res = run(c, no_sync=a.no_sync, extract=not a.no_extract, send=not a.no_send)

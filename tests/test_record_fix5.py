@@ -1,5 +1,6 @@
 """기록 체계 회귀 시험 — 결함마다 재현을 하나씩 둔다(고치기 전 실패 → 고친 뒤 통과).
 임시 DB·임시 로그·임시 표식 파일만 쓴다(운영 DB·운영 usage_log·노션·모델 호출 없음). 전역 cfg() 는 부르지 않는다."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import argparse
 import json
 import os

@@ -9,6 +9,7 @@ import os
 from .. import ROOT, load_config
 
 DEFAULTS = {
+    "llm_extract": False,                             # 전체 재독 추출·정기 모델 검토는 명시적으로 켤 때만
     "db": "~/.local/state/brain/record.db",
     "lock": "~/.local/state/brain/record.lock",
     "log": "~/.local/state/brain/record.log",
@@ -75,6 +76,10 @@ DEFAULTS = {
     "approval_max_chars": 60,
     "inject_max": 5,
     "inject_min_score": 3.0,
+    "inject_mode": "semantic",
+    "inject_candidate": "B",                            # 기본 후보
+    "inject_threshold": 0.55,
+    "inject_deadline_sec": 1.0,
     "start_inject_chars": 6000,
     "copy_stale_hours": 48,
     "review_overdue_days": 7,
@@ -91,7 +96,13 @@ DEFAULTS = {
     "policy": {"enabled": True, "path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet"},
     "conv_days": None,                                 # 대화 색인 범위(None = 남은 대화 전부)
     "conv_embed": True,                                # 야간 대화 색인 뒤 새 조각만 bge-m3 임베딩
+    "vectors": True,                                   # 현재 기록 의미 검색 기본 켬
+    "vector_dir": "~/.local/state/brain/record_vectors",
+    "semantic_tick": False,                            # 설정에서 켬
+    "semantic_dir": os.path.join(ROOT, 'data', 'conv'),
     "review_model": "haiku",                           # 주간 검토 판정 모델
+    "search_text": {"enabled": False, "model": "haiku", "batch_size": 8, "max_input_chars": 24000,
+                    "hours": [1, 7], "nightly_calls": 25, "weekly_calls": 100},
     "rec_quote_recent": 30,                            # rec 인용 대조: --session 의 최근 오너 메시지 몇 개에서 찾나
     "rec_near_min": 20,                                # 정산 행에 '중복 의심' 표시만(흡수 안 함): 같은 세션 이 분 안의 rec 행이면서
     "rec_near_sim": 0.1,                               # 유사도(trigram jaccard) 이 값 이상이거나, 같은 원문 메시지일 때

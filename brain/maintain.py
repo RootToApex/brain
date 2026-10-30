@@ -316,7 +316,8 @@ def broken_refs(text, known_names, home=None):
 
 
 def broken_ref_proposals(cfg):
-    with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+    from .indexer import document_generation
+    with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
     mem = [r["path"] for r in recs if r["axis"].startswith("memory:")]
     files = sorted(set(mem) | set(glob.glob(expand(cfg["handoff_glob"]))))
@@ -867,16 +868,41 @@ def render_details(date, dry, P, stats):
 
 # ───────────────────────── 실행 ─────────────────────────
 def ensure_index(cfg):
-    ip = os.path.join(DATA, "index.json")
+    from .indexer import document_generation
+    ip = os.path.join(document_generation(DATA), "index.json")
     age_h = (time.time() - os.stat(ip).st_mtime) / 3600 if os.path.exists(ip) else 1e9
     if age_h > cfg["index_max_age_hours"]:
-        from .indexer import build
-        build()
+        from .indexer import atomic_write, build
+        rec = {"checked": datetime.datetime.now().isoformat(timespec="seconds")}
+        try:
+            result = build(embed=True)
+            rec["result"] = result
+            rec["index"] = "skipped" if result.get("skipped") else "success"
+            emb = result.get("embed", {})
+            rec["embed"] = ("failed" if result.get("embed_error") else
+                            "skipped" if result.get("skipped") or "embed" not in result or emb.get("skipped") else "success")
+            rec["detail"] = result.get("embed_error") or result.get("skipped") or emb.get("skipped") or ""
+        except Exception as e:
+            rec.update(index="failed", embed="skipped", detail="%s: %s" % (type(e).__name__, e))
+        path = os.path.join(DATA, "maintain", "index_refresh.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        atomic_write(path, json.dumps(rec, ensure_ascii=False, indent=1))
+
+
+def index_refresh_warning():
+    """최근 문서 갱신의 미해결 실패·건너뜀: 다음 성공까지 시작 주입·상태 점검에 표시."""
+    rec = _load(os.path.join(DATA, "maintain", "index_refresh.json"))
+    if rec.get("index") in ("failed", "skipped") or rec.get("embed") in ("failed", "skipped"):
+        return "⚠ 문서 갱신 %s: 색인 %s · 임베딩 %s · %s" % (
+            rec.get("checked", ""), rec["index"], rec["embed"], rec.get("detail") or "임베딩 결과 없음")
+    return None
 
 
 def run(dry_run=False, max_calls=None, runner=None, today=None):
     t0 = time.time()
-    cfg = mcfg(load_config())
+    source_cfg = load_config()
+    llm_extract = source_cfg.get("record", {}).get("llm_extract", False)
+    cfg = mcfg(source_cfg)
     if max_calls is not None:
         cfg["max_llm_calls"] = max_calls
     today = today or datetime.date.today()
@@ -884,7 +910,7 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     ensure_index(cfg)
     out_dir = os.path.join(DATA, "maintain", date)
     os.makedirs(out_dir, exist_ok=True)
-    budget = Budget(0 if dry_run else cfg["max_llm_calls"], runner, cfg["timeout_sec"])
+    budget = Budget(0 if dry_run or not llm_extract else cfg["max_llm_calls"], runner, cfg["timeout_sec"])
     state = load_state()
     done = set(state["done"])
 
@@ -896,7 +922,7 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     handoff, skipped = handoff_proposals(cfg, today)
     broken = broken_ref_proposals(cfg)
     rules, covered, pstats, deferred_merges, rejected = [], [], {}, [], 0
-    if not dry_run:
+    if not dry_run and llm_extract:
         cands = promote_groups(docs, cfg["copy_body_jaccard"])
         rules, covered, pstats = run_promote(cands, budget, cfg, done)
         deferred_merges, rejected = run_merges(merges, budget, cfg, done, by_path)
@@ -920,7 +946,7 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
         f.write(render_report(date, dry_run, P, stats, cfg))
     with open(os.path.join(out_dir, "details.md"), "w", encoding="utf-8") as f:
         f.write(render_details(date, dry_run, P, stats))
-    if not dry_run:
+    if not dry_run and llm_extract:
         cutoff = (today - datetime.timedelta(days=56)).isoformat()
         state["done"] = {k: v for k, v in state["done"].items() if v >= cutoff}
         state["seen"] = {"merge": [m["key"] for m in merges], "promote": _promote_keys(cands, cfg)}
@@ -988,8 +1014,9 @@ def auto_decide(c, days, cfg):
 
 
 def auto(cfg=None, check_fn=None, run_fn=None, today=None, state_path=None, now=None):
-    """기계 점검만 먼저 한다. 기준을 넘으면 정식 실행(run_fn), 아니면 last_check.json 에 숫자만 남기고 조용히 끝낸다."""
+    """매일 색인·임베딩 갱신 후 기계 점검. 기준을 넘을 때만 정식 실행(run_fn)."""
     cfg = cfg or mcfg(load_config())
+    ensure_index(cfg)
     today = today or datetime.date.today()
     state_path = state_path or os.path.join(DATA, "maintain", "state.json")
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
@@ -1028,12 +1055,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.auto:
         go, why, rec, res = auto()
+        warning = index_refresh_warning()
+        if warning:
+            print(warning, file=sys.stderr)
         if not go:
+            if warning:
+                return 1
             print("조용히 종료: %s | %s" % (why, json.dumps({k: rec[k] for k in ("new_merge", "new_promote", "deferred", "broken_active", "handoff_over")}, ensure_ascii=False)))
             return 0
         P, st, d = res
         print("정식 실행(%s) → %s/report.md  (%.1fs · 호출 %d회 · $%.4f)" % (why, short(d), st["sec"], st["calls"], st["cost"]))
-        return 0
+        return 1 if warning else 0
     P, st, d = run(a.dry_run, a.max_calls)
     print("→ %s/report.md  (%.1fs · 호출 %d회 · $%.4f)" % (short(d), st["sec"], st["calls"], st["cost"]))
     return 0

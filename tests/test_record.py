@@ -1,4 +1,5 @@
 """기록 체계(brain.record) 단위 시험. 모델·노션·gh 호출은 가짜로 바꾼다."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import json
 import os
 import subprocess
@@ -19,6 +20,7 @@ SINCE = "2026-10-01T00:00:00Z"
 
 def mk_cfg(tmp):
     c = json.loads(json.dumps(DEFAULTS))
+    c["llm_extract"] = True  # 기존 full + sonnet 계약 시험은 명시적으로 켠 설정
     c["require_subscription"] = False
     c.update({"db": os.path.join(tmp, "rec.db"), "lock": os.path.join(tmp, "rec.lock"), "log": os.path.join(tmp, "rec.log"),
               "projects_glob": os.path.join(tmp, "projects", "*", "*.jsonl"),
@@ -31,6 +33,7 @@ def mk_cfg(tmp):
     c["blog"] = {"enabled": False, "globs": []}
     c["report"] = {"enabled": False, "files": []}
     c["conv_embed"] = False
+    c["vectors"] = False  # rec 즉시 벡터 훅도 실제 모델을 호출하지 않게(전용 시험은 별도)
     c["backup"] = {"dir": os.path.join(tmp, "backup"), "keep": {}}
     c["budget"] = {"enabled": False}  # 실제 사용량 파일에 시험 결과가 흔들리지 않게(예산 시험은 따로)
     with open(c["allowlist"], "w") as f:

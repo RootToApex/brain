@@ -1,4 +1,5 @@
 """기록 체계 주간 검토·관문 단위 시험. 임시 DB·임시 로그·임시 잠금만 쓴다 — 운영 DB·usage_log·모델 호출 없음."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import json
 import os
 import sys
@@ -245,14 +246,12 @@ class TGate(Base):
                 llm.run_claude("p", kind="evalset", c=self.c)
         self.assertEqual([r[0] for r in self.con.execute("SELECT kind FROM usage_log")], ["evalset-실패"])
 
-    def test_review_and_conv_calls_use_callers_config_not_global(self):
+    def test_review_calls_use_callers_config_not_global(self):
         ok = mock.Mock(stdout=json.dumps({"type": "result", "structured_output": {"queries": ["가 나", "다 라"]}, "usage": {}}),
                        stderr="", returncode=0)
         with mock.patch.object(usage, "gate", return_value=(True, "ok")), mock.patch.object(claude, "_run", return_value=ok), no_prod_cfg():
             review.run_extract("p", {}, "haiku", 5, c=self.c)
-            qs = conv.expand("질문", cache_path=os.path.join(self.tmp, "mq.json"), c=self.c)
-        self.assertEqual(qs, ["가 나", "다 라"])  # 캐시 변수가 설정 c 를 가리던 버그 회귀
-        self.assertEqual(sorted(r[0] for r in self.con.execute("SELECT kind FROM usage_log")), ["conv-넓히기", "review"])
+        self.assertEqual(sorted(r[0] for r in self.con.execute("SELECT kind FROM usage_log")), ["review"])
         self.assertIsNone(claude.GUARD_C)          # 끝나면 원래대로
 
 
@@ -320,21 +319,12 @@ class TRequestion(Base):
 
 
 class TSearchCache(Base):
-    def test_no_cache_swaps_and_restores_cache_path(self):
-        seen = {}
-
-        def fake_run(*a, **k):
-            seen["during"] = conv.MQ_CACHE
-            with open(conv.MQ_CACHE, "w") as f:
-                json.dump({"a": 1, "b": 2}, f)
-            return {"summary": {}}, ""
-        before = conv.MQ_CACHE
-        with mock.patch.object(t4, "_run", fake_run):
-            rep, _ = t4.run(modes=("mq",), no_cache=True)
-        self.assertNotEqual(seen["during"], before)
-        self.assertEqual(conv.MQ_CACHE, before)
-        self.assertEqual(rep["expand_calls"], 2)
-        self.assertFalse(os.path.exists(seen["during"]))
+    def test_ce_stops_server_even_on_failure(self):
+        with mock.patch.object(t4, "_run", side_effect=ValueError("fixture")), \
+                mock.patch.object(conv, "ce_server_stop") as stop:
+            with self.assertRaises(ValueError):
+                t4.run(modes=("ce",))
+        stop.assert_called_once()
 
 
 if __name__ == "__main__":

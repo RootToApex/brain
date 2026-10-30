@@ -1,55 +1,71 @@
 {
-  "roots": [
-    {
-     "path": "~/notes",
-     "axis": "notes"
-    },
-    {
-     "path": "~/docs",
-     "axis": "docs"
-    }
-  ],
-  "files": [
-    {
-      "path": "~/.claude/CLAUDE.md",
-      "axis": "global"
-    }
-  ],
-  "rules_dir": "~/.claude/rules",
-  "memory_glob": "~/.claude/projects/*/memory",
-  "memory_exclude_dir_regex": "^-private-",
-  "exclude_dirs": [
-    "node_modules",
-    ".git",
-    "archive",
-    "_archive",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "build",
-    "dist"
-  ],
-  "max_file_bytes": 61440,
-  "chunk_max_lines": 80,
-  "recency_days": 30,
-  "recency_boost": 0.1,
-  "index_md_max_lines": 300,
-  "dupe_jaccard": 0.5,
-  "rules_doc": "~/notes/rules.md",
-  "claude_model": "sonnet",
-  "claude_timeout_sec": 300,
-  "embed": {
-    "model": "bge-m3",
-    "url": "http://localhost:11434",
-    "max_chars": 2000,
-    "keep_alive": "30m",
-    "timeout_sec": 120,
-    "query_timeout_sec": 8,
-    "topn": 100,
-    "rrf_k": 60,
-    "weights": [
-      0.5,
-      1
-    ]
+ "roots": [
+  {
+   "path": "~/notes",
+   "axis": "notes"
+  },
+  {
+   "path": "~/docs",
+   "axis": "docs"
   }
+ ],
+ "files": [
+  {
+   "path": "~/.claude/CLAUDE.md",
+   "axis": "global"
+  }
+ ],
+ "rules_dir": "~/.claude/rules",
+ "memory_glob": "~/.claude/projects/*/memory",
+ "memory_exclude_dir_regex": "^-private-|^-Users-dev-playground",
+ "exclude_dirs": [
+  "node_modules",
+  ".git",
+  "archive",
+  "_archive",
+  ".venv",
+  "venv",
+  "__pycache__",
+  "build",
+  "dist"
+ ],
+ "max_file_bytes": 61440,
+ "chunk_max_lines": 80,
+ "splitter_version": 2,
+ "chunk_overlap": 100,
+ "recency_days": 30,
+ "recency_boost": 0.1,
+ "index_md_max_lines": 300,
+ "dupe_jaccard": 0.5,
+ "rules_doc": "~/notes/rules.md",
+ "claude_model": "sonnet",
+ "claude_timeout_sec": 300,
+ "embed": {
+  "model": "bge-m3",
+  "url": "http://localhost:11434",
+  "max_chars": 2000,
+  "keep_alive": "30m",
+  "timeout_sec": 120,
+  "query_timeout_sec": 8,
+  "topn": 100,
+  "rrf_k": 60,
+  "weights": [
+   0.5,
+   1
+  ]
+ },
+ "claude_app_export": "~/exports/claude-app/raw",
+ "record": {
+  "llm_extract": false,
+  "semantic_tick": true,
+  "vectors": true,
+  "inject_mode": "semantic",
+  "inject_candidate": "B",
+  "inject_max": 3,
+  "inject_threshold": 0.55,
+  "inject_deadline_sec": 1.0,
+  "vector_dir": "~/.local/state/brain/record_vectors",
+  "search_text": {"enabled": false},
+  "exclude_project_regex": "^-private-|brain-claude-cwd$|^-Users-dev-playground"
+ }
 }

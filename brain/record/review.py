@@ -24,6 +24,9 @@ def run_extract(prompt, schema, model, timeout, c=None):
     """주간 검토의 모델 호출은 모두 사용량 관문(예산)을 지나고 usage_log 에 남는다. 막히면 ClaudeError('사용량 예산').
     c 를 주면 그 설정(DB)으로 관문·기록 — 전역 cfg() 의 운영 usage_log 에 쓰지 않는다."""
     from .usage import guard_cfg
+    from . import cfg
+    if not (c if c is not None else cfg()).get("llm_extract", False):
+        raise ClaudeError("설정", "전체 추출 꺼짐(설정)")
     with guard_cfg(c):
         return _run_extract(prompt, schema, model, timeout, kind="review")
 
@@ -93,6 +96,8 @@ def source_window(con, uuid, before=2, after=2, max_chars=3000):
 def judge_notes(con, c, cost_box, model=None, limit=40, batch=5):
     """→ 통계. 판정한 행에는 '주간 검토 판정' 을 남겨 같은 내용을 다시 판정하지 않는다."""
     from . import local
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     model = model or c.get("review_model", "haiku")
     # 이미 반려 판정한(그 뒤 안 고친) 초안은 SQL 에서 먼저 빼고 LIMIT — 반려 40건이 새 초안을 영원히 막던 결함
     rows = [dict(r) for r in con.execute(
@@ -211,6 +216,8 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
     from ..search import bm25_rank
     from ..text import tokenize
     from .rows import enqueue, evidence, review
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     model = model or c.get("review_model", "haiku")
     batch = batch or c.get("review_missed_batch", 15)
     pn = c.get("review_missed_piece_chars", MISSED_PIECE_CHARS)
@@ -413,6 +420,8 @@ def judge_pending(con, c, cost_box, model=None, limit=None, batch=5):
     """미확정 + 확인 필요(주간 검토) 결정을 원문 구간과 대조해 유효 / 철회됨 / 허브 몫으로. 회당 limit 건(이어보기: 판정한 행엔 표시가 붙어
     다음 회차는 안 본 것부터). 유효는 모델이 대 준 오너의 말이 원문 [user] 메시지에 실제로 있을 때만."""
     from . import local
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     model = model or c.get("review_model", "haiku")
     limit = limit if limit is not None else c.get("review_pending_limit", 30)
     from .usage import retro_unconfirmed_ids
@@ -640,6 +649,8 @@ def judge_dups(con, c, cost_box, model=None, limit=None, batch=5):
     '다른 결정'이면 둘 다 두고 중복 의심 사유를 걷는다. 철회는 rows.retract_decision(정식 경로). 다른 행을 대체한 행은 철회하지 않고 허브 몫."""
     from . import local
     from .rows import retract_decision
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     model = model or c.get("review_model", "haiku")
     limit = limit if limit is not None else c.get("review_dup_limit", 20)
     pairs = dup_pairs(con)[:limit]
@@ -705,6 +716,8 @@ def judge_dups(con, c, cost_box, model=None, limit=None, batch=5):
 def judge_axes(con, c, cost_box, model=None, limit=None, batch=8):
     """축 '미정' 행(결정·할 일·지식)을 원문 구간·작업 폴더로 판정해 축을 정한다(판정 안 되면 미정 그대로, 표시를 붙여 같은 행을 반복하지 않음)."""
     from .rows import change_axis
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     model = model or c.get("review_model", "haiku")
     limit = limit if limit is not None else c.get("review_axis_limit", 40)
     axes = list(c["axes"])
@@ -760,6 +773,8 @@ def run(con, c, lock=True):
     """주간 검토 모델 판정 전체. 사용량 예산을 넘으면 건너뛴다(다음 주 또는 수동).
     작업자와 같은 잠금을 잡고 돈다 — 작업자가 도는 중이면 건너뛰고, 검토 중에는 작업자 회차가 쉰다.
     그래도 모델을 기다리는 사이 바뀐 행은 쓰기 직전 tx 에서 다시 읽어 건너뛴다(잠금 밖에서 rec·confirm 이 고칠 수 있으므로)."""
+    if not c.get("llm_extract", False):
+        return {"skip": "전체 추출 꺼짐(설정)"}
     from .usage import gate
     from .claude import auth_method
     res = {}

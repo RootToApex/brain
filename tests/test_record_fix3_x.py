@@ -1,5 +1,6 @@
 """기록 체계 시험 — 오너 판별·묶기·유효 전이·순서·사용량 기록·발행 내용·시크릿·상태 필터·훅 실패 표식.
 임시 DB·임시 로그·임시 표식 파일만 쓴다(운영 DB·운영 usage_log·노션·모델 호출 없음)."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import argparse
 import json
 import os
