@@ -4,10 +4,12 @@ import json
 import os
 import re
 import time
+import uuid
+import shutil
 from contextlib import contextmanager
 
 from . import DATA, expand, load_config, short
-from .text import chunk_lines, headings, parse_frontmatter
+from .text import chunk_lines, headings, parse_frontmatter, split_to_budget
 
 
 def _mem_axis(dirname):
@@ -98,6 +100,8 @@ def _build(cfg=None, embed=False, log=None):
                 text = f.read()
             st = os.stat(path)
         except OSError:
+            if cfg.get('splitter_version', 1) == 2:
+                raise
             continue
         lines = text.split("\n")
         fm, _ = parse_frontmatter(text)
@@ -113,11 +117,34 @@ def _build(cfg=None, embed=False, log=None):
         }
         records.append(rec)
         for s, e, h, t in chunk_lines(lines, cfg["chunk_max_lines"], title):
-            chunks.append({"path": path, "axis": axis, "start": s, "end": e,
-                           "heading": h, "mtime": st.st_mtime, "text": t})
+            c = {"path": path, "axis": axis, "start": s, "end": e,
+                 "heading": h, "mtime": st.st_mtime, "text": t}
+            if cfg.get('splitter_version', 1) == 2:
+                from .embed import clean_body, embed_text
+                c['doc_start_char'] = sum(len(line) + 1 for line in lines[:s - 1])
+                parts = split_to_budget(c, cfg)
+                if not parts:
+                    raise ValueError('문서 분할 누락')
+                if len(parts) > 1 or 'body_start_char' in parts[0]:
+                    end = 0
+                    body = clean_body(t)
+                    for p in parts:
+                        a, b = p['body_start_char'], p['body_end_char']
+                        if a > end or b <= a or b > len(body) or p['text'] != body[a:b]:
+                            raise ValueError('문서 분할 범위 오류')
+                        end = max(end, b)
+                    if end != len(body):
+                        raise ValueError('문서 분할 덮임 누락')
+                for p in parts:
+                    embed_text(p, cfg)
+                chunks.extend(parts)
+            else:
+                chunks.append(c)
     recs = record_chunks(cfg)
     chunks.extend(recs)
     os.makedirs(DATA, exist_ok=True)
+    if cfg.get('splitter_version', 1) == 2:
+        return _publish_v2(records, chunks, recs, cfg, embed, log, t0)
     atomic_write(os.path.join(DATA, "index.json"),
                  json.dumps({"generated": time.time(), "records": records}, ensure_ascii=False))
     atomic_write(os.path.join(DATA, "chunks.jsonl"),
@@ -134,6 +161,96 @@ def _build(cfg=None, embed=False, log=None):
             res["embed"] = sync(emb, cfg, log=log)
         except Exception as e:
             res["embed_error"] = "%s: %s" % (type(e).__name__, e)
+    if os.path.exists(os.path.join(DATA, 'documents.json')):
+        publish_documents(dict(generation='.', splitter_version=1))
+    return res
+
+
+def document_generation(data=None):
+    data = data or DATA
+    try:
+        with open(os.path.join(data, 'documents.json'), encoding='utf-8') as f:
+            pointer = json.load(f)
+        generation = pointer['generation']
+        if generation != '.' and os.path.basename(generation) != generation:
+            raise ValueError('문서 세대 경로 오류')
+        return os.path.join(data, generation)
+    except FileNotFoundError:
+        return data
+
+
+def publish_documents(pointer):
+    old = os.path.join(DATA, 'documents.json')
+    if os.path.exists(old):
+        with open(old, encoding='utf-8') as f:
+            atomic_write(old + '.previous', f.read())
+    atomic_write(old, json.dumps(pointer))
+    keep = {pointer['generation']}
+    if os.path.exists(old + '.previous'):
+        with open(old + '.previous', encoding='utf-8') as f:
+            keep.add(json.load(f)['generation'])
+    for path in glob.glob(os.path.join(DATA, 'documents-*')):
+        if os.path.isdir(path) and os.path.basename(path) not in keep:
+            shutil.rmtree(path)
+
+
+def embed_documents(cfg, log=None, all_pending=False):
+    from .search import load_chunks
+    directory = document_generation()
+    chunks = load_chunks()
+    if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
+        raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
+    # 문서는 그대로 두고 벡터 manifest만 원자적으로 공개한다. 실패하면 직전 저장소가 유지된다.
+    return _embed_document_vectors(chunks, cfg, directory, log, all_pending)
+
+
+def _embed_document_vectors(chunks, cfg, directory, log, all_pending=False):
+    from .embed import sync
+    options = {}
+    if not all_pending:
+        from .record.semantic import _request
+        deadline = time.monotonic() + 10
+        daytime = dict(cfg, embed=dict(cfg.get('embed', {}), keep_alive='60s'))
+        def bounded_embed(texts):
+            remaining = deadline - time.monotonic()
+            if remaining <= .05:
+                raise TimeoutError('문서 v2 변환 회차 예산 소진')
+            return _request(texts, daytime, max(.001, remaining - .01))
+        options.update(embed_fn=bounded_embed, batch=8, max_new=16)
+    return sync([c for c in chunks if not c['path'].startswith('rec:')], cfg,
+                vec_path=os.path.join(directory, 'vectors.f32'),
+                meta_path=os.path.join(directory, 'vectors_meta.json'),
+                input_version='docs-v2', retain_previous=True,
+                manifest={'splitter_version': 2}, log=log, **options)
+
+
+def _publish_v2(records, chunks, recs, cfg, embed, log, t0):
+    from .embed import load_store
+    generation = 'documents-' + uuid.uuid4().hex
+    directory = os.path.join(DATA, generation)
+    os.mkdir(directory)
+    previous = document_generation()
+    mp = os.path.join(directory, 'vectors_meta.json')
+    old = load_store(os.path.join(previous, 'vectors.f32'), os.path.join(previous, 'vectors_meta.json'))
+    if old:
+        old_file = old.get('file', 'vectors.f32')
+        shutil.copy2(os.path.join(previous, old_file), os.path.join(directory, old_file))
+        shutil.copy2(os.path.join(previous, 'vectors_meta.json'), mp)
+    res = dict(files=len(records), chunks=len(chunks), records=len(recs), sec=time.time() - t0)
+    if embed:
+        try:
+            res['embed'] = _embed_document_vectors(chunks, cfg, directory, log)
+        except Exception as error:
+            res['embed_error'] = '%s: %s' % (type(error).__name__, error)
+    for c in chunks:
+        if not c['path'].startswith('rec:'):
+            c['document_generation'] = directory
+    md = render_index_md(records, cfg['index_md_max_lines'])
+    atomic_write(os.path.join(directory, 'chunks.jsonl'), ''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in chunks))
+    atomic_write(os.path.join(directory, 'index.json'), json.dumps(dict(generated=time.time(), records=records, splitter_version=2)))
+    atomic_write(os.path.join(directory, 'INDEX.md'), md)
+    publish_documents(dict(generation=generation, splitter_version=2))
+    res.update(index_md_lines=md.count('\n'), generation=generation)
     return res
 
 
@@ -142,27 +259,39 @@ RECORD_SKIP = {"기록 키", "원문 생략", "date:검토 올린 날:is_datetim
                "date:GitHub 조회 시각:is_datetime", "표시 ID", "마지막 편집"}
 
 
-def record_chunks(cfg):
+def record_chunks(cfg, strict=False):
     """기록 체계 로컬 원본 표(결정·할 일·지식 조사·운영법·초안)를 검색 조각으로. 표가 없으면 빈 목록(색인은 안 깨짐).
+    strict=True 는 운영 검색용: DB 누락·읽기·props 파싱 실패를 예외로 전달한다.
     path = rec:<db>/<표시 ID> · heading = 'DEC-12 제목' · indexed_at = 그 행이 마지막으로 바뀐 시각."""
     try:
         import sqlite3
         from .record import cfg as rcfg
         dbp = rcfg()["db"]
         if not os.path.exists(dbp):
+            if strict:
+                raise FileNotFoundError("최신 기록 DB 없음")
             return []
         con = sqlite3.connect("file:%s?mode=ro" % dbp, uri=True, timeout=5)
-        con.row_factory = sqlite3.Row
-        rows = [dict(r) for r in con.execute("SELECT * FROM records")]
-        con.close()
+        try:
+            con.row_factory = sqlite3.Row
+            rows = [dict(r) for r in con.execute("SELECT * FROM records")]
+        finally:
+            con.close()
     except Exception:
+        if strict:
+            raise
         return []
     from .record import parse_ts
+    from .record.rows import current_search_body
     out = []
     for r in rows:
         try:
             props = json.loads(r["props"] or "{}")
+            if not isinstance(props, dict):
+                raise ValueError("기록 props는 객체여야 함")
         except ValueError:
+            if strict:
+                raise
             props = {}
         lines = []
         for k, v in props.items():
@@ -172,11 +301,15 @@ def record_chunks(cfg):
                 v = ", ".join(str(x) for x in v)
             lines.append("%s: %s" % (k, v))
         t = parse_ts(r.get("updated_at"))
+        history = "\n".join(lines)
+        current = current_search_body(r, props) if r.get("status") == "일부 대체" else history
         out.append({"path": "rec:%s/%s" % (r["db"], r["page_id"]), "axis": "기록", "start": 0, "end": 0,
                     "heading": "%s %s" % (r["display_id"], r.get("title") or ""),
-                    "mtime": t.timestamp() if t else 0, "text": "\n".join(lines),
+                    "mtime": t.timestamp() if t else 0, "text": history,
                     "indexed_at": r.get("updated_at"), "record": {"db": RECORD_NAME.get(r["db"], r["db"]),
                                                                   "id": r["display_id"], "status": r.get("status"),
+                                                                  "raw_db": r["db"], "props": props,
+                                                                  "current_text": current, "history_text": history,
                                                                   "axis": r.get("axis")}})
     return out
 

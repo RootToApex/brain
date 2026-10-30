@@ -17,7 +17,12 @@ import pickle
 import re
 import subprocess
 import time
+import hashlib
+import uuid
+import shutil
+from array import array
 from collections import Counter
+from itertools import chain
 
 from . import DATA, load_config
 from .text import tokenize
@@ -95,23 +100,31 @@ def _iso(ts):
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ts))
 
 
-def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_chars=CTX_CHARS):
+def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_chars=CTX_CHARS, app_export=None):
     """조각 목록 + BM25 역색인. days=None 이면 남아 있는 대화 전부."""
+    export_dir = app_export if app_export is not None else (
+        load_config().get("claude_app_export") if out_dir is None else None
+    )
     out_dir = out_dir or CONV_DIR
+    if os.path.exists(os.path.join(out_dir, 'semantic.json')):
+        return _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir)
     now = now or time.time()
     t0 = time.time()
     since_ts = now - days * 86400 if days else None
     since_iso = _iso(since_ts) if since_ts else None
     files = files if files is not None else list_files(since_ts)
+    from .claude_app import iter_export_messages
+    app_messages = iter_export_messages(export_dir) if export_dir else ()
     pieces, n_msgs = [], 0
-    for m in iter_messages(files, since_iso):
+    n_app, seen = 0, set()
+    for m in chain(iter_messages(files, since_iso), app_messages):
+        if m["uuid"] in seen:
+            continue
+        seen.add(m["uuid"])
+        is_app = "title" in m
+        n_app += int(is_app)
         n_msgs += 1
-        for a, b in split_pieces(m["text"], size):
-            pc = {"uuid": m["uuid"], "session_id": m["session_id"], "file": m["file"], "line": m["line"],
-                  "ts": m["ts"], "role": m["role"], "start": a, "end": b, "text": m["text"][a:b]}
-            if m["role"] == "user" and a == 0 and ctx_chars and m.get("prev_hub"):
-                pc["ctx"] = m["prev_hub"][-ctx_chars:]
-            pieces.append(pc)
+        pieces.extend(message_pieces(m, {'embed': {'max_chars': size}}, ctx_chars=ctx_chars))
     perr = getattr(iter_messages, "stats", {}).get("parse_errors", 0)
     # 역색인: 용어 → [(조각, tf)]
     post, dl = {}, []
@@ -122,7 +135,7 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_cha
             post.setdefault(w, []).append((i, n))
     os.makedirs(out_dir, exist_ok=True)
     meta = {"built_at": _iso(time.time()) + "Z", "days": days, "since": since_iso, "files": len(files),
-            "messages": n_msgs, "pieces": len(pieces), "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr,
+            "messages": n_msgs, "claude_app_messages": n_app, "pieces": len(pieces), "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr,
             "sec": round(time.time() - t0, 1)}
     _atomic(os.path.join(out_dir, "pieces.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pieces))
     tmp = os.path.join(out_dir, "bm25.pkl.tmp.%d" % os.getpid())
@@ -141,9 +154,29 @@ def _atomic(path, text):
 
 
 class Corpus:
-    def __init__(self, out_dir=None):
+    def __init__(self, out_dir=None, *, with_bm25=True):
         out_dir = out_dir or CONV_DIR
         self.dir = out_dir
+        if os.path.exists(os.path.join(out_dir, 'semantic.json')):
+            try:
+                state = load_semantic_state(out_dir)
+            except (OSError, ValueError):
+                with open(os.path.join(out_dir, 'semantic.json'), encoding='utf-8') as f:
+                    base = json.load(f).get('base_dir', out_dir)
+                with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
+                    self.pieces = [json.loads(line) for line in f if line.strip()]
+                self.post, self.dl = piece_index(self.pieces) if with_bm25 else ({}, [])
+                self.avg = sum(self.dl)/len(self.dl) if self.dl else 1.0
+                self.meta = dict(built_at=None, semantic_error='delta_unavailable')
+                from .embed import load_store
+                self._store = load_store(os.path.join(base, 'vectors.f32'), os.path.join(base, 'vectors_meta.json')) or False
+                return
+            self.semantic_state = state
+            self.pieces, self._store = semantic_snapshot(out_dir, state)
+            self.meta = dict(built_at=state.get('built_at'), pieces=len(self.pieces))
+            self.post, self.dl = piece_index(self.pieces) if with_bm25 else ({}, [])
+            self.avg = sum(self.dl) / len(self.dl) if self.dl else 1.0
+            return
         p = os.path.join(out_dir, "meta.json")
         if not os.path.exists(p):
             raise SystemExit("대화 색인 없음 — 먼저 `brain conv-index`")
@@ -151,8 +184,10 @@ class Corpus:
             self.meta = json.load(f)
         with open(os.path.join(out_dir, "pieces.jsonl"), encoding="utf-8") as f:
             self.pieces = [json.loads(x) for x in f if x.strip()]
-        with open(os.path.join(out_dir, "bm25.pkl"), "rb") as f:
-            ix = pickle.load(f)
+        ix = dict(post={}, dl=[])
+        if with_bm25:
+            with open(os.path.join(out_dir, "bm25.pkl"), "rb") as f:
+                ix = pickle.load(f)
         self.post, self.dl = ix["post"], ix["dl"]
         self.avg = (sum(self.dl) / len(self.dl)) if self.dl else 1.0
 
@@ -176,9 +211,201 @@ class Corpus:
 def piece_embed_text(pc, cfg=None):
     """임베딩 입력. 오너 메시지 첫 조각은 '허브(앞 응답 끝): … / 오너: …' — 짧은 승인('해')도 무엇에 대한 것인지 담기게."""
     mx = (cfg or {}).get("embed", {}).get("max_chars", PIECE_CHARS)
+    if pc.get('input_version') == 'conv-v1':
+        value = ('허브: %s\n오너: %s' % (pc['ctx'], pc['text'])) if pc.get('ctx') else pc['text']
+        if len(value) > mx:
+            raise ValueError('대화 조각 입력 예산 초과')
+        return value
     if pc.get("ctx"):
         return ("허브: %s\n오너: %s" % (pc["ctx"], pc["text"]))[:mx]
     return pc["text"][:mx]
+
+
+def message_key(message):
+    source = 'claude_app' if 'title' in message else message.get('source', 'claude_code')
+    return source + ':' + message['uuid']
+
+
+def message_pieces(message, cfg=None, ctx_chars=None):
+    """수집기의 byte 위치와 conv 줄 위치를 구분하고 문맥도 입력 예산에 넣는다."""
+    m = dict(message)
+    if m.get('location_kind') == 'byte':
+        offset = m['line']
+        with open(m['file'], 'rb') as f:
+            m['line'] = f.read(offset).count(b'\n') + 1
+        m['byte_offset'] = offset
+        m['location_kind'] = 'line'
+    if 'title' in m:
+        m['source'] = 'claude_app'
+        m['location_kind'] = 'message'
+    limit = (cfg or {}).get('embed', {}).get('max_chars', PIECE_CHARS)
+    ctx_chars = CTX_CHARS if ctx_chars is None else ctx_chars
+    context = m.get('prev_hub', '')[-ctx_chars:] if m['role'] == 'user' and ctx_chars else ''
+    context = context[:max(0, limit - len('허브: \n오너: ') - 1)]
+    out, start = [], 0
+    while start < len(m['text']):
+        ctx = context if start == 0 else ''
+        budget = limit - (len(ctx) + len('허브: \n오너: ') if ctx else 0)
+        end = min(len(m['text']), start + budget)
+        pc = {k: v for k, v in m.items() if k not in ('prev_hub', 'extra')}
+        pc.update(start=start, end=end, text=m['text'][start:end], input_version='conv-v1')
+        if ctx:
+            pc['ctx'] = ctx
+        out.append(pc)
+        start = end
+    return out
+
+
+def piece_index(pieces):
+    post, dl = {}, []
+    for i, pc in enumerate(pieces):
+        tf = Counter(tokenize(pc['text']))
+        dl.append(sum(tf.values()))
+        for word, count in tf.items():
+            post.setdefault(word, []).append((i, count))
+    return post, dl
+
+
+def load_semantic_state(out_dir):
+    pointer = os.path.join(out_dir, 'semantic.json')
+    try:
+        with open(pointer, encoding='utf-8') as f:
+            p = json.load(f)
+    except FileNotFoundError:
+        return dict(base_dir=out_dir, delta=[], replaced=[], fingerprints={}, files={}, pending=[],
+                    cursor=0, failures=0, retry_at=0, last_tick=None, vector_dir=None)
+    with open(os.path.join(out_dir, p['file']), 'rb') as f:
+        raw = f.read()
+    if hashlib.sha256(raw).hexdigest() != p['checksum']:
+        raise ValueError('대화 세대 checksum 불일치')
+    return json.loads(raw)
+
+
+def publish_semantic_state(out_dir, state):
+    """완성된 delta와 queue를 한 포인터로 공개한다. base는 매 회차 다시 쓰지 않는다."""
+    os.makedirs(out_dir, exist_ok=True)
+    name = 'delta-' + uuid.uuid4().hex + '.json'
+    raw = json.dumps(state, ensure_ascii=False).encode('utf-8')
+    with open(os.path.join(out_dir, name), 'wb') as f:
+        f.write(raw)
+    pointer = os.path.join(out_dir, 'semantic.json')
+    if os.path.exists(pointer):
+        with open(pointer, encoding='utf-8') as f:
+            _atomic(pointer + '.previous', f.read())
+    _atomic(pointer, json.dumps(dict(file=name, checksum=hashlib.sha256(raw).hexdigest(), base_dir=state['base_dir'])))
+    _prune_semantic(out_dir, state, name)
+
+
+def _prune_semantic(out_dir, state, name):
+    """현재·직전 완성 세대와 그 base/벡터만 보존한다."""
+    names = {name}
+    states = [state]
+    try:
+        with open(os.path.join(out_dir, 'semantic.json.previous'), encoding='utf-8') as f:
+            previous = json.load(f)
+        names.add(previous['file'])
+        with open(os.path.join(out_dir, previous['file']), encoding='utf-8') as f:
+            states.append(json.load(f))
+    except FileNotFoundError:
+        pass
+    directories = {s.get(key) for s in states for key in ('base_dir', 'vector_dir')}
+    for path in glob.glob(os.path.join(out_dir, 'delta-*.json')):
+        if os.path.basename(path) not in names:
+            os.remove(path)
+    for pattern in ('base-*', 'vectors-*'):
+        for path in glob.glob(os.path.join(out_dir, pattern)):
+            if os.path.isdir(path) and path not in directories:
+                shutil.rmtree(path)
+
+
+def semantic_snapshot(out_dir, state, cfg=None):
+    from .embed import load_store
+    base = state.get('base_dir') or out_dir
+    try:
+        with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
+            pieces = [json.loads(line) for line in f if line.strip()]
+    except FileNotFoundError:
+        pieces = []
+    replaced = set(state['replaced'])
+    pieces = [p for p in pieces if message_key(p) not in replaced] + state['delta']
+    pieces = list({(message_key(p), p['start'], p['end']): p for p in pieces}.values())
+    stores = []
+    for directory in (base, state.get('vector_dir')):
+        if directory:
+            expected = (cfg or {}).get('embed', {})
+            st = load_store(os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
+                            model=expected.get('model'))
+            if st and expected.get('model_id', expected.get('model')) not in (None, st.get('model_id', st['model'])):
+                st = None
+            if st:
+                stores.append(st)
+    if not stores:
+        return pieces, None
+    model, dim = stores[-1]['model'], stores[-1]['dim']
+    model_id = stores[-1].get('model_id', model)
+    rows = {}
+    for st in stores:
+        if (st['model'], st['dim'], st.get('model_id', st['model'])) == (model, dim, model_id):
+            for i, h in enumerate(st['hashes']):
+                rows[h] = st['vecs'][i * dim:(i + 1) * dim]
+    return pieces, dict(model=model, model_id=model_id, dim=dim, hashes=list(rows),
+                        ids=list(rows), vecs=array('f', (v for row in rows.values() for v in row)))
+
+
+def compact(out_dir=None, cfg=None, locked=False, state=None):
+    """모델 호출 없이 base+delta를 완성 세대에 복사한 뒤 포인터를 교체한다."""
+    from .record.semantic import writer_lock
+    out_dir = out_dir or CONV_DIR
+    if not locked:
+        with writer_lock(out_dir) as got:
+            return compact(out_dir, cfg, locked=True) if got else False
+    from .embed import save_store
+    state = load_semantic_state(out_dir) if state is None else state
+    pieces, store = semantic_snapshot(out_dir, state, cfg)
+    directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
+    os.mkdir(directory)
+    _atomic(os.path.join(directory, 'pieces.jsonl'), ''.join(json.dumps(p, ensure_ascii=False) + '\n' for p in pieces))
+    post, dl = piece_index(pieces)
+    with open(os.path.join(directory, 'bm25.pkl'), 'wb') as f:
+        pickle.dump(dict(post=post, dl=dl), f, protocol=pickle.HIGHEST_PROTOCOL)
+    _atomic(os.path.join(directory, 'meta.json'), json.dumps(dict(built_at=state.get('built_at'), pieces=len(pieces))))
+    if store:
+        wanted = {piece_hash(p, cfg) for p in pieces}
+        rows = [(h, store['vecs'][i * store['dim']:(i + 1) * store['dim']])
+                for i, h in enumerate(store['hashes']) if h in wanted]
+        save_store(store['model'], store['dim'], [h for h, _ in rows], [h for h, _ in rows],
+                   array('f', (v for _, row in rows for v in row)),
+                   os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
+                   input_version='conv-v1', model_id=store.get('model_id'))
+    state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None)
+    publish_semantic_state(out_dir, state)
+    return True
+
+
+def _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir):
+    from .record.semantic import writer_lock
+    from .embed import save_store
+    with writer_lock(out_dir) as got:
+        if not got:
+            raise RuntimeError('대화 writer 실행 중')
+        state = load_semantic_state(out_dir)
+        _, store = semantic_snapshot(out_dir, state)
+        directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
+        meta = build(days, directory, files, now, size, ctx_chars, export_dir)
+        corpus = Corpus(directory)
+        if store:
+            wanted = {piece_hash(p) for p in corpus.pieces}
+            rows = [(h, store['vecs'][i*store['dim']:(i+1)*store['dim']]) for i, h in enumerate(store['hashes']) if h in wanted]
+            save_store(store['model'], store['dim'], [h for h, _ in rows], [h for h, _ in rows],
+                       array('f', (v for _, row in rows for v in row)),
+                       os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
+                       input_version='conv-v1', model_id=store.get('model_id'))
+        have = set(store['hashes']) if store else set()
+        state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None, files={},
+                     pending=list(dict.fromkeys(piece_hash(p) for p in corpus.pieces if piece_hash(p) not in have)),
+                     built_at=meta['built_at'])
+        publish_semantic_state(out_dir, state)
+        return meta
 
 
 def piece_hash(pc, cfg=None):
@@ -191,10 +418,34 @@ def embed_sync(corpus=None, cfg=None, log=None, embed_fn=None):
     from .embed import sync
     cfg = cfg or load_config()
     corpus = corpus or Corpus()
+    if hasattr(corpus, 'semantic_state'):
+        return _embed_semantic(corpus.dir, cfg, log, embed_fn)
     vp, mp = corpus.vec_paths()
     chunks = [{"path": pc["uuid"], "start": pc["start"], "end": pc["end"], "heading": "", "text": piece_embed_text(pc, cfg)}
               for pc in corpus.pieces]
     return sync(chunks, cfg, embed_fn=embed_fn, vec_path=vp, meta_path=mp, log=log, text_fn=lambda c: c["text"])
+
+
+def _embed_semantic(out_dir, cfg, log, embed_fn):
+    from .record.semantic import writer_lock
+    from .embed import save_store, sync
+    with writer_lock(out_dir) as got:
+        if not got:
+            raise RuntimeError('대화 writer 실행 중')
+        state = load_semantic_state(out_dir)
+        pieces, store = semantic_snapshot(out_dir, state, cfg)
+        directory = os.path.join(out_dir, 'vectors-' + uuid.uuid4().hex)
+        os.mkdir(directory)
+        vp, mp = os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json')
+        if store:
+            save_store(store['model'], store['dim'], store['ids'], store['hashes'], store['vecs'], vp, mp,
+                       input_version='conv-v1', model_id=store.get('model_id'))
+        chunks = [dict(path=message_key(p), start=p['start'], end=p['end'], text=piece_embed_text(p, cfg)) for p in pieces]
+        result = sync(chunks, cfg, embed_fn=embed_fn, vec_path=vp, meta_path=mp, log=log,
+                      text_fn=lambda c: c['text'], input_version='conv-v1')
+        state.update(vector_dir=directory, pending=[], cursor=state['cursor']+result['new'])
+        publish_semantic_state(out_dir, state)
+        return result
 
 
 def estimate(corpus=None, rate=5.0):
@@ -202,7 +453,7 @@ def estimate(corpus=None, rate=5.0):
     from .embed import load_store
     corpus = corpus or Corpus()
     vp, mp = corpus.vec_paths()
-    st = load_store(vp, mp)
+    st = _load_store(corpus) if hasattr(corpus, 'semantic_state') else load_store(vp, mp)
     have = set(st["hashes"]) if st else set()
     cfg = load_config()
     need = len({piece_hash(pc, cfg) for pc in corpus.pieces} - have)
@@ -210,9 +461,15 @@ def estimate(corpus=None, rate=5.0):
 
 
 def _result(pc, score, via, meta):
-    return {"uuid": pc["uuid"], "session_id": pc["session_id"], "ts": pc["ts"], "role": pc["role"],
+    result = {"uuid": pc["uuid"], "session_id": pc["session_id"], "ts": pc["ts"], "role": pc["role"],
             "file": pc["file"], "line": pc["line"], "start": pc["start"], "end": pc["end"],
             "text": pc["text"], "score": score, "via": via, "indexed_at": meta.get("built_at")}
+    for key in ('location_kind', 'byte_offset'):
+        if key in pc:
+            result[key] = pc[key]
+    if pc.get("source") == "claude_app":
+        result.update(source=pc["source"], title=pc.get("title", ""))
+    return result
 
 
 COMPACT = "This session is being continued from a previous conversation"
@@ -265,7 +522,8 @@ def _ranked(query, mode, corpus, cfg, qvec=None, store=None, weights=None, inclu
             ranked = vr if mode == "vec" else rrf([[i for _, i in ranked[:topn]], [i for _, i in vr[:topn]]],
                                                    cfg.get("embed", {}).get("rrf_k", 60),
                                                    weights or cfg.get("embed", {}).get("weights", [1, 1]))
-    ranked = sorted(((sc * (OWNER_BOOST if corpus.pieces[i]["role"] == "user" else 1.0), i) for sc, i in ranked),
+    ranked = sorted(((sc * (OWNER_BOOST if corpus.pieces[i]["role"] == "user"
+                           and corpus.pieces[i].get("source") != "claude_app" else 1.0), i) for sc, i in ranked),
                     key=lambda x: -x[0])
     out, seen = [], set()
     for s, i in ranked:
@@ -357,7 +615,7 @@ def merge_fresh(results, fresh, k, cfg=None, weight=FRESH_WEIGHT):
 
 def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=None, weights=None, include_all=False, fresh=True):
     """→ 메시지 단위(같은 UUID 조각은 하나로) 상위 k. 임베딩 없거나 실패면 BM25 로 폴백(via 로 확인).
-    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. 오너 메시지는 OWNER_BOOST 배.
+    BM25 에는 질문의 낱말만(뭐로·했지 같은 말 뺌), 임베딩에는 질문 전체. Code 오너 메시지는 OWNER_BOOST 배.
     fresh=True 면 색인 뒤에 바뀐 대화(당일)를 증분 BM25 로 보완해 섞는다(운영 색인일 때만)."""
     corpus = corpus or Corpus()
     cfg = cfg or load_config()
@@ -368,122 +626,9 @@ def search(query, k=5, mode="hybrid", corpus=None, cfg=None, qvec=None, store=No
     return res
 
 
-# ---------- 질문 넓히기(multi-query): 작은 모델로 바꿔 말한 질문 몇 개 → 각각 혼합 검색 → RRF ----------
-# 원문과 질문의 낱말이 다를 때(한↔영 용어·줄임말·상위어) 정답이 후보에 아예 안 들어오는 재현 문제용.
-# 동의어 사전은 두지 않는다 — 바꿔 말하기는 모델이, 결과는 질문 문자열 기준 로컬 캐시(같은 질문 재호출 0).
-
-MQ_VERSION = 1
-MQ_CACHE = os.path.join(DATA, "conv_mq_cache.json")
-MQ_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["queries"],
-             "properties": {"queries": {"type": "array", "items": {"type": "string"}, "maxItems": 4,
-                                        "description": "바꿔 말한 검색 질문 3~4개"}}}
-MQ_PROMPT = """개발 대화 기록(한국어·영어가 섞인 메시지)에서 아래 질문의 답이 적힌 메시지를 찾으려 한다.
-원문은 질문과 다른 낱말로 적혀 있을 수 있다. 질문을 검색용으로 3~4개 바꿔 써라. 서로 다른 낱말을 쓰게:
-- 한국어 용어 ↔ 영어 용어·약어(원문이 영어 약어로 썼을 수도, 한국어로 풀어 썼을 수도 있다)
-- 고유 이름(도구·모델·제품) 대신 그것이 하는 일·분류를 가리키는 일반 낱말, 또는 그 반대
-- 더 넓은 상위 개념의 말
-- 대화에서 실제로 했을 법한 짧은 구어체 문장
-뜻을 바꾸지 말고, 질문에 없는 숫자·이름·결론을 지어내지 마라. 각 질문은 한 줄.
-
-질문: {q}
-"""
-
-
-def _mq_load(path):
-    try:
-        with open(path, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def _mq_key(query, model):
-    return "v%d|%s|%s" % (MQ_VERSION, model, query.strip())
-
-
-def expand(query, model="haiku", n=4, cache_path=None, runner=None, timeout=90, c=None):
-    """→ 바꿔 말한 질문 목록(원 질문 제외, 최대 n). 캐시에 있으면 모델을 부르지 않는다.
-    모델 호출이 실패하면 [](원 질문만으로 검색) — 실패는 캐시하지 않는다(다음에 다시 시도)."""
-    cache_path = cache_path or MQ_CACHE
-    key = _mq_key(query, model)
-    cache = _mq_load(cache_path)
-    if key in cache:
-        return list(cache[key]["queries"])[:n]
-    if runner is None:
-        from .record.claude import run_extract
-        from .record.usage import guard_cfg
-
-        def runner(prompt):
-            # 관문(사용량 예산)을 지나고 usage_log 에 남는다(c 를 주면 그 설정의 DB). 막히면 예외 → 아래에서 [] (원 질문만으로 검색, 오류 아님)
-            with guard_cfg(c):
-                return run_extract(prompt, MQ_SCHEMA, model, timeout, kind="conv-넓히기")[0]
-    try:
-        out = runner(MQ_PROMPT.format(q=query))
-    except Exception:
-        return []
-    qs = []
-    for x in (out or {}).get("queries") or []:
-        x = re.sub(r"\s+", " ", str(x)).strip()
-        if x and x != query.strip() and x not in qs:
-            qs.append(x)
-    qs = qs[:n]
-    if not qs:
-        return []
-    cache = _mq_load(cache_path)  # 다른 프로세스가 그사이 쓴 것을 지우지 않게 다시 읽고 합친다
-    cache[key] = {"queries": qs, "at": _iso(time.time()) + "Z"}
-    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-    _atomic(cache_path, json.dumps(cache, ensure_ascii=False, indent=1))
-    return qs
-
-
-MQ_ORIG_WEIGHT = 3.0  # 원 질문 목록 가중(바꿔 말한 질문은 각 1.0)
-MQ_KEEP = 2           # 원 질문 혼합 검색 상위 2개는 자리를 지킨다 — 바꿔 말하기가 뜻을 비틀어도(질문 표류) 원래 1·2위를 잃지 않게
-
-
-def search_multi(query, k=5, corpus=None, cfg=None, rewrites=None, model="haiku", orig_weight=MQ_ORIG_WEIGHT,
-                 keep=MQ_KEEP, depth=100, store=None, qvecs=None, cache_path=None, runner=None, fresh=True):
-    """질문 넓히기 검색: [원 질문] + 바꿔 말한 질문 각각 혼합 검색 → 메시지 단위 RRF(원 질문 가중 orig_weight),
-    원 질문 상위 keep 개는 맨 앞에 둔다. rewrites 를 주면 모델을 안 부른다. 넓히기 실패면 search 와 같은 결과."""
-    corpus = corpus or Corpus()
-    cfg = cfg or load_config()
-    if rewrites is None:
-        rewrites = expand(query, model, cache_path=cache_path, runner=runner)
-    qs = [query] + [r for r in rewrites if r != query]
-    if qvecs is None:
-        qvecs = [None] * len(qs)
-        try:
-            from .embed import ollama_embed
-            if _load_store(corpus, store):
-                qvecs = ollama_embed(qs, cfg, timeout=cfg.get("embed", {}).get("query_timeout_sec", 8) * 2)
-        except Exception:
-            qvecs = [None] * len(qs)
-    lists, best, vias = [], {}, set()
-    for q, qv in zip(qs, qvecs):
-        ranked, via = _ranked(q, "hybrid", corpus, cfg, qvec=qv, store=store)
-        vias.add(via)
-        lst = []
-        for s, i in ranked[:depth]:
-            u = corpus.pieces[i]["uuid"]
-            lst.append(u)
-            best.setdefault(u, i)
-        lists.append(lst)
-    via = ("hybrid" if "hybrid" in vias else "bm25") + ("+넓히기%d" % (len(qs) - 1) if len(qs) > 1 else "")
-    if len(lists) == 1:
-        order = lists[0]
-    else:
-        from .embed import rrf
-        fused = [u for _, u in rrf(lists, cfg.get("embed", {}).get("rrf_k", 60),
-                                   [orig_weight] + [1.0] * (len(lists) - 1))]
-        order = list(dict.fromkeys(lists[0][:keep] + fused))
-    res = [_result(corpus.pieces[best[u]], 1.0 / (n + 1), via, corpus.meta) for n, u in enumerate(order[:k])]
-    if fresh:
-        res = merge_fresh(res, fresh_results(query, corpus), k, cfg)
-    return res
-
-
 # ---------- 로컬 교차 인코더 재정렬(bge-reranker-v2-m3 GGUF, llama-server /v1/rerank) ----------
 # 정답이 후보 안에 있는데 순위가 밀리는 문제용. 교차 인코더 순서만 쓰면 오히려 나빠져서,
-# 앞 단계 순위와 교차 인코더 순위를 RRF(k=10)로 섞는다. 오너 메시지는 교차 점수에 +1.
+# 앞 단계 순위와 교차 인코더 순위를 RRF(k=10)로 섞는다. Code 오너 메시지는 교차 점수에 +1.
 # 서버가 없으면 autostart 설정일 때 띄우고(스레드 절반 이하), 그래도 안 되면 원래 순서(절대 안 깨짐).
 
 CE_DEFAULTS = {"url": "http://127.0.0.1:8091", "model": "~/.cache/brain/models/bge-reranker-v2-m3-Q8_0.gguf",
@@ -571,7 +716,8 @@ def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, ble
             return results
     except Exception:
         return results
-    adj = {i: sc[i] + (rc["owner_bonus"] if head[i].get("role") == "user" else 0.0) for i in sc}
+    adj = {i: sc[i] + (rc["owner_bonus"] if head[i].get("role") == "user"
+                      and head[i].get("source") != "claude_app" else 0.0) for i in sc}
     ce_order = sorted(range(len(head)), key=lambda i: -adj[i])
     if blend:
         k = rc["blend_k"]
@@ -590,15 +736,14 @@ def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, ble
     return res + tail
 
 
-def deep_search(query, k=5, corpus=None, cfg=None, expand_q=True, ce=False, keep_server=False, fresh=True, **kw):
-    """대화 검색 기본(허브가 직접 부를 때): 질문 넓히기 + 혼합 검색(RRF) → 상위 k. 교차 재정렬(ce=True, `--ce`)은 켠 때만:
+def deep_search(query, k=5, corpus=None, cfg=None, ce=False, keep_server=False, fresh=True):
+    """대화 검색 기본: BM25 + bge-m3 혼합 검색(RRF) → 상위 k. 교차 재정렬(ce=True, `--ce`)은 켠 때만:
     서버가 안 떠 있으면 띄우고 검색이 끝나면 내린다(메모리에 계속 남지 않게). keep_server=True 면 내리지 않는다(시험이 연속 호출할 때).
-    넓히기 실패(또는 예산 관문에 막힘)면 원 질문만, 교차 서버가 없으면 그 단계만 건너뛴다."""
+    교차 서버가 없으면 그 단계만 건너뛴다."""
     cfg = cfg or load_config()
     top = ce_cfg(cfg)["top"]
     n = max(k, top) if ce else k
-    rs = (search_multi(query, n, corpus=corpus, cfg=cfg, fresh=fresh, **kw) if expand_q
-          else search(query, n, corpus=corpus, cfg=cfg, fresh=fresh))
+    rs = search(query, n, mode="hybrid", corpus=corpus, cfg=cfg, fresh=fresh)
     if ce:
         started = not ce_alive(ce_cfg(cfg))
         try:
@@ -700,47 +845,10 @@ def _split_rg(ln, files):
 def fmt(r, n=110):
     snip = re.sub(r"\s+", " ", r["text"])[:n]
     idx = (" · 색인 %s" % r["indexed_at"][:16]) if r.get("indexed_at") else ""
+    if r.get("source") == "claude_app":
+        return "[claude 앱] %s · %s [%s] · 메시지 %s · %s:%d%s\n    %s" % (
+            re.sub(r"\s+", " ", r.get("title") or "제목 없음"), (r["ts"] or "")[:16], r["role"],
+            r["uuid"], r["file"], r["line"], idx, snip)
     return "%s [%s] 세션 %s · 메시지 %s · %s:%d%s\n    %s" % (
         (r["ts"] or "")[:16], r["role"], (r["session_id"] or "")[:8], r["uuid"], r["file"].replace(os.path.expanduser("~"), "~"),
         r["line"], idx, snip)
-
-
-# ---------- 상위 20 재정렬(작은 모델, 질문당 1회) — 허브가 대화 검색을 직접 부를 때만. 주입 훅에는 쓰지 않는다 ----------
-
-RERANK_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["order"],
-                 "properties": {"order": {"type": "array", "items": {"type": "string"},
-                                          "description": "질문에 답이 되는 순서로 후보 번호(r1…). 관련 없는 것은 빼도 됨"}}}
-RERANK_PROMPT = """질문에 답하는 원문을 고르는 일이다. 아래 후보(대화 메시지) 중 질문의 답이 직접 적힌 것, 특히 그 결정·지시를
-처음 한 오너 메시지나 그 답을 말한 메시지를 앞으로 오게 순서를 매겨라. 같은 내용을 나중에 요약·되풀이한 것은 뒤로.
-
-질문: {q}
-
-{cands}
-"""
-
-
-def rerank(query, results, model="haiku", timeout=120, c=None):
-    """results(검색 상위 20 안팎) → 재정렬한 목록. 실패하면 원래 순서(절대 안 깨짐)."""
-    if len(results) < 2:
-        return results
-    from .record.claude import ClaudeError, run_extract
-    from .record.usage import guard_cfg
-    lines = []
-    for i, r in enumerate(results, 1):
-        lines.append("[r%d · %s · %s] %s" % (i, r["role"], (r["ts"] or "")[:16], re.sub(r"\s+", " ", r["text"])[:500]))
-    try:
-        with guard_cfg(c):
-            out, meta = run_extract(RERANK_PROMPT.format(q=query, cands="\n".join(lines)), RERANK_SCHEMA, model, timeout,
-                                    kind="conv-재정렬")
-    except ClaudeError:
-        return results
-    order, seen = [], set()
-    for x in out.get("order") or []:
-        m = re.match(r"r(\d+)$", str(x).strip())
-        if m and 1 <= int(m.group(1)) <= len(results) and int(m.group(1)) not in seen:
-            seen.add(int(m.group(1)))
-            order.append(results[int(m.group(1)) - 1])
-    order += [r for i, r in enumerate(results, 1) if i not in seen]
-    for r in order:
-        r["via"] = (r.get("via") or "") + "+재정렬"
-    return order
