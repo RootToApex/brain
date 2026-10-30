@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "candidates": ["W"],
+  "n_lex": [200, 300],
+  "n_vec": [100, 200],
+  "n_ce": [20, 40],
+  "projection_aggregate": ["max", "mean"],
+  "ce_threshold": [-1, 0, 1],
+  "ce_max_chars": [1600]
+}

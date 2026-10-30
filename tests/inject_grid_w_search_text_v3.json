@@ -1,0 +1,14 @@
+{
+  "version": 3,
+  "candidates": ["W"],
+  "n_lex": [200],
+  "n_vec": [200],
+  "n_ce": [16],
+  "projection_aggregate": ["mean"],
+  "ce_document": ["context", "search_text"],
+  "ce_axis_label": ["none", "short", "full"],
+  "ce_max_chars": [400],
+  "ce_threshold": [-3.5, -3, -2.5],
+  "ce_min_gap": [0, 0.5],
+  "ce_top_k": [1, 5]
+}

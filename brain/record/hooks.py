@@ -3,11 +3,13 @@
   python3 -m brain.record.hooks session-start | prompt | ask-answer | config-change | session-end
 """
 import json
+import hashlib
 import os
 import re
 import subprocess
 import sys
 import time
+import tempfile
 
 from . import cfg, log, now_iso, parse_ts
 from .db import connect
@@ -139,39 +141,137 @@ def last_assistant(transcript, max_bytes=400_000):
     return None, ""
 
 
-def relevant(con, c, prompt):
-    """로컬 원본 표(결정 + 지식 조사·운영법·초안)를 BM25 로. 노션 발행 지식은 노션에서 읽는다.
-    공통 상태 필터(rows.is_active): 반려 지식·철회됨·대체됨·재추출로 거둔 행은 주입하지 않는다. 일부 대체는 남은 범위를 먼저."""
-    from ..search import bm25_rank
+_POOL_CACHE = None
+
+
+def relevant_pool(con, *, cache_dir=None, audit=None):
+    """기존 BM25 필드·출력과 같은 순서의 현재 의미 입력을 함께 만든다."""
     from ..text import tokenize
-    from .rows import is_active, shown_body
+    from .vectors import project_row
+    from .rows import current_search_body, is_active
     from .usage import retro_unconfirmed_ids
+    global _POOL_CACHE
+    started = time.monotonic()
     skip = retro_unconfirmed_ids(con)  # 소급 미확정은 프롬프트 주입에서도 뺀다
     rows = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision'") if r["page_id"] not in skip]
     know = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='note'")]
-    docs, meta = [], []
+    read_sec = time.monotonic() - started
+    # changelog 밖의 직접 수정/철회와 후보·since 변경도 놓치지 않는다.
+    base = os.path.dirname(__file__)
+    code = [os.path.join(base, p) for p in ('hooks.py', 'vectors.py', '../text.py', 'rows.py', 'usage.py')]
+    version = [(p, os.stat(p).st_mtime_ns, os.stat(p).st_size) for p in code]
+    digest = hashlib.sha256(json.dumps(version).encode())
+    # props는 이미 JSON 문자열이다. 다시 이스케이프한 거대 JSON을 만들지 않는다.
+    for r in rows + know:
+        raw = (r['props'] or '').encode()
+        digest.update(len(raw).to_bytes(8, 'big'))
+        digest.update(raw)
+    digest.update(json.dumps([[v for k, v in r.items() if k != 'props'] for r in rows + know],
+                             ensure_ascii=False).encode())
+    key = digest.hexdigest()
+    cache_path = os.path.join(cache_dir, 'inject-pool-v2.json') if cache_dir else None
+    source = 'miss'
+    pool = None
+    if _POOL_CACHE and _POOL_CACHE[:2] == (key, cache_path):
+        pool, source = _POOL_CACHE[2], 'memory'
+    elif cache_path and not con.in_transaction:
+        try:
+            with open(cache_path, encoding='utf-8') as f:
+                saved = json.load(f)
+            if saved['key'] == key:
+                tokens = saved['tokens']
+                pool = ([[tokens[i] for i in doc] for doc in saved['docs']],
+                        [tuple(m) for m in saved['meta']], saved['rows'])
+                source = 'disk'
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            pass
+    if pool is not None:
+        _POOL_CACHE = (key, cache_path, pool)
+        if audit is not None:
+            audit.update(pool_cache=source, pool_read_sec=read_sec, pool_sec=time.monotonic() - started)
+        return pool
+    docs, meta, semantic_rows = [], [], []
     for r in rows:
         p = json.loads(r["props"] or "{}")
         if not is_active(r, p) or (r["kind"] == "설정 변경" and r["status"] == "미확정"):  # 설정 변경 사건은 방침 아님
             continue
-        docs.append(tokenize("%s %s %s %s" % (r["title"], p.get("내용", ""), p.get("적용 범위", ""), p.get("남은 범위", ""))))
-        meta.append((r["display_id"], r["status"], r["axis"], r["title"], shown_body(r, p, 400), "결정"))
+        body = current_search_body(r, p)
+        if body is None:
+            continue
+        scope = p.get("적용 범위", "") if r["status"] != "일부 대체" else ""
+        search_body = body if r["status"] == "일부 대체" else p.get("내용", "")
+        remaining = p.get("남은 범위", "") if r["status"] != "일부 대체" else ""
+        docs.append(tokenize("%s %s %s %s" % (r["title"], search_body, scope, remaining)))
+        meta.append((r["display_id"], r["status"], r["axis"], r["title"], re.sub(r"\s+", " ", body)[:400], "결정"))
+        r['props'] = p
+        semantic_rows.append(project_row(r))
     for r in know:
         p = json.loads(r["props"] or "{}")
         if not is_active(r, p):
             continue
-        body = p.get("근거 상세") or p.get("해결법") or p.get("내용") or ""
-        docs.append(tokenize("%s %s %s" % (r["title"], body, p.get("원인", ""))))
+        body = current_search_body(r, p)
+        if body is None:
+            continue
+        cause = p.get("원인", "") if r["status"] != "일부 대체" else ""
+        docs.append(tokenize("%s %s %s" % (r["title"], body, cause)))
         meta.append((r["display_id"], r["status"] or r["kind"], r["axis"], r["title"], body, "지식(%s)" % (r["kind"] or "?")))
-    rank = [x for x in bm25_rank(prompt, docs) if x[0] >= c["inject_min_score"]][:c["inject_max"]]
-    return [meta[i] for _, i in rank]
+        r['props'] = p
+        semantic_rows.append(project_row(r))
+    pool = docs, meta, semantic_rows
+    if cache_path and not con.in_transaction:
+        temp_path = None
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            tokens = list(dict.fromkeys(t for doc in docs for t in doc))
+            token_ids = {t: i for i, t in enumerate(tokens)}
+            with tempfile.NamedTemporaryFile(mode='w', dir=cache_dir, encoding='utf-8', delete=False) as f:
+                temp_path = f.name
+                f.write(json.dumps(dict(key=key, tokens=tokens, docs=[[token_ids[t] for t in doc] for doc in docs],
+                                        meta=meta, rows=semantic_rows), ensure_ascii=False, separators=(',', ':')))
+            os.replace(temp_path, cache_path)
+        except (OSError, ValueError):
+            pass  # 캐시 쓰기 실패는 현재 DB 결과를 훼손하지 않는다.
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+    _POOL_CACHE = (key, cache_path, pool)
+    if audit is not None:
+        audit.update(pool_cache=source, pool_read_sec=read_sec, pool_sec=time.monotonic() - started)
+    return pool
+
+
+def relevant(con, c, prompt, *, cfg=None, store=None, embed_fn=None, clock=time.monotonic, deadline=None, audit=None, post=None):
+    """최신 DB의 기존 BM25를 먼저 계산한다. 정상 의미 0개는 그대로 기권한다."""
+    from ..search import bm25_rank
+    from ..text import record_query
+    from .inject_vec import semantic_relevant
+    if cfg is None and c.get('inject_mode', 'semantic') != 'bm25':
+        from .. import load_config
+        cfg = load_config()
+    pool_cfg = dict((cfg or {}).get('record', {}), **c)
+    # 명시한 저장 경로가 없는 합성/직접 호출은 메모리만 사용한다.
+    cache_dir = os.path.expanduser(pool_cfg['vector_dir']) if pool_cfg.get('vector_dir') else None
+    if pool_cfg.get('inject_candidate') == 'W':
+        cache_dir = os.path.expanduser(pool_cfg['projection_vector_dir']) if pool_cfg.get('projection_vector_dir') else None
+    pool_audit = {}
+    docs, meta, rows = relevant_pool(con, cache_dir=cache_dir, audit=pool_audit)
+    rank = bm25_rank(record_query(prompt), docs)
+    if c.get('inject_mode', 'semantic') == 'bm25':
+        indices = [i for score, i in rank if score >= c['inject_min_score']][:c['inject_max']]
+        result = dict(indices=indices, fallback=False, reason='bm25')
+    else:
+        cfg = dict(cfg, record=dict(cfg.get('record', {}), **c))
+        result = semantic_relevant(rows, cfg, prompt, rank, store, embed_fn, clock, deadline, post=post)
+    if audit is not None:
+        audit.update(result, **pool_audit)
+    return [meta[i] for i in result['indices']]
 
 
 # 오너 말이 아닌 출처 필드(jsonl 판별 collect.owner_role·parse_line 이 보는 isMeta·isCompactSummary·isSidechain + 요약 표시용 isVisibleInTranscriptOnly)
 HOOK_NOT_OWNER_FLAGS = ("isMeta", "isCompactSummary", "isSidechain", "isVisibleInTranscriptOnly")
 
 
-def on_prompt(con, c, inp):
+def on_prompt(con, c, inp, *, deadline=None):
     raw = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
@@ -189,7 +289,7 @@ def on_prompt(con, c, inp):
         con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
           VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], body, now_iso()))
     prompt = body or raw
-    hits = relevant(con, c, prompt)
+    hits = relevant(con, c, prompt, deadline=deadline)
     if not hits:
         return None
     lines = ["[기록 체계 — 관련 결정·지식 (%s)]" % copy_time(con)]
@@ -281,6 +381,7 @@ def record_failure(ev, e, c=None):
 
 
 def main(argv=None):
+    started = time.monotonic()
     argv = argv if argv is not None else sys.argv[1:]
     ev = argv[0] if argv else ""
     try:
@@ -297,7 +398,8 @@ def main(argv=None):
         if ev == "session-start":
             _out("SessionStart", start_context(con, c))
         elif ev == "prompt":
-            _out("UserPromptSubmit", on_prompt(con, c, inp))
+            deadline = started + c.get('hook_deadline_sec', 1.0) - 0.05
+            _out("UserPromptSubmit", on_prompt(con, c, inp, deadline=deadline))
         elif ev == "ask-answer":
             on_ask_answer(con, c, inp)
         elif ev == "config-change":

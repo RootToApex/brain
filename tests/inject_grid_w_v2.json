@@ -1,0 +1,25 @@
+{
+  "version": 4,
+  "candidates": ["W"],
+  "profiles": [
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "legacy", "ce_max_chars": 1600},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "legacy", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "legacy", "ce_max_chars": 400},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 400},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "title", "ce_max_chars": 400},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "body", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800, "ce_query": "record_query"},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "max", "ce_document": "context", "ce_max_chars": 800},
+    {"n_lex": 300, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 300, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 24, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 16, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 400},
+    {"n_lex": 200, "n_vec": 200, "n_ce": 20, "projection_aggregate": "mean", "ce_document": "context", "ce_max_chars": 800, "shortlist": "projection_rrf"}
+  ],
+  "gates": {
+    "ce_threshold": [-5, -4.75, -4.5, -4.25, -4, -3.75, -3.5, -3.25, -3, -2.75, -2.5, -2.25, -2, -1.75, -1.5, -1.25, -1],
+    "ce_min_gap": [0, 0.5],
+    "ce_top_k": [1, 5]
+  }
+}
