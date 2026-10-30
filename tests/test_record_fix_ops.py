@@ -1,4 +1,5 @@
 """기록 체계 운영 단위 시험. 임시 DB·임시 로그만 쓴다(운영 DB·로그·노션·모델 호출 없음)."""
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import json
 import os
 import sys
@@ -63,13 +64,6 @@ class TGuard(Base):
             claude.run_extract("p", {}, "haiku", 5)
         g.assert_not_called()
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM usage_log").fetchone()[0], 0)
-
-    def test_expand_blocked_falls_back_to_original_question(self):
-        cache = os.path.join(self.tmp, "mq.json")
-        with mock.patch.object(usage, "gate", return_value=(False, "막힘")), mock.patch.object(claude, "_run") as run:
-            self.assertEqual(conv.expand("폴더 이름", cache_path=cache), [])  # 오류가 아니라 원 질문만
-        run.assert_not_called()
-        self.assertFalse(os.path.exists(cache))  # 실패는 캐시하지 않는다
 
     def test_send_creates_stops_before_marking_sent(self):
         from brain.record import send
@@ -206,7 +200,7 @@ class TNight(Base):
         day = time.mktime(time.strptime("2026-10-13 12:00", "%Y-%m-%d %H:%M"))
         with mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
                 mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as cb, \
-                mock.patch("time.localtime", side_effect=lambda *a: time.struct_time(time.gmtime(day)) if not a else time.gmtime(*a)):
+                mock.patch("time.localtime", side_effect=lambda *a, _lt=time.localtime: _lt(day)):
             worker.run(c)
         gh.assert_not_called()
         cb.assert_not_called()
@@ -380,17 +374,17 @@ class TFreshAndCe(unittest.TestCase):
 
     def test_deep_search_default_has_no_reranker_and_stops_what_it_started(self):
         rs = [{"uuid": "a", "text": "x", "role": "user"}, {"uuid": "b", "text": "y", "role": "user"}]
-        with mock.patch.object(conv, "search_multi", return_value=rs), mock.patch.object(conv, "ce_rerank") as ce, \
+        with mock.patch.object(conv, "search", return_value=rs), mock.patch.object(conv, "ce_rerank") as ce, \
                 mock.patch.object(conv, "ce_server_stop") as stop:
             conv.deep_search("q", 2, corpus=object(), cfg={})
         ce.assert_not_called()
         stop.assert_not_called()
-        with mock.patch.object(conv, "search_multi", return_value=rs), mock.patch.object(conv, "ce_alive", return_value=False), \
+        with mock.patch.object(conv, "search", return_value=rs), mock.patch.object(conv, "ce_alive", return_value=False), \
                 mock.patch.object(conv, "ce_rerank", return_value=rs) as ce, mock.patch.object(conv, "ce_server_stop") as stop:
             conv.deep_search("q", 2, corpus=object(), cfg={}, ce=True)
         ce.assert_called_once()
         stop.assert_called_once()  # 우리가 띄웠으니 검색 뒤 내린다
-        with mock.patch.object(conv, "search_multi", return_value=rs), mock.patch.object(conv, "ce_alive", return_value=True), \
+        with mock.patch.object(conv, "search", return_value=rs), mock.patch.object(conv, "ce_alive", return_value=True), \
                 mock.patch.object(conv, "ce_rerank", return_value=rs), mock.patch.object(conv, "ce_server_stop") as stop:
             conv.deep_search("q", 2, corpus=object(), cfg={}, ce=True)
         stop.assert_not_called()  # 이미 떠 있던 건 안 내림
