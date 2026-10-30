@@ -1,5 +1,6 @@
 import argparse
 import sys
+import json
 
 from . import load_config
 
@@ -13,13 +14,25 @@ def main(argv=None):
     s.add_argument("--mode", choices=["bm25", "vec", "hybrid"], default="hybrid")
     s.add_argument("query")
     s.add_argument("-k", type=int, default=8)
+    s.add_argument('--no-related', action='store_true')
+    s.add_argument('--json', action='store_true')
+    rel = sp.add_parser('related', help='결정·문서에서 관련 기록·문서·대화 이어 보기')
+    rel.add_argument('seed')
+    rel.add_argument('-k', type=int, default=6)
+    rel.add_argument('--json', action='store_true')
     s.add_argument("--axis", help="축 거르기(기록 = 로컬 결정·할 일·지식 원본만)")
+    s.add_argument("--include-closed", action="store_true", help="docs: 현재 DB에 보존된 비활성 기록·옛 본문도 검색")
     s.add_argument("--source", choices=["docs", "conv"], default="docs", help="conv = 대화 원문(메시지 단위)")
-    s.add_argument("--rerank", action="store_true", help="conv: 상위 20 을 haiku 로 재정렬(질문당 모델 1회)")
-    s.add_argument("--plain", action="store_true", help="conv: 질문 넓히기 없이 --mode 그대로(주입 훅·시험용)")
-    s.add_argument("--no-expand", action="store_true", help="conv: 질문 넓히기(haiku, 질문당 1회·캐시) 끔")
+    s.add_argument("--plain", action="store_true", help="conv: --mode 그대로 검색(주입 훅·시험용)")
     s.add_argument("--ce", action="store_true", help="conv: 로컬 교차 재정렬(bge-reranker-v2-m3)도 쓴다 — 서버를 띄웠다 검색 뒤 내림(기본 꺼짐)")
-    sp.add_parser("embed", help="청크 임베딩 증분 갱신 (data/vectors.f32)")
+    em = sp.add_parser("embed", help="문서·현재 기록 임베딩 증분 갱신")
+    em.add_argument("--records-only", action="store_true", help="현재 기록 전용 저장소만 전체 대조·증분 변환")
+    em.add_argument("--all", action="store_true", help="문서 v2 대기분을 16개 배치로 끝까지 변환")
+    caudit = sp.add_parser("chunk-audit", help="허가된 문서의 잘림 읽기 전용 측정")
+    caudit.add_argument("--json", action="store_true")
+    caudit.add_argument('--split-version', type=int, choices=[1, 2], default=1)
+    caudit.add_argument("--paths", nargs="+", help="읽기 허가된 문서 경로")
+    caudit.add_argument("--store", nargs=2, metavar=("VECTORS", "MANIFEST"), help="비교할 기존 벡터·manifest 경로(읽기 전용)")
     rsv = sp.add_parser("reranker", help="로컬 교차 재정렬 서버(llama-server, bge-reranker-v2-m3) start|stop|status")
     rsv.add_argument("action", choices=["start", "stop", "status"])
     ci = sp.add_parser("conv-index", help="대화 원문 색인(메시지 단위 BM25). --embed 는 bge-m3(무거움)")
@@ -27,12 +40,14 @@ def main(argv=None):
     ci.add_argument("--embed", action="store_true", help="bge-m3 임베딩까지(오래 걸림)")
     ci.add_argument("--estimate", action="store_true", help="임베딩 조각 수·예상 시간만")
     ci.add_argument("--rate", type=float, default=5.0)
+    ca = sp.add_parser("claude-app-docs", help="claude.ai 프로젝트·메모리를 Markdown 문서로 내보내기")
+    ca.add_argument("export_dir")
+    ca.add_argument("out_dir")
     t4 = sp.add_parser("t4", help="검색 시험(tests/t4_questions.json)")
-    t4.add_argument("--modes", default="rg,bm25", help="rg,bm25,vec,hybrid,rerank,mq,ce,mqce")
+    t4.add_argument("--modes", default="rg,bm25", help="rg,bm25,vec,hybrid,ce")
     t4.add_argument("--qs", help="질문셋 경로(기본 tests/t4_questions.json, 새 검증 = tests/t4_holdout.json)")
     t4.add_argument("--no-all", action="store_true", help="bm25_all(남은 대화 전부 BM25 참고) 생략")
     t4.add_argument("--tag", default="", help="보고서 파일 이름 꼬리표")
-    t4.add_argument("--no-cache", action="store_true", help="질문 넓히기 캐시를 안 쓰고 새로 받음(haiku 호출, 흔들림 측정)")
     ev = sp.add_parser("eval", help="검색 평가(recall@5·MRR) — data/eval_queries.json 재사용")
     ev.add_argument("--regen", action="store_true", help="평가 질문을 claude -p 로 새로 생성")
     sp.add_parser("dupes", help="메모리 중복 묶음")
@@ -47,6 +62,8 @@ def main(argv=None):
     n = sp.add_parser("notify", help="새 정리 리포트가 있으면 한 줄 알림(없으면 무출력)")
     n.add_argument("--ack", action="store_true", help="최근 리포트를 '확인함'으로 기록")
     args = ap.parse_args(argv)
+    if args.cmd == "search" and args.source == "conv" and args.include_closed:
+        ap.error("--include-closed는 docs 기록 검색에만 적용할 수 있습니다")
 
     if args.cmd == "index":
         from .indexer import build
@@ -61,22 +78,38 @@ def main(argv=None):
     elif args.cmd == "search":
         if args.source == "conv":
             from . import conv
-            if args.rerank:
-                rs = conv.rerank(args.query, conv.search(args.query, max(args.k, 20), mode=args.mode))[:args.k]
-            elif args.plain or args.mode != "hybrid":
+            if args.plain or args.mode != "hybrid":
                 rs = conv.search(args.query, args.k, mode=args.mode)
-            else:  # 기본: 질문 넓히기 → 혼합 검색 RRF. --ce 를 줄 때만 상위 40 교차 재정렬(서버는 검색 뒤 내림)
-                rs = conv.deep_search(args.query, args.k, expand_q=not args.no_expand, ce=args.ce)
-            for r in rs:
-                print(conv.fmt(r))
+            else:  # 기본: 혼합 검색 RRF. --ce 를 줄 때만 상위 40 교차 재정렬(서버는 검색 뒤 내림)
+                rs = conv.deep_search(args.query, args.k, ce=args.ce)
+            if not args.json:
+                for r in rs:
+                    print(conv.fmt(r))
         else:
             from .search import fmt, index_time, search
-            rs = search(args.query, args.k, args.axis, mode=args.mode)
-            print("(문서 색인 %s · 기록 줄은 행마다 갱신 시각)" % (index_time() or "?"))
-            for r in rs:
-                print(fmt(r))
-        if not rs:
+            rs = search(args.query, args.k, args.axis, mode=args.mode, include_closed=args.include_closed)
+            if not args.no_related and not args.include_closed:
+                from .related import annotate
+                rs = annotate(rs)
+            if not args.json:
+                print("(문서 색인 %s · 기록 줄은 행마다 갱신 시각)" % (index_time() or "?"))
+                for r in rs:
+                    print(fmt(r))
+        if args.json:
+            print(json.dumps(rs, ensure_ascii=False))
+        elif not rs:
             print("(결과 없음)")
+    elif args.cmd == 'related':
+        from .related import related, fmt_related
+        try:
+            rs, reason = related(args.seed, args.k, return_reason=True)
+        except ValueError as error:
+            ap.error(str(error))
+        print(json.dumps(dict(related=rs, reason=reason), ensure_ascii=False) if args.json else fmt_related(rs, reason))
+    elif args.cmd == "claude-app-docs":
+        from .claude_app import export_docs
+        paths = export_docs(args.export_dir, args.out_dir)
+        print("문서 %d개 · %s" % (len(paths), args.out_dir))
     elif args.cmd == "conv-index":
         from . import conv
         if not args.estimate:
@@ -98,17 +131,43 @@ def main(argv=None):
             print("재정렬 서버 %s · %s" % ("떠 있음" if conv.ce_alive(conv.ce_cfg(cfg)) else "꺼짐", conv.ce_cfg(cfg)["url"]))
     elif args.cmd == "t4":
         from . import t4
-        rep, md = t4.run(modes=tuple(args.modes.split(",")), qpath=args.qs, with_all=not args.no_all, tag=args.tag, no_cache=args.no_cache)
+        rep, md = t4.run(modes=tuple(args.modes.split(",")), qpath=args.qs, with_all=not args.no_all, tag=args.tag)
         print(md)
+    elif args.cmd == "chunk-audit":
+        from .chunk_audit import dry_run
+        try:
+            store = None
+            if args.store:
+                from .embed import load_store
+                store = load_store(*args.store)
+                if store is None:
+                    raise ValueError("비교 저장소를 정상적으로 읽지 못함")
+            result = dry_run(paths=args.paths, store=store, split_version=args.split_version)
+        except (OSError, ValueError) as e:
+            ap.error(str(e))
+        print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
     elif args.cmd == "embed":
         from .embed import sync
         from .search import load_chunks
         from .indexer import index_lock
-        with index_lock() as got:
-            if not got:
-                return 0
-            r = sync(load_chunks(), log=print)
-        print("임베딩 신규 %(new)d · 재사용 %(reused)d · %(dim)d차원 · %(sec).1fs" % r)
+        cfg = load_config()
+        if not args.records_only:
+            with index_lock() as got:
+                if not got:
+                    return 0
+                chunks = [c for c in load_chunks() if not c["path"].startswith("rec:")]
+                if cfg.get('splitter_version', 1) == 2:
+                    from .indexer import embed_documents
+                    r = embed_documents(cfg, log=print, all_pending=args.all)
+                else:
+                    r = sync(chunks, cfg, log=print)
+            print("임베딩 신규 %(new)d · 재사용 %(reused)d · %(dim)d차원 · %(sec).1fs" % r)
+            if r.get('pending'):
+                print('문서 미처리 고유 입력 %d · brain embed로 다음 회차' % r['pending'])
+        from .record.vectors import options, sync_database
+        if options(cfg)["vectors"]:
+            r = sync_database(cfg, log=print)
+            print("기록 %(chunks)d행 · 임베딩 신규 %(new)d · 재사용 %(reused)d · %(dim)d차원 · %(sec).1fs" % r)
     elif args.cmd == "eval":
         from .evalset import evaluate
         t, n = evaluate(args.regen)

@@ -1,3 +1,4 @@
+import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import json
 import os
 import time

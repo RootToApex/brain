@@ -7,13 +7,14 @@ from collections import Counter
 
 from . import DATA, load_config, short
 from .embed import rrf
-from .text import tokenize
+from .text import record_query, tokenize
 
 K1, B = 1.5, 0.75
 
 
 def load_chunks():
-    p = os.path.join(DATA, "chunks.jsonl")
+    from .indexer import document_generation
+    p = os.path.join(document_generation(DATA), "chunks.jsonl")
     if not os.path.exists(p):
         raise SystemExit("data/chunks.jsonl 없음 — 먼저 `brain index`")
     with open(p, encoding="utf-8") as f:
@@ -49,17 +50,49 @@ def bm25_rank(query, docs_tokens):
     return res
 
 
-def _vec_ranked(query, pool, cfg, store, qvec):
+def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False):
     """[(코사인, pool_idx)] 또는 None(임베딩 없음/쿼리 임베딩 실패)."""
     from .embed import embed_text, load_store, query_vector, text_hash, vec_rank
-    store = store or load_store()
-    if not store:
+    from .record.vectors import load_record_store, matching_rows, options, project_row, record_input
+    injected = store is not None
+    generation = next((c.get('document_generation') for c in pool if c.get('document_generation')), None)
+    store = store or (load_store(os.path.join(generation, 'vectors.f32'), os.path.join(generation, 'vectors_meta.json'),
+                                model=cfg.get('embed', {}).get('model', 'bge-m3')) if generation else
+                      load_store(model=cfg.get("embed", {}).get("model", "bge-m3")))
+    records = []
+    if not include_closed and options(cfg)["vectors"]:
+        for i, c in enumerate(pool):
+            if not c["path"].startswith("rec:"):
+                continue
+            meta = c.get("record") or {}
+            db, key = c["path"][4:].split("/", 1)
+            title = c["heading"]
+            did = meta.get("id") or title.split(" ", 1)[0]
+            if title.startswith(did + " "):
+                title = title[len(did) + 1:]
+            row = project_row(dict(page_id=key, db=meta.get("raw_db") or db, title=title,
+                                   props=meta.get("props") or {}, status=meta.get("status")))
+            if row:
+                row["pool_idx"] = i
+                records.append(row)
+    record_store = load_record_store(cfg) if records and (not injected or "vector_dir" in cfg.get("record", {})) else None
+    if not store and not record_store:
         return None
     qv = qvec or query_vector(query, cfg)
     if not qv:
         return None
-    hs = [(i, text_hash(embed_text(c, cfg))) for i, c in enumerate(pool)]
-    return vec_rank(qv, store, hs, cfg.get("embed", {}).get("topn", 100)) or None
+    topn = cfg.get("embed", {}).get("topn", 100)
+    rows = {r["pool_idx"]: r for r in records}
+    # 기존 주입 store 시험에도 현재 입력 해시를 노출하되 범용 저장소의 rec: 점수는 채택하지 않는다.
+    hs = [(i, text_hash(record_input(rows[i])) if i in rows else text_hash(embed_text(c, cfg)))
+          for i, c in enumerate(pool) if not c["path"].startswith("rec:") or i in rows]
+    ranked = [(s, i) for s, i in vec_rank(qv, store, hs, topn)
+              if not pool[i]["path"].startswith("rec:")] if store else []
+    if record_store:
+        matched = matching_rows(records, record_store)
+        ranked.extend(vec_rank(qv, record_store, [(r["pool_idx"], r["input_hash"]) for r in matched], topn))
+    ranked.sort(key=lambda x: (-x[0], x[1]))
+    return ranked[:topn] or None
 
 
 def axis_ok(axis, want):
@@ -67,33 +100,58 @@ def axis_ok(axis, want):
 
 
 def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
-           mode="hybrid", store=None, qvec=None, weights=None):
-    """mode: bm25 | vec | hybrid. 임베딩이 없거나 실패하면 조용히 bm25 로 폴백(절대 안 깨짐).
-    store/qvec 는 테스트용 주입."""
+           mode="hybrid", store=None, qvec=None, weights=None, include_closed=False):
+    """mode: bm25 | vec | hybrid. 임베딩이 없거나 실패하면 bm25 로 폴백.
+    운영 기록 읽기 실패는 예외로 전달한다. chunks/store/qvec 는 테스트용 주입."""
     cfg = cfg or load_config()
-    chunks = chunks if chunks is not None else load_chunks()
-    pool = [c for c in chunks if axis_ok(c["axis"], axis)]
+    if chunks is None:
+        chunks = load_chunks()
+        if axis_ok("기록", axis):
+            from .indexer import record_chunks
+            latest = record_chunks(cfg, strict=True)
+            chunks = [c for c in chunks if not c["path"].startswith("rec:")] + latest
+    from .record.rows import current_search_body, is_active
+    pool = []
+    for c in chunks:
+        if not axis_ok(c["axis"], axis):
+            continue
+        if c["path"].startswith("rec:"):
+            meta = c.get("record") or {}
+            r = {"db": meta.get("raw_db") or c["path"][4:].split("/", 1)[0], "status": meta.get("status")}
+            p = meta.get("props") or {}
+            body = meta.get("history_text", c["text"])
+            if not include_closed:
+                if not is_active(r, p):
+                    continue
+                if r["status"] == "일부 대체":
+                    body = current_search_body(r, p)
+                    if body is None:
+                        continue
+            c = dict(c, text=body)
+        pool.append(c)
     # 제목(heading)·경로도 검색 대상에 넣는다(heading 은 2배)
     toks = [tokenize(c["heading"] + " " + c["heading"] + " " + os.path.basename(c["path"])
                      + " " + c["text"]) for c in pool]
     now = now or time.time()
     win = cfg["recency_days"] * 86400
     scored = []
-    for s, i in bm25_rank(query, toks):
+    for s, i in bm25_rank(record_query(query) if axis == "기록" else query, toks):
         if now - pool[i]["mtime"] <= win:
             s *= 1 + cfg["recency_boost"]
         scored.append((s, i))
     scored.sort(key=lambda x: -x[0])
     via = "bm25"
+    semantic_ids = set()
     if mode in ("vec", "hybrid"):
         try:
-            vr = _vec_ranked(query, pool, cfg, store, qvec)
+            vr = _vec_ranked(query, pool, cfg, store, qvec, include_closed)
         except Exception:
             vr = None
         if vr:
             via = mode
+            semantic_ids = {i for _, i in vr}
             if mode == "vec":
-                scored = vr
+                scored = vr + [(s, i) for s, i in scored if pool[i]["path"].startswith("rec:") and i not in semantic_ids]
             else:
                 topn = cfg.get("embed", {}).get("topn", 100)
                 fused = rrf([[i for _, i in scored[:topn]], [i for _, i in vr[:topn]]],
@@ -119,8 +177,12 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
         c = pool[i]
         if cnt[c["path"]] >= per_file:
             continue
+        if 'start_char' in c and any(r['path'] == c['path'] and 'start_char' in r and
+                                    c['start_char'] < r['end_char'] and r['start_char'] < c['end_char'] for r in out):
+            continue
         cnt[c["path"]] += 1
-        out.append(dict(c, score=s_, via=via, dups=extra, key=key))
+        row_via = "bm25" if c["path"].startswith("rec:") and i not in semantic_ids else via
+        out.append(dict(c, score=s_, via=row_via, dups=extra, key=key))
         if len(out) >= k:
             break
     return out
@@ -144,7 +206,8 @@ def excerpt(text, n=60):
 def index_time():
     """문서 색인 시각(index.json generated) — 결과가 얼마나 낡았는지 보이게."""
     try:
-        with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+        from .indexer import document_generation
+        with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
             g = json.load(f).get("generated")
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(g)) if g else None
     except (OSError, ValueError):
@@ -152,11 +215,21 @@ def index_time():
 
 
 def fmt(r):
+    value = _fmt(r)
+    if 'related' in r:
+        from .related import fmt_related
+        value += '\n' + fmt_related(r['related'], r.get('reason'))
+    return value
+
+
+def _fmt(r):
     if r["path"].startswith("rec:"):
         n = r.get("record") or {}
-        return "기록 %s %s [%s·%s]  %.2f  로컬 원본(갱신 %s) · bin/brain-rec show %s  — %s" % (
+        remaining = (n.get("props") or {}).get("남은 범위")
+        scope = " · 남은 범위: %s" % remaining if n.get("status") == "일부 대체" and remaining else ""
+        return "기록 %s %s [%s·%s]  %.2f  로컬 원본(갱신 %s) · bin/brain-rec show %s%s  — %s" % (
             n.get("db", ""), r["heading"], n.get("status") or "-", n.get("axis") or "-", r["score"],
-            (r.get("indexed_at") or "?")[:16], n.get("id", ""), excerpt(r["text"], 80))
+            (r.get("indexed_at") or "?")[:16], n.get("id", ""), scope, excerpt(r["text"], 80))
     more = "  (+%d곳)" % r["dups"] if r.get("dups") else ""
     return "%s:%d-%d  [%s]  %.2f  %s%s" % (short(r["path"]), r["start"], r["end"],
                                           r["heading"], r["score"], excerpt(r["text"]), more)

@@ -7,6 +7,15 @@ _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 
 
+def record_query(query):
+    """기록 질문의 독립 보조어만 제거한다. 인용·식별자·의도 어절은 원형 보존."""
+    stop = {"뭐로", "뭘로", "뭐라고", "하기로", "했지", "했었지", "하자고", "어떻게", "이었지", "였지"}
+    # 인용 안의 공백도 그대로 둔다. 닫히지 않은 인용은 끝까지 보존한다.
+    parts = re.findall(r'''(?:"(?:\\.|[^"\\])*(?:"|$)|'(?:\\.|[^'\\])*(?:'|$)|“[^”]*(?:”|$)|‘[^’]*(?:’|$)|`[^`]*(?:`|$)|[^\s"'“‘`]+)+''', query)
+    kept = [p for p in parts if p.rstrip("?!") not in stop]
+    return " ".join(kept) if len(kept) != len(parts) and kept else query
+
+
 def tokenize(text):
     """공백/구두점 단어 + 한글 단어의 글자 bigram."""
     out = []
@@ -93,3 +102,57 @@ def chunk_lines(lines, max_lines=80, preamble_title=""):
             if text.strip():
                 chunks.append((ps, pe, label, text))
     return chunks
+
+
+def split_to_budget(chunk, cfg=None, overlap=None):
+    """문서만 재분할한다. offset은 문자 단위이며 표시 좌표는 원문 줄이다."""
+    import os
+    from .embed import clean_body
+    cfg = cfg or {}
+    limit = cfg.get('embed', {}).get('max_chars', 2000)
+    prefix = chunk['heading'] + '\n' + os.path.basename(chunk['path']) + '\n'
+    body = clean_body(chunk['text'])
+    if len(prefix + body) <= limit:
+        return [dict(chunk, input_version='docs-v2')]
+    if limit < 2:
+        raise ValueError('문자 예산은 2 이상이어야 함')
+    prefix = prefix[:min(256, limit - 1)]
+    budget = limit - len(prefix)
+    overlap = min(cfg.get('chunk_overlap', 100) if overlap is None else overlap, budget // 4)
+    if overlap < 0:
+        raise ValueError('겹침은 음수일 수 없음')
+    raw = chunk['text']
+    fm, fm_end = parse_frontmatter(raw)
+    if fm_end:
+        raw_body = '\n'.join(raw.split('\n')[fm_end:])
+        start = sum(len(s) + 1 for s in raw.split('\n')[:fm_end])
+        start += len(raw_body) - len(raw_body.lstrip())
+        positions = list(range(start, start + len(raw_body.strip())))
+        description = fm.get('description', '')
+        if description:
+            ds = raw.find(description)
+            positions = list(range(ds, ds + len(description))) + [max(0, start - 1)] + positions
+    else:
+        positions = list(range(len(raw)))
+    out, a = [], 0
+    origin = chunk.get('doc_start_char', 0)
+    while a < len(body):
+        b = min(len(body), a + budget)
+        if b < len(body):
+            for boundary in ('\n\n', '\n'):
+                cut = body.rfind(boundary, a + max(overlap + 1, budget // 2), b)
+                if cut >= 0:
+                    b = cut + len(boundary)
+                    break
+        coords = positions[a:b]
+        out.append(dict(chunk, text=body[a:b], embed_prefix=prefix, input_version='docs-v2',
+                        start_char=origin + min(coords), end_char=origin + max(coords) + 1,
+                        body_start_char=a, body_end_char=b,
+                        start=chunk['start'] + raw.count('\n', 0, min(coords)),
+                        end=chunk['start'] + raw.count('\n', 0, max(coords))))
+        if b == len(body):
+            break
+        a = b - overlap
+    for i, part in enumerate(out, 1):
+        part['part'], part['parts'] = i, len(out)
+    return out

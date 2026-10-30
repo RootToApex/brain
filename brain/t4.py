@@ -25,7 +25,7 @@ def record_search(query, k=5, mode="bm25", chunks=None):
     from .indexer import record_chunks
     from .search import search
     from . import load_config
-    chunks = chunks if chunks is not None else record_chunks(load_config())
+    chunks = chunks if chunks is not None else record_chunks(load_config(), strict=True)
     return search(query, k, axis="기록", chunks=chunks, mode=mode, per_file=1)
 
 
@@ -84,48 +84,25 @@ def _hit_record(q, rs):
 
 
 def conv_mode(m, query, k, corpus, days=30):
-    """시험 방식 하나로 대화 검색. rg·bm25·vec·hybrid · rerank(haiku 상위 20) · mq(질문 넓히기) ·
-    ce(혼합 상위 40 교차 재정렬, 앞 순위와 섞음) · mqce(넓히기 + 교차, `--ce`). 기본 검색 = mq(넓히기만)."""
+    """rg·bm25·vec·hybrid와 선택 옵션 ce(로컬 교차 재정렬)."""
+    if m not in ("rg", "bm25", "vec", "hybrid", "ce"):
+        raise ValueError("지원하지 않는 검색 방식: " + m)
     if m == "rg":
         return conv.rg_search(query, k, days=days)
-    if m == "rerank":
-        return conv.rerank(query, conv.search(query, 20, mode="hybrid", corpus=corpus, fresh=False))[:k]
-    if m == "mq":
-        return conv.deep_search(query, k, corpus=corpus, ce=False, fresh=False)
     if m == "ce":
-        return conv.deep_search(query, k, corpus=corpus, expand_q=False, ce=True, keep_server=True, fresh=False)
-    if m == "mqce":
         return conv.deep_search(query, k, corpus=corpus, ce=True, keep_server=True, fresh=False)
     return conv.search(query, k, mode=m, corpus=corpus, fresh=False)
 
 
 def run(*a, **kw):
-    """시험 실행. 교차 재정렬(ce·mqce) 방식을 쓴 시험은 끝나면 띄운 서버를 내린다.
-    no_cache=True 면 질문 넓히기 캐시를 이번 실행용 빈 파일로 바꿔(끝나면 버린다) 넓히기를 새로 받는다 — 흔들림 측정용.
-    그때 보고서에 넓히기 모델 호출 수(expand_calls)를 남긴다."""
+    """시험 실행. ce 방식을 쓴 시험은 끝나면 서버를 내린다."""
     modes = kw.get("modes") or (a[2] if len(a) > 2 else ())
-    no_cache = kw.pop("no_cache", False)
-    old = conv.MQ_CACHE
-    tmp = None
-    if no_cache:
-        import tempfile
-        tmp = tempfile.mkdtemp(prefix="t4-mq-")
-        conv.MQ_CACHE = os.path.join(tmp, "mq.json")
+    if any(m not in ("rg", "bm25", "vec", "hybrid", "ce") for m in modes):
+        raise ValueError("지원하지 않는 검색 방식")
     try:
-        rep, md = _run(*a, **kw)
-        if no_cache:
-            try:
-                with open(conv.MQ_CACHE, encoding="utf-8") as f:
-                    rep["expand_calls"] = len(json.load(f))
-            except (OSError, ValueError):
-                rep["expand_calls"] = 0
-        return rep, md
+        return _run(*a, **kw)
     finally:
-        conv.MQ_CACHE = old
-        if tmp:
-            import shutil
-            shutil.rmtree(tmp, ignore_errors=True)
-        if any(m in ("ce", "mqce") for m in modes):
+        if "ce" in modes:
             conv.ce_server_stop()
 
 
@@ -202,7 +179,7 @@ def latency(rows, m):
 
 
 def render(rep):
-    modes = [m for m in ("rg", "bm25", "hybrid", "rerank", "mq", "ce", "mqce", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
+    modes = [m for m in ("rg", "bm25", "hybrid", "ce", "bm25_all") if any(m in r["res"] for r in rep["rows"])]
     L = ["# 검색 시험 %s (%s · 상위 %d, 대화 색인 %s · 범위 %s · 조각 %d · rg 는 최근 %s일)" % (
         rep["made_at"], rep.get("questions", "tests/t4_questions.json"), rep["k"], rep["corpus"]["built_at"],
         ("최근 %s일" % rep["corpus"]["days"]) if rep["corpus"].get("days") else "남은 대화 전부", rep["corpus"]["pieces"], rep["days"]), "",

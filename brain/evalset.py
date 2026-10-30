@@ -14,7 +14,8 @@ WEIGHTS = [("1:1", [1, 1]), ("1:0.5", [1, 0.5]), ("0.5:1", [0.5, 1])]
 
 def pick_files(chunks, n=30, seed=42):
     """메모리 feedback/project 파일 중 내용이 다른 n개 (시드 고정)."""
-    with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+    from .indexer import document_generation
+    with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
     by_path = {}
     for c in chunks:

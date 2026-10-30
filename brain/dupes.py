@@ -7,7 +7,8 @@ from .text import jaccard, parse_frontmatter, trigrams
 
 
 def load_memory_docs():
-    with open(os.path.join(DATA, "index.json"), encoding="utf-8") as f:
+    from .indexer import document_generation
+    with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
     docs = []
     for r in recs:
