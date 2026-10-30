@@ -11,6 +11,7 @@ import math
 import os
 import time
 import urllib.request
+import uuid
 from array import array
 from operator import mul
 
@@ -26,12 +27,21 @@ def _opt(cfg, key, default):
 
 
 def chunk_id(c):
-    return "%s:%d-%d" % (c["path"], c["start"], c["end"])
+    key = "%s:%d-%d" % (c["path"], c["start"], c["end"])
+    if 'start_char' in c:
+        key += '@%d-%d' % (c['start_char'], c['end_char'])
+    return key
 
 
 def embed_text(c, cfg=None):
     """임베딩 입력: 제목 + 파일명 + 본문(앞 max_chars 자)."""
     mx = _opt(cfg, "max_chars", 2000)
+    if c.get('input_version') == 'docs-v2':
+        value = c.get('embed_prefix', c['heading'] + '\n' + os.path.basename(c['path']) + '\n')
+        value += c['text'] if 'embed_prefix' in c else clean_body(c['text'])
+        if len(value) > mx:
+            raise ValueError('docs-v2 임베딩 입력 예산 초과')
+        return value
     return (c["heading"] + "\n" + os.path.basename(c["path"]) + "\n" + clean_body(c["text"]))[:mx]
 
 
@@ -49,7 +59,7 @@ def clean_body(text):
 
 def content_key(c):
     """복사본 판별용 — frontmatter 의 세션 ID·수정시각 등을 뺀 description+본문 해시."""
-    return text_hash(clean_body(c["text"]).strip())
+    return text_hash((c['text'] if 'embed_prefix' in c else clean_body(c["text"])).strip())
 
 
 def text_hash(s):
@@ -71,20 +81,53 @@ def ollama_embed(texts, cfg=None, timeout=None):
         out = json.loads(r.read())["embeddings"]
     if len(out) != len(texts):
         raise RuntimeError("임베딩 개수 불일치")
+    _validate_vectors(out)
     return [normalize(v) for v in out]
 
 
-def load_store(vec_path=None, meta_path=None):
+def _validate_vectors(vectors, dim=None):
+    for v in vectors:
+        if not v or (dim is not None and len(v) != dim):
+            raise ValueError("임베딩 차원 불일치")
+        dim = len(v)
+        if not all(math.isfinite(x) for x in v) or not any(x != 0 for x in v):
+            raise ValueError("임베딩 유한수/0벡터 오류")
+    return dim
+
+
+def load_store(vec_path=None, meta_path=None, model=None, input_version=None, model_id=None):
     """→ {model, dim, ids, hashes, vecs(array f)} 또는 None(없음·깨짐). 락 없이 읽어도 안전:
     meta 가 가리키는 벡터 파일(토큰 이름)만 읽고 길이가 안 맞으면 None."""
     vec_path, meta_path = vec_path or VEC_PATH, meta_path or META_PATH
     try:
         with open(meta_path, encoding="utf-8") as f:
             m = json.load(f)
+        if model is not None and m.get("model") != model:
+            return None
+        if input_version is not None and m.get("input_version") != input_version:
+            return None
+        if model_id is not None and m.get("model_id") != model_id:
+            return None
+        if not isinstance(m["ids"], list) or not isinstance(m["hashes"], list):
+            return None
+        if m.get("file") and os.path.basename(m["file"]) != m["file"]:
+            return None
+        if not isinstance(m["dim"], int) or m["dim"] < 0 or (m["ids"] and not m["dim"]):
+            return None
+        if m.get("schema") is not None:
+            required = {"schema", "input_version", "model_id", "generation", "file", "byte_length", "checksum"}
+            if not required <= m.keys() or m["schema"] != 1:
+                return None
         a = array("f")
         with open(m.get("file") and os.path.join(os.path.dirname(vec_path), m["file"]) or vec_path, "rb") as f:
-            a.frombytes(f.read())
+            raw = f.read()
+            a.frombytes(raw)
+        if m.get("schema") is not None:
+            if len(raw) != m["byte_length"] or hashlib.sha256(raw).hexdigest() != m["checksum"]:
+                return None
         if len(a) != len(m["hashes"]) * m["dim"] or len(m["ids"]) != len(m["hashes"]):
+            return None
+        if 'row_norms' in m and len(m['row_norms']) != len(m['ids']):
             return None
         m["vecs"] = a
         return m
@@ -92,35 +135,67 @@ def load_store(vec_path=None, meta_path=None):
         return None
 
 
-def save_store(model, dim, ids, hashes, vecs, vec_path=None, meta_path=None):
+def save_store(model, dim, ids, hashes, vecs, vec_path=None, meta_path=None,
+               retain_previous=False, input_version=None, model_id=None, manifest=None):
     """벡터는 새 이름(vectors.f32.<토큰>)으로 쓰고, meta 를 os.replace 로 마지막에 교체(= 커밋)."""
     import glob
     vec_path, meta_path = vec_path or VEC_PATH, meta_path or META_PATH
     os.makedirs(os.path.dirname(vec_path), exist_ok=True)
-    token = "%d-%d" % (os.getpid(), int(time.time() * 1000))
+    if len(ids) != len(hashes) or len(vecs) != len(ids) * dim or (ids and dim <= 0):
+        raise ValueError("저장소 행/차원 불일치")
+    if dim:
+        _validate_vectors((vecs[i:i + dim] for i in range(0, len(vecs), dim)), dim)
+    previous = load_store(vec_path, meta_path) if retain_previous else None
+    token = uuid.uuid4().hex
     fname = os.path.basename(vec_path) + "." + token
     with open(os.path.join(os.path.dirname(vec_path), fname), "wb") as f:
         vecs.tofile(f)
-    tm = "%s.tmp.%d" % (meta_path, os.getpid())
+    m = dict(manifest or {})
+    m.update({"model": model, "dim": dim, "ids": ids, "hashes": hashes, "file": fname})
+    # 값 검사는 쓰기에서 끝낸다. 비정규화 입력도 검색 때 행 전체를 정규화하지 않는다.
+    m['row_norms'] = [math.sqrt(sum(map(mul, row, row)))
+                      for row in (vecs[i:i + dim] for i in range(0, len(vecs), dim))] if dim else []
+    if input_version is not None:
+        m.update(schema=1, input_version=input_version, model_id=model_id or model,
+                 generation=token, byte_length=len(vecs) * vecs.itemsize,
+                 checksum=hashlib.sha256(vecs.tobytes()).hexdigest())
+    tm = "%s.tmp.%s" % (meta_path, token)
     with open(tm, "w", encoding="utf-8") as f:
-        json.dump({"model": model, "dim": dim, "ids": ids, "hashes": hashes, "file": fname}, f)
+        json.dump(m, f)
+    if previous:
+        pm = dict(previous)
+        pm.pop("vecs")
+        with open(tm + ".previous", "w", encoding="utf-8") as f:
+            json.dump(pm, f)
+        os.replace(tm + ".previous", meta_path + ".previous")
     os.replace(tm, meta_path)
     for p in glob.glob(vec_path + ".*") + ([vec_path] if os.path.exists(vec_path) else []):
-        if os.path.basename(p) != fname:
+        previous_file = (previous.get("file") or os.path.basename(vec_path)) if previous else None
+        if os.path.basename(p) not in {fname, previous_file}:
             try:
                 os.remove(p)
             except OSError:
                 pass
 
 
-def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=16, log=None, text_fn=None):
+def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=16, log=None, text_fn=None,
+         retain_previous=False, input_version=None, manifest=None, max_new=None, reuse_existing=True):
     """청크 전체에 대해 벡터를 맞춘다(해시 같으면 재사용). embed_fn(texts)->vectors 주입 가능.
     text_fn(chunk)->임베딩 입력 — 대화 조각처럼 문서가 아닌 입력용(기본 embed_text)."""
     cfg = cfg or load_config()
     embed_fn = embed_fn or (lambda ts: ollama_embed(ts, cfg))
+    if text_fn is None and any(c.get('input_version') == 'docs-v2' for c in chunks):
+        input_version = input_version or 'docs-v2'
+        retain_previous = True
     model = _opt(cfg, "model", "bge-m3")
     t0 = time.time()
-    old = load_store(vec_path, meta_path)
+    model_id = _opt(cfg, "model_id", model)
+    old = load_store(vec_path, meta_path, model=model, input_version=input_version,
+                     model_id=model_id if input_version is not None else None) if reuse_existing else None
+    if old is None and input_version == 'docs-v2':
+        legacy = load_store(vec_path, meta_path, model=model)
+        if legacy and legacy.get('input_version') is None and legacy.get('model_id', model) == model_id:
+            old = legacy
     cache = {}  # hash -> array 행
     if old and old["model"] == model:
         d = old["dim"]
@@ -135,21 +210,36 @@ def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=1
             seen.add(h)
             need.append((h, t))
     new = 0
+    pending = need[max_new:] if max_new is not None else []
+    if max_new is not None:
+        need = need[:max_new]
+        manifest = dict(manifest or {}, pending_hashes=[h for h, _ in pending])
+    dim = (old["dim"] or None) if old else _opt(cfg, "dim", None)
     for i in range(0, len(need), batch):
         part = need[i:i + batch]
         vs = embed_fn([t for _, t in part])
+        if len(vs) != len(part):
+            raise ValueError("임베딩 개수 불일치")
+        dim = _validate_vectors(vs, dim)
         for (h, _), v in zip(part, vs):
             cache[h] = array("f", v)
             new += 1
-        if log and (i // batch) % 25 == 0:
+        if log and ((i // batch) % 25 == 0 or i + batch >= len(need)):
             log("  %d/%d  %.0fs" % (min(i + batch, len(need)), len(need), time.time() - t0))
     dim = len(next(iter(cache.values()))) if cache else 0
     vecs = array("f")
+    ready = [(key, h) for key, h in zip(ids, hashes) if h in cache]
+    ids, hashes = [key for key, _ in ready], [h for _, h in ready]
     for h in hashes:
         vecs.extend(cache[h])
-    save_store(model, dim, ids, hashes, vecs, vec_path, meta_path)
-    return {"chunks": len(chunks), "new": new, "reused": len(chunks) - new, "dim": dim,
-            "sec": time.time() - t0}
+    if retain_previous or input_version is not None or manifest is not None:
+        save_store(model, dim, ids, hashes, vecs, vec_path, meta_path,
+                   retain_previous=retain_previous, input_version=input_version,
+                   model_id=model_id, manifest=manifest)
+    else:
+        save_store(model, dim, ids, hashes, vecs, vec_path, meta_path)
+    return {"chunks": len(chunks), "new": new, "reused": len(ready) - new, "dim": dim,
+            "sec": time.time() - t0, "pending": len(pending)}
 
 
 def vec_rank(qv, store, hashes_wanted, topn=100):
