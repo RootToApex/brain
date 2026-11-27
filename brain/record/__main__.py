@@ -483,6 +483,15 @@ def cmd_retract(a, c):
     return 0 if ok else 1
 
 
+def cmd_note_reject(a, c):
+    """지식 초안 반려(틀린 초안 거두기): 행은 남기고 검증만 '반려'(사유 필수, 정정본 연결 선택, 변경 이력)."""
+    from .rows import reject_note
+    with closing(connect(c["db"])) as con, tx(con):
+        ok, msg = reject_note(con, a.id.upper(), a.reason, (a.by or "").upper() or None)
+    print(msg)
+    return 0 if ok else 1
+
+
 def cmd_fill_note_content(a, c):
     """지식 행 '내용' 칸 채우기: 정산이 빠뜨린 내용을 후보 data 에서. 정식 update 경로(변경 이력)."""
     from .local import update
@@ -1119,6 +1128,10 @@ def main(argv=None):
     rt = sp.add_parser("retract", help="결정 철회(중복·잘못 들어감) → 철회됨(사유 필수)")
     rt.add_argument("id")
     rt.add_argument("--reason", required=True)
+    nr = sp.add_parser("note-reject", help="지식 초안 반려(틀린 초안 거두기) → 반려(사유 필수, 행은 남김)")
+    nr.add_argument("id")
+    nr.add_argument("--reason", required=True)
+    nr.add_argument("--by", help="정정본 지식 행(KNW-n). 연결만 남긴다")
     sp.add_parser("fill-note-content", help="지식 행 내용 칸을 후보 data 에서 채움")
     rx = sp.add_parser("reextract", help="구간 재추출(옛 산출 행은 거두고 새 계약으로)")
     rx.add_argument("segments", help="예: 1-22 또는 3,5,7")
@@ -1233,6 +1246,8 @@ def main(argv=None):
                 "reextract": cmd_reextract}[a.cmd](a, c)
     if a.cmd == "show":
         return cmd_show(a, c)
+    if a.cmd == "note-reject":
+        return cmd_note_reject(a, c)
     if a.cmd == "note-verify":
         return cmd_note_verify(a, c)
     if a.cmd == "confirm":

@@ -151,6 +151,30 @@ class TRecKeyAndTransition(RecBase):
         self.assertEqual((p["상태"], p["철회 근거"]), ("철회됨", "DEC-9 와 중복"))
         self.assertEqual(run(m.cmd_retract, argparse.Namespace(id="DEC-1", reason="again"), self.c), 1)
 
+    def test_note_reject(self):
+        """틀린 지식 초안을 손으로 반려: 행은 남고 검증만 반려, 사유·정정본 연결, 주입·recall 기본 결과에서 빠진다."""
+        mk = lambda did, **kw: local.create(self.con, "note", dict({"제목": did, "검증": "초안", "축": "전역", "근거": "시험"}, **kw),
+                                            display_id=did)[0]
+        mk("KNW-1"), mk("KNW-2", 검증="검증됨"), mk("KNW-3")
+        mkdec(self.con, "DEC-1", {"제목": "결정", "상태": "유효", "축": "전역"})
+        ns = lambda i, reason="틀림", by=None: argparse.Namespace(id=i, reason=reason, by=by)
+        self.assertEqual(run(m.cmd_note_reject, ns("DEC-1"), self.c), 1)           # 결정 행은 거부
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-1", reason=" "), self.c), 1)  # 사유 없음
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-1", by="DEC-1"), self.c), 1)  # 정정본이 지식이 아님
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-1", by="KNW-1"), self.c), 1)  # 자기 자신
+        self.assertEqual(json.loads(local.get(self.con, "KNW-1")["props"])["검증"], "초안")
+        self.assertEqual(run(m.cmd_note_reject, ns("knw-1", reason="환산 근거 없음", by="knw-2"), self.c), 0)
+        r = local.get(self.con, "KNW-1")
+        p = json.loads(r["props"])
+        self.assertEqual((r["status"], p["검증"], p["반려 사유"], p["정정본"]), ("반려", "반려", "환산 근거 없음", ["KNW-2"]))
+        self.assertFalse(rows.is_active(r))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE db='note'").fetchone()[0], 3)
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-1"), self.c), 1)           # 이미 반려
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-3", by="KNW-1"), self.c), 1)  # 반려된 행은 정정본이 못 됨
+        self.con.execute("UPDATE records SET notion_page_id='np' WHERE page_id='KNW-2'")
+        self.assertEqual(run(m.cmd_note_reject, ns("KNW-2"), self.c), 1)           # 노션에 발행된 행은 거부
+        self.assertEqual(local.get(self.con, "KNW-2")["status"], "검증됨")
+
     def test_supersede(self):
         mkdec(self.con, "DEC-1", {"제목": "옛 문서 절차", "상태": "유효", "축": "전역"})
         mkdec(self.con, "DEC-2", {"제목": "새 규칙", "상태": "유효", "축": "전역"})

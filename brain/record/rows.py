@@ -696,6 +696,33 @@ def retract_decision(con, did, reason):
     return True, "%s → 철회됨 (%s)" % (did, reason)
 
 
+def reject_note(con, did, reason, by=None):
+    """지식 초안을 손으로 반려(틀린 초안 거두기): 행은 지우지 않고 검증만 '반려' + 사유, 정정본이 있으면 연결만.
+    호출부 트랜잭션 안에서. → (ok, 메시지). 이미 노션에 발행된 행은 로컬만 바꾸면 사본이 남으므로 거부한다."""
+    from . import local
+    r = local.get(con, did)
+    if not r or r["db"] != "note":
+        return False, "지식 행 아님: %s" % did
+    if r["status"] == "반려":
+        return False, "%s 는 이미 반려" % did
+    if not (reason or "").strip():
+        return False, "사유가 비었다"
+    if r.get("notion_page_id"):
+        return False, ("%s 는 이미 노션에 발행됐다 — 노션 사본을 먼저 보관 처리한 뒤 다시 한다" % did)
+    up = {"검증": "반려", "반려 사유": reason, "주간 검토 판정": "반려: " + reason[:300]}
+    if by:
+        new = local.get(con, by)
+        if not new or new["db"] != "note":
+            return False, "정정본이 지식 행 아님: %s" % by
+        if new["page_id"] == r["page_id"]:
+            return False, "정정본이 자기 자신이다"
+        if new["status"] == "반려":
+            return False, "정정본 %s 가 반려 상태다" % by
+        up["정정본"] = [new["page_id"]]
+    local.update(con, r["page_id"], up, "반려(note-reject)")
+    return True, "%s → 반려 (%s)%s" % (did, reason, " · 정정본 %s" % by if by else "")
+
+
 def close_todo(con, did, state, text, why):
     """할 일 닫기(끝남: 끝남 근거 / 미실행 종결: 종결 사유). 호출부 트랜잭션 안에서. → (ok, 메시지)."""
     from . import local
