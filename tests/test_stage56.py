@@ -529,7 +529,7 @@ class TBudget(Base):
             self.assertTrue(usage.gate(c)[0])
         with mock.patch.object(usage, "current", return_value=None), mock.patch.object(usage, "probe", return_value=None):
             self.assertFalse(usage.gate(c)[0])  # 모르면 막는다(값이 낡으면 probe, 그것도 안 되면 쉼)
-            self.assertTrue(usage.gate(dict(c, budget=dict(c["budget"], probe_stale=False)))[0])  # 설정으로 옛 동작
+            self.assertFalse(usage.gate(dict(c, budget=dict(c["budget"], probe_stale=False)))[0])  # probe 를 꺼도 모르면 막는다
         with mock.patch.object(usage, "current", return_value=None), \
                 mock.patch.object(usage, "probe", return_value={"f_pct": 10, "w_pct": 20, "src": "직접 조회", "saved_at": 1}):
             self.assertTrue(usage.gate(c)[0])  # 낡았으면 probe 로 갱신해서 판단

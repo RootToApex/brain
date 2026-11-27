@@ -3,7 +3,7 @@ import os
 import io
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from unittest.mock import patch
 
 from brain import embed, text
@@ -14,21 +14,23 @@ class EmbedAllTests(unittest.TestCase):
         from brain import indexer, search
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
         self.cfg = dict(splitter_version=2, embed={'model': 'fake', 'max_chars': 2000},
                         roots=[], files=[], exclude_dirs=[], memory_glob='', chunk_max_lines=80,
                         max_file_bytes=61440, index_md_max_lines=300)
         self.chunks = [text.split_to_budget(dict(path='fixture-%d.md' % i, heading='제목',
                        text='고유 입력 %d' % i, start=1, end=1), self.cfg)[0] for i in range(40)]
         for module in (indexer, search):
-            self.enterContext(patch.object(module, 'DATA', self.tmp.name))
-        self.enterContext(patch.object(indexer, 'record_chunks', return_value=[]))
+            stack.enter_context(patch.object(module, 'DATA', self.tmp.name))
+        stack.enter_context(patch.object(indexer, 'record_chunks', return_value=[]))
         indexer._publish_v2([], self.chunks, [], self.cfg, False, None, 0)
         self.directory = indexer.document_generation()
         self.vp = os.path.join(self.directory, 'vectors.f32')
         self.mp = os.path.join(self.directory, 'vectors_meta.json')
         self.batches = []
-        self.enterContext(patch.object(embed, 'ollama_embed', side_effect=self.fake))
-        self.enterContext(patch('brain.record.semantic._request', side_effect=lambda ts, cfg, timeout: self.fake(ts, cfg)))
+        stack.enter_context(patch.object(embed, 'ollama_embed', side_effect=self.fake))
+        stack.enter_context(patch('brain.record.semantic._request', side_effect=lambda ts, cfg, timeout: self.fake(ts, cfg)))
 
     def fake(self, texts, cfg):
         self.batches.append(len(texts))

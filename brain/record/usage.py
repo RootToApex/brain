@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from .claude import CWD, NO_HOOKS, _stream, child_env
+from .claude import CWD, NO_HOOKS, _stream, child_env, rate_window, valid_usage
 
 LAST = os.path.expanduser("~/.local/state/brain/usage-last.json")
 STATUSLINE = os.path.expanduser("~/.claude/statusline/usage-cache.json")
@@ -35,19 +35,23 @@ def _load(p):
         return None
 
 
+def _known_usage(d):
+    return isinstance(d, dict) and valid_usage(d.get("f_pct")) and valid_usage(d.get("w_pct"))
+
+
 def current(max_age_min=30, now=None):
     """→ dict(f_pct, w_pct, src, age_min) 또는 None(믿을 값 없음). 리셋 시각이 지난 값·오래된 값은 버린다."""
     now = now or time.time()
     best = None
     for p, src in ((LAST, "작업자 호출"), (STATUSLINE, "상태줄")):
         d = _load(p)
-        if not d or d.get("f_pct") is None:
+        if not _known_usage(d):
             continue
         age = (now - (d.get("saved_at") or 0)) / 60
         if age > max_age_min:
             continue
-        if d.get("f_rst") and now >= d["f_rst"]:
-            continue  # 5시간 창이 이미 새로 시작됨
+        if any(d.get(k) and now >= d[k] for k in ("f_rst", "w_rst")):
+            continue
         if best is None or d["saved_at"] > best["saved_at"]:
             best = dict(d, src=src, age_min=round(age, 1))
     return best
@@ -64,12 +68,11 @@ def probe(model="haiku", timeout=60):
     except Exception:
         return None
     _, rate = _stream(p.stdout)
-    if not rate:
+    f = rate_window(rate, "five_hour").get("utilization")
+    w = rate_window(rate, "seven_day").get("utilization")
+    if not (valid_usage(f) and valid_usage(w)):
         return None
-    w = rate.get("unifiedWindows") or {}
-    return {"f_pct": round(100 * (w.get("five_hour") or {}).get("utilization", 0)),
-            "w_pct": round(100 * (w.get("seven_day") or {}).get("utilization", 0)),
-            "f_util": (w.get("five_hour") or {}).get("utilization"), "w_util": (w.get("seven_day") or {}).get("utilization"),
+    return {"f_pct": round(100 * f), "w_pct": round(100 * w), "f_util": f, "w_util": w,
             "src": "직접 조회", "saved_at": int(time.time())}
 
 
@@ -78,12 +81,12 @@ def fresh_usage(b, now=None, probe_fn=None):
     probe 가 막혀 있으면(probe_stale=false) 낡은 값만 보고 None."""
     now = now or time.time()
     u = current(b["max_age_min"], now)
-    if u is not None:
+    if _known_usage(u):
         return u, ""
     if not b.get("probe_stale", True):
         return None, "최근 값 없음"
     p = (probe_fn or probe)()
-    if p:
+    if _known_usage(p):
         p["age_min"] = 0
         return p, "직접 조회"
     return None, "직접 조회 실패"
@@ -91,7 +94,7 @@ def fresh_usage(b, now=None, probe_fn=None):
 
 def gate(c, now=None, probe_fn=None):
     """이번 회차(또는 이번 호출)에 모델을 불러도 되나. → (허용, 사유). 값이 낡았으면 probe 로 갱신하고,
-    그래도 모르면 막는다('모름 → 진행'이 관문 우회였다). 설정 budget.probe_stale=false 일 때만 모르면 진행."""
+    두 창의 사용량 중 하나라도 모르면 막는다. budget.probe_stale=false 는 probe 만 끈다."""
     b = bcfg(c)
     if not b["enabled"]:
         return True, "예산 꺼짐"
@@ -103,14 +106,12 @@ def gate(c, now=None, probe_fn=None):
             return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
     u, note = fresh_usage(b, now, probe_fn)
     if u is None:
-        if not b.get("probe_stale", True):
-            return True, "사용량 모름(최근 값 없음) — 진행(probe 꺼짐)"
         return False, "사용량 확인 실패(%s) — 이번엔 쉼" % note
     if u["f_pct"] >= b["five_hour_max"]:
         return False, "5시간 창 %d%% ≥ %d%% (%s)" % (u["f_pct"], b["five_hour_max"], u["src"])
-    if u.get("w_pct") is not None and u["w_pct"] >= b["weekly_max"]:
+    if u["w_pct"] >= b["weekly_max"]:
         return False, "주간 %d%% ≥ %d%% (%s)" % (u["w_pct"], b["weekly_max"], u["src"])
-    return True, "5시간 %d%% · 주간 %s%% (%s)" % (u["f_pct"], u.get("w_pct"), u["src"])
+    return True, "5시간 %d%% · 주간 %s%% (%s)" % (u["f_pct"], u["w_pct"], u["src"])
 
 
 def rate_over(c, rate):

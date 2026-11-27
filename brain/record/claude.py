@@ -57,6 +57,8 @@ def _run(cmd, prompt, timeout):
                            text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ClaudeError("시간 초과", "%ds" % timeout)
+    except UnicodeError:
+        raise ClaudeError("모델 출력 해독 실패", "UTF-8 스트림을 읽을 수 없음")
     except OSError as e:
         raise ClaudeError("실행 실패", str(e))
     return p
@@ -76,15 +78,25 @@ def limit_hit(final, stdout):
 RATE_FILE = os.path.expanduser("~/.local/state/brain/usage-last.json")
 
 
+def valid_usage(value):
+    return type(value) in (int, float) and 0 <= value < float("inf")
+
+
+def rate_window(info, name):
+    windows = info.get("unifiedWindows") if isinstance(info, dict) else None
+    window = windows.get(name) if isinstance(windows, dict) else None
+    return window if isinstance(window, dict) else {}
+
+
 def save_rate(info):
     """stream-json 의 rate_limit_event(5시간·주간 사용률)를 남긴다 — 사용량 예산(worker)과 측정 스크립트가 읽는다."""
     try:
-        w = (info or {}).get("unifiedWindows") or {}
-        d = {"f_pct": round(100 * (w.get("five_hour") or {}).get("utilization", -0.01)),
-             "f_rst": (w.get("five_hour") or {}).get("resetsAt"),
-             "w_pct": round(100 * (w.get("seven_day") or {}).get("utilization", -0.01)),
-             "w_rst": (w.get("seven_day") or {}).get("resetsAt"), "status": info.get("status"),
-             "saved_at": int(__import__("time").time())}
+        d = {"status": info.get("status"), "saved_at": int(__import__("time").time())}
+        for prefix, name in (("f", "five_hour"), ("w", "seven_day")):
+            window = rate_window(info, name)
+            util = window.get("utilization")
+            d[prefix + "_pct"] = round(100 * util) if valid_usage(util) else None
+            d[prefix + "_rst"] = window.get("resetsAt")
         os.makedirs(os.path.dirname(RATE_FILE), exist_ok=True)
         tmp = RATE_FILE + ".tmp.%d" % os.getpid()
         with open(tmp, "w") as f:
@@ -224,23 +236,51 @@ def _guarded_relay(cmd, prompt, timeout, kind="notion"):
 
 def _relay_stream(p):
     calls, pending, cost, final, rate = [], {}, 0, None, None
+    uses = []
+    incomplete = p.returncode != 0
     for ln in p.stdout.splitlines():
+        if not ln.strip():
+            continue
         try:
             ev = json.loads(ln)
         except ValueError:
+            incomplete = True
+            continue
+        if not isinstance(ev, dict):
+            incomplete = True
             continue
         t = ev.get("type")
-        if t == "assistant":
-            for b in (ev.get("message") or {}).get("content", []):
-                if isinstance(b, dict) and b.get("type") == "tool_use":
-                    pending[b.get("id")] = (b.get("name"), b.get("input"))
-        elif t == "user":
-            for b in (ev.get("message") or {}).get("content", []):
-                if isinstance(b, dict) and b.get("type") == "tool_result":
-                    name, inp = pending.get(b.get("tool_use_id"), (None, None))
+        if t in ("assistant", "user"):
+            msg = ev.get("message") or {}
+            blocks = msg.get("content", []) if isinstance(msg, dict) else None
+            if t == "user" and isinstance(blocks, str):
+                continue
+            if not isinstance(blocks, list):
+                incomplete = True
+                continue
+            for b in blocks:
+                if not isinstance(b, dict):
+                    incomplete = True
+                    continue
+                if t == "assistant" and b.get("type") == "tool_use":
+                    uses.append(b.get("name"))
+                    uid = b.get("id")
+                    if not isinstance(uid, str) or not uid or uid in pending:
+                        incomplete = True
+                        continue
+                    pending[uid] = (b.get("name"), b.get("input"))
+                elif t == "user" and b.get("type") == "tool_result":
+                    uid = b.get("tool_use_id")
+                    if not isinstance(uid, str) or uid not in pending:
+                        incomplete = True
+                        continue
+                    name, inp = pending.pop(uid)
                     c = b.get("content")
                     if isinstance(c, list):
-                        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+                        c = "\n".join(x["text"] for x in c if isinstance(x, dict) and isinstance(x.get("text"), str))
+                    if c is not None and not isinstance(c, str):
+                        incomplete = True
+                        c = ""
                     calls.append({"name": name, "input": inp, "result": c or "", "is_error": bool(b.get("is_error"))})
         elif t == "result":
             final = ev
@@ -251,5 +291,7 @@ def _relay_stream(p):
     if final is None:
         raise ClaudeError("노션 호출 결과 없음", (p.stderr or p.stdout)[-300:])
     limit_hit(final, p.stdout)
+    incomplete = (incomplete or bool(pending) or bool(final.get("is_error")) or
+                  final.get("stop_reason") == "max_tokens" or final.get("terminal_reason") not in (None, "completed"))
     return {"calls": calls, "cost": cost, "denials": final.get("permission_denials") or [],
-            "is_error": final.get("is_error"), "rate": rate}
+            "is_error": final.get("is_error"), "rate": rate, "uses": uses, "incomplete": incomplete}

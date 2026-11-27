@@ -404,12 +404,12 @@ class TSend(Base):
         self.assertEqual(r["완료"], 1)
         self.assertEqual(self.con.execute("SELECT status FROM queue WHERE req_key='k2'").fetchone()[0], "완료")
 
-    def test_uncertain_not_found_resends(self):
+    def test_uncertain_not_found_stays_uncertain(self):
         self.q("k1", {"제목": "a", "기록 키": "k1"}, status="결과 미확인")
         with mock.patch.object(send, "rows_by_keys", return_value=[]):
             r = send.resolve_uncertain(self.con, self.c, [], wait=0)
-        self.assertEqual(r["재전송"], 1)
-        self.assertEqual(self.con.execute("SELECT status FROM queue").fetchone()[0], "대기")
+        self.assertEqual(r["결과 미확인"], 1)
+        self.assertEqual(self.con.execute("SELECT status FROM queue").fetchone()[0], "결과 미확인")
 
     def test_stale_sent_marked(self):
         self.q("k1", {"제목": "a"}, status="보냄")

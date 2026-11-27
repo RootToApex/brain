@@ -1,7 +1,8 @@
 """노션 MCP 대행 호출 + 결과 해석. 모델 말이 아니라 실제 tool_use 입력·tool_result 를 본다.
 
-페이로드 불일치(모델이 인자를 바꿈)·입력 검증 실패는 한 번 더(대체 모델로) 시도한다.
+읽기 오류는 대체 모델로 다시 시도할 수 있다. 쓰기 중계는 한 번만 실행한다.
 """
+from collections import Counter
 import json
 import re
 
@@ -11,6 +12,7 @@ T_CREATE = "mcp__claude_ai_Notion__notion-create-pages"
 T_UPDATE = "mcp__claude_ai_Notion__notion-update-page"
 T_QUERY = "mcp__claude_ai_Notion__notion-query-data-sources"
 T_FETCH = "mcp__claude_ai_Notion__notion-fetch"
+INPUT_REJECTED = "입력 검증 거부"
 
 
 class NotionError(Exception):
@@ -23,18 +25,46 @@ def _same(a, b):
     return json.dumps(a, sort_keys=True, ensure_ascii=False) == json.dumps(b, sort_keys=True, ensure_ascii=False)
 
 
+def _write_result(r, tool, args, calls):
+    uses = r.get("uses", [x["name"] for x in calls])
+    if r.get("incomplete") or r.get("is_error"):
+        raise NotionError("쓰기 중계 미완료", "도구 호출의 전체 결과를 확인할 수 없음", uncertain=True, calls=calls)
+    if not uses and not calls:
+        raise NotionError("호출 안 됨", "도구를 부르지 않음")
+    if uses != [tool] or len(calls) != 1 or r["denials"]:
+        raise NotionError("쓰기 호출 불일치", "요청한 도구 한 건의 결과를 확인할 수 없음", uncertain=True, calls=calls)
+    call = calls[0]
+    if not _same(call["input"], args):
+        raise NotionError("페이로드 불일치", "모델이 인자를 바꿔 호출함", uncertain=True, calls=calls)
+    result = call["result"] or ""
+    if call["is_error"] and re.match(r"^(?:Error:\s*)?InputValidationError\b", result.strip()):
+        raise NotionError(INPUT_REJECTED, result[:300], calls=calls)
+    if (call["is_error"] or not result.strip() or "InputValidationError" in result[:200]
+            or "exceeds maximum allowed tokens" in result[:300]):
+        raise NotionError("노션 쓰기 결과 미확인", result[:300] or "도구 응답 없음", uncertain=True, calls=calls)
+    if tool == T_UPDATE and _PERSIST.search(result[:2000]):
+        raise NotionError("응답 본문 없음", "수정 결과가 외부 파일로 빠짐", uncertain=True, calls=calls)
+    return calls
+
+
 def relay(c, tool, args, paginate=False, cost_box=None):
     """→ 호출 목록. 마지막 실패는 NotionError. uncertain=True 면 서버에 반영됐을 수 있음."""
+    write = tool in (T_CREATE, T_UPDATE)
+    models = [c["notion_model"]]
+    if not write:
+        models.append(c.get("notion_fallback_model", "sonnet"))
     last = None
-    for model in (c["notion_model"], c.get("notion_fallback_model", "sonnet")):
+    for model in models:
         try:
             r = run_notion(tool, args, model, c["claude_timeout_sec"], paginate=paginate)
         except ClaudeError as e:  # 시간 초과 등: 보냈는지 모름
             # 사용량 예산에 막힌 건 보내기 전이라 '결과 미확인'이 아니다
-            raise NotionError("노션 호출 실패", str(e), uncertain=(tool in (T_CREATE, T_UPDATE) and e.kind != "사용량 예산"))
+            raise NotionError("노션 호출 실패", str(e), uncertain=(write and e.kind != "사용량 예산")) from e
         if cost_box is not None:
             cost_box.append(r["cost"])
         calls = [x for x in r["calls"] if x["name"] == tool]
+        if write:
+            return _write_result(r, tool, args, calls)
         if r["denials"]:
             last = NotionError("허용 밖 도구 시도", json.dumps(r["denials"], ensure_ascii=False)[:300], calls=calls)
         if not calls:
@@ -42,14 +72,10 @@ def relay(c, tool, args, paginate=False, cost_box=None):
             continue
         first = dict(calls[0]["input"] or {})
         if not _same(first, args):
-            if tool in (T_CREATE, T_UPDATE) and not calls[0]["is_error"]:
-                raise NotionError("페이로드 불일치", "모델이 인자를 바꿔 호출함", calls=calls)
             last = NotionError("페이로드 불일치", "읽기 호출 인자 다름", calls=calls)
             continue
         if calls[0]["is_error"] or "InputValidationError" in (calls[0]["result"] or "")[:200]:
             last = NotionError("노션 오류", (calls[0]["result"] or "")[:300], calls=calls)
-            if "validation" in (calls[0]["result"] or "").lower() and tool in (T_CREATE, T_UPDATE):
-                raise last  # 서버가 거부 — 같은 페이로드로 다시 해도 같다
             continue
         return calls
     raise last
@@ -101,6 +127,18 @@ def page_id_of(url_or_id):
     return "%s-%s-%s-%s-%s" % (x[:8], x[8:12], x[12:16], x[16:20], x[20:])
 
 
+def confirmed_page_id(value):
+    if not isinstance(value, str):
+        return None
+    value = value.lower()
+    pid = r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    if value.startswith(("https://", "http://")):
+        path = re.split(r"[?#]", value, maxsplit=1)[0].rstrip("/")
+        hit = re.search(r"(?:/|-)" + "(" + pid + r")$", path)
+        return page_id_of(hit.group(1)) if hit else None
+    return page_id_of(value) if re.fullmatch(pid, value) else None
+
+
 def unescape(s):
     return re.sub(r"\\([\[\]\\*_`])", r"\1", s or "")
 
@@ -108,14 +146,37 @@ def unescape(s):
 def create_pages(c, ds, pages, cost_box=None):
     """pages: [{"properties":..., "content":...}] → [{"id","key","properties"}]"""
     args = {"parent": {"type": "data_source_id", "data_source_id": ds}, "pages": pages, "allow_async": False}
+    expected = {p["properties"].get("기록 키") for p in pages}
     calls = relay(c, T_CREATE, args, cost_box=cost_box)
-    d = jresult(calls[0]["result"])
+    try:
+        d = jresult(calls[0]["result"])
+    except (NotionError, ValueError, TypeError) as e:
+        raise NotionError("생성 결과 읽기 실패", str(e), uncertain=True, calls=calls) from e
+    returned = d.get("pages") if isinstance(d, dict) else None
+    if not isinstance(returned, list):
+        raise NotionError("생성 결과 형식 오류", "페이지 목록을 확인할 수 없음", uncertain=True, calls=calls)
     out = []
-    for p in d.get("pages", []):
-        out.append({"id": page_id_of(p.get("id") or p.get("url")), "key": (p.get("properties") or {}).get("기록 키"),
-                    "properties": p.get("properties") or {}})
+    keys = Counter()
+    ids = Counter()
+    for p in returned:
+        if not isinstance(p, dict):
+            continue
+        pid = confirmed_page_id(p.get("id"))
+        url_id = confirmed_page_id(p.get("url"))
+        if pid and url_id and pid != url_id:
+            continue
+        pid = pid or url_id
+        props = p.get("properties")
+        props = props if isinstance(props, dict) else {}
+        key = props.get("기록 키")
+        ids[pid] += 1
+        if isinstance(key, str):
+            keys[key] += 1
+        if pid and (key is None or isinstance(key, str)) and key in expected:
+            out.append({"id": pid, "key": key, "properties": props})
+    out = [o for o in out if ids[o["id"]] == 1 and (o["key"] is None or keys[o["key"]] == 1)]
     if not out:
-        raise NotionError("결과 없음", calls[0]["result"][:200], uncertain=True)
+        raise NotionError("결과 없음", "기록 키와 페이지 ID 를 확인할 수 없음", uncertain=True, calls=calls)
     return out
 
 

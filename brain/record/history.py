@@ -166,7 +166,10 @@ def source_window(message, n, more):
                     break
                 number += 1
                 try:
-                    msg = parse_line(json.loads(raw))
+                    obj = json.loads(raw)
+                    if not isinstance(obj, dict):
+                        continue
+                    msg = parse_line(obj)
                 except (ValueError, UnicodeError, ParseError):
                     continue
                 if not msg or msg['session_id'] != message['session_id']:

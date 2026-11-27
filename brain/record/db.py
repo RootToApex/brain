@@ -60,20 +60,30 @@ CREATE TABLE IF NOT EXISTS bodies(page_id TEXT PRIMARY KEY, db TEXT, content TEX
 MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited", "INTEGER DEFAULT 0")]
 
 
-def connect(path):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # 5초 제한인 훅이 잠금 뒤 처리할 시간을 남긴다.
-    con = sqlite3.connect(path, timeout=2, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
+def connect(path, timeout=5, *, readonly=False):
+    if readonly:
+        from pathlib import Path
+        uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+        con = sqlite3.connect(uri, timeout=timeout, isolation_level=None, uri=True)
+    else:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        con = sqlite3.connect(path, timeout=timeout, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
     con.row_factory = sqlite3.Row
-    con.execute("PRAGMA journal_mode=WAL")
-    con.executescript(SCHEMA)
-    for t, col, typ in MIGRATE:
-        have = {r[1] for r in con.execute("PRAGMA table_info(%s)" % t)}
-        if col not in have:
-            try:
-                con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (t, col, typ))
-            except sqlite3.OperationalError:  # 다른 프로세스가 먼저 더함
-                pass
+    if readonly:
+        return con
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.executescript(SCHEMA)
+        for t, col, typ in MIGRATE:
+            have = {r[1] for r in con.execute("PRAGMA table_info(%s)" % t)}
+            if col not in have:
+                try:
+                    con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (t, col, typ))
+                except sqlite3.OperationalError:  # 다른 프로세스가 먼저 더함
+                    pass
+    except sqlite3.Error:
+        con.close()
+        raise
     return con
 
 

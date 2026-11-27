@@ -786,7 +786,7 @@ def run(con, c, lock=True):
     if not c.get("llm_extract", False):
         return {"skip": "전체 추출 꺼짐(설정)"}
     from .usage import gate
-    from .claude import auth_method
+    from .claude import auth_method, logged_probe
     res = {}
     fd = None
     if lock:
@@ -797,7 +797,7 @@ def run(con, c, lock=True):
             res["skip"] = "작업자가 돌고 있음 — 이번 검토는 건너뜀(다음 실행에서)"
             return res
     try:
-        okb, why = gate(c)
+        okb, why = gate(c, probe_fn=logged_probe(c))
         res["budget"] = why
         if not okb:
             return res

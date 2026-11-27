@@ -145,14 +145,15 @@ class TRecordR3(Base):
         self.assertEqual(got['uuid'], 'proposal')
         self.assertEqual(self.record_owner_decision('좋습니다')[0], 0)
 
-    def test_22_context_reports_a_malformed_transcript(self):
+    def test_22_context_skips_non_object_transcript_lines(self):
         path = write_tr(self.tmp, 'S1.jsonl', ['[]\n', line('owner', 'user', '좋습니다')])
         self.con.execute("INSERT INTO messages(uuid,file,line,session_id,role,text) VALUES('owner',?,3,'S1','user','좋습니다')",
                          (path,))
         mkdec(self.con, 'DEC-1', {'제목': '시험', '근거': '메시지 owner', '상태': '유효'})
-        code, _, err = self.cli('context', 'DEC-1')
-        self.assertEqual(code, 1)
-        self.assertIn('대화 파일의 메시지 형식', err)
+        code, out, err = self.cli('context', 'DEC-1')
+        self.assertEqual(code, 0)
+        self.assertIn('좋습니다', out)
+        self.assertEqual(err, '')
 
     def test_24_import_skips_rows_without_display_number(self):
         valid = {'url': 'https://example.test/' + '1' * 32, '표시 ID': '4', '제목': '보존'}

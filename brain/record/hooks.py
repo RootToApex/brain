@@ -6,6 +6,7 @@ import json
 import hashlib
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import time
@@ -13,6 +14,9 @@ import tempfile
 
 from . import cfg, log, now_iso, parse_ts
 from .db import connect
+
+
+HOOK_BUSY_SEC = 0.2  # SQLite 잠금 한 번의 대기 상한. 셸 훅의 5초 제한 안에서 주입 시간을 남긴다.
 
 
 def _out(event, ctx):
@@ -271,7 +275,17 @@ def relevant(con, c, prompt, *, cfg=None, store=None, embed_fn=None, clock=time.
 HOOK_NOT_OWNER_FLAGS = ("isMeta", "isCompactSummary", "isSidechain", "isVisibleInTranscriptOnly")
 
 
-def on_prompt(con, c, inp, *, deadline=None):
+def _capture_prompt(con, c, sid, tr, body):
+    if sid:  # rec 인용 대조용: 세션의 마지막 오너 프롬프트
+        con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+                    ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": body[:4000]}, ensure_ascii=False)))
+    if is_approval(body, load_signals(c["approval_signals"]), c["approval_max_chars"]):
+        puuid, ptext = last_assistant(tr) if tr else (None, "")
+        con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
+          VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], body, now_iso()))
+
+
+def on_prompt(con, c, inp, *, deadline=None, capture=True):
     raw = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
@@ -281,21 +295,20 @@ def on_prompt(con, c, inp, *, deadline=None):
     owner = (is_owner_text(raw) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
              and not any(inp.get(k) for k in HOOK_NOT_OWNER_FLAGS))
     body = owner_body(raw)  # 오너 원문 = 하네스 블록(<system-reminder> 등)을 뗀 본문 하나 — 저장·승인 신호·인용 대조 모두
-    if sid and owner:  # rec 인용 대조용: 세션의 마지막 '오너' 프롬프트(서브에이전트 보고·작업 알림·셸 출력은 넣지 않는다)
-        con.execute("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-                    ("prompt:%s" % sid, json.dumps({"ts": now_iso(), "transcript": tr, "text": body[:4000]}, ensure_ascii=False)))
-    if owner and is_approval(body, load_signals(c["approval_signals"]), c["approval_max_chars"]):
-        puuid, ptext = last_assistant(tr) if tr else (None, "")
-        con.execute("""INSERT INTO captures(path,session_id,transcript,ts,proposal_uuid,proposal_text,answer_text,status,created_at)
-          VALUES('승인 신호',?,?,?,?,?,?,'대기',?)""", (sid, tr, now_iso(), puuid, ptext[-4000:], body, now_iso()))
-    prompt = body or raw
-    hits = relevant(con, c, prompt, deadline=deadline)
-    if not hits:
-        return None
-    lines = ["[기록 체계 — 관련 결정·지식 (%s)]" % copy_time(con)]
-    for did, st, ax, title, body, src in hits:
-        lines.append("- %s [%s·%s·%s] %s — %s" % (did, st, ax, src, title, re.sub(r"\s+", " ", body or "")[:200]))
-    return "\n".join(lines)
+    try:
+        hits = relevant(con, c, body or raw, deadline=deadline)
+        if not hits:
+            return None
+        lines = ["[기록 체계 — 관련 결정·지식 (%s)]" % copy_time(con)]
+        for did, st, ax, title, excerpt, src in hits:
+            lines.append("- %s [%s·%s·%s] %s — %s" % (did, st, ax, src, title, re.sub(r"\s+", " ", excerpt or "")[:200]))
+        return "\n".join(lines)
+    finally:
+        if owner and capture:
+            try:
+                _capture_prompt(con, c, sid, tr, body)
+            except sqlite3.Error as e:
+                record_failure("prompt", e, c)
 
 
 def on_ask_answer(con, c, inp):
@@ -358,6 +371,10 @@ def mark_fail_file(ev, detail, c=None):
         pass
 
 
+def _lock_error(e):
+    return isinstance(e, sqlite3.OperationalError) and any(word in str(e).lower() for word in ("locked", "busy"))
+
+
 def record_failure(ev, e, c=None):
     """훅 실패를 로그와 DB(counters.hook_fail·worker_state '훅')에 남긴다 — `brain-rec status`·시작 주입 첫 줄에 보인다.
     DB 자체가 실패 원인이면 DB 대신 표식 파일(hook-fail.txt)에 남긴다. 어떤 경우에도 예외를 밖으로 내지 않는다."""
@@ -368,9 +385,12 @@ def record_failure(ev, e, c=None):
         return
     try:
         log(c, "훅 %s 실패: %r" % (ev, e))
+        if _lock_error(e):
+            mark_fail_file(ev, "DB 잠금으로 훅 기록 실패 %r" % (e,), c)
+            return
         from .db import bump, stage_err
         from . import today
-        con = connect(c["db"])
+        con = connect(c["db"], timeout=HOOK_BUSY_SEC)
         try:
             bump(con, today(), "hook_fail")
             stage_err(con, "훅", ev, "%r" % (e,))
@@ -389,23 +409,36 @@ def main(argv=None):
         inp = json.loads(raw) if raw.strip() else {}
     except Exception:
         inp = {}
+    c = con = None
     try:
         c = cfg()
         if ev == "session-end":
             wake_worker(c)
             return 0
-        con = connect(c["db"])
+        capture = True
+        try:
+            con = connect(c["db"], timeout=HOOK_BUSY_SEC)
+        except sqlite3.OperationalError as e:
+            if ev != "prompt" or not _lock_error(e):
+                raise
+            record_failure(ev, e, c)
+            con = connect(c["db"], timeout=HOOK_BUSY_SEC, readonly=True)
+            capture = False
         if ev == "session-start":
             _out("SessionStart", start_context(con, c))
         elif ev == "prompt":
-            deadline = started + c.get('hook_deadline_sec', 1.0) - 0.05
-            _out("UserPromptSubmit", on_prompt(con, c, inp, deadline=deadline))
+            budget = c.get("hook_deadline_sec", c.get("inject_deadline_sec", 1.0))
+            deadline = started + min(budget, 4.0) - 0.05
+            _out("UserPromptSubmit", on_prompt(con, c, inp, deadline=deadline, capture=capture))
         elif ev == "ask-answer":
             on_ask_answer(con, c, inp)
         elif ev == "config-change":
             on_config_change(con, c, inp)
     except Exception as e:  # 세션을 막지 않는다
-        record_failure(ev, e)
+        record_failure(ev, e, c)
+    finally:
+        if con is not None:
+            con.close()
     return 0
 
 
