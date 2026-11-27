@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import time
 from contextlib import contextmanager
 
@@ -81,6 +82,38 @@ def skip_locked(con):
         con.execute("PRAGMA busy_timeout=%d" % timeout)
 
 
+def _file_bytes(path):
+    try:
+        info = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    return info.st_size if stat.S_ISREG(info.st_mode) else None
+
+
+def _storage_line(con, c):
+    sizes = []
+    backup_dir = (c.get("backup") or {}).get("dir")
+    if backup_dir:
+        root = os.path.expanduser(backup_dir)
+        total = 0
+        if not os.path.islink(root):
+            for folder, _, names in os.walk(root):
+                total += sum(_file_bytes(os.path.join(folder, name)) or 0 for name in names)
+        sizes.append("백업 %d B" % total)
+    if c.get("log"):
+        log = os.path.expanduser(c["log"])
+        folder = os.path.dirname(log)
+        for path in dict.fromkeys((log, os.path.join(folder, "launchd-record.log"), os.path.join(folder, "reranker.log"))):
+            size = _file_bytes(path)
+            if size is not None:
+                sizes.append("%s %d B" % (os.path.basename(path), size))
+    count, size = con.execute(
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(k AS BLOB)) + length(CAST(COALESCE(v, '') AS BLOB))), 0) "
+        "FROM meta WHERE k GLOB 'prompt:*'").fetchone()
+    sizes.append("prompt: %d건 %d B" % (count, size))
+    return "저장 크기 · " + " · ".join(sizes)
+
+
 def summary_lines(con, c, short=False):
     from .rows import waiting_lines
     L = failure_lines(con, c=c)
@@ -108,6 +141,8 @@ def summary_lines(con, c, short=False):
                         and "야간 처리 대기" in warning):
         L.append(warning)
     L += backlog_lines
+    if not short:
+        L.append(_storage_line(con, c))
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
         return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c) + missed_lines(con, c)

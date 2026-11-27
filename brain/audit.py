@@ -35,6 +35,7 @@ DEFAULTS = {
     "grep_max_df": 200,       # 이보다 많은 줄에 나오는 검색어는 너무 흔해서 버림
     "search_k": 4,
     "judge_batch": 4,         # 판정 호출 1회당 항목 수(claude -p 1회 고정비 ≈ $0.09 를 나눠 쓴다)
+    "max_llm_calls": 24,      # 추출 12 + 중복 정리 1 + 40항목 판정 10 + 2차 확인 1
     "shared_docs": 2,         # 판정 묶음마다 전문을 붙일 인계·메모리 문서 수(grep 점수 합 상위)
     "shared_doc_max_bytes": 16384,
     "shared_max_chars": 30000,
@@ -188,10 +189,12 @@ def canonical_files(cfg):
 
 
 def resolve_target(target, allowed):
-    """(표시 문자열, 존재 여부). 존재하지 않는 경로는 '새 파일 필요(확인)'."""
-    t = (target or "").strip()
-    if t and os.path.exists(expand(t)) and os.path.isfile(expand(t)):
-        return short(expand(t)), True
+    """(표시 문자열, 허용된 기존 파일 여부)."""
+    t = target.strip() if isinstance(target, str) else ""
+    if t:
+        path = os.path.abspath(expand(t))
+        if any(path == os.path.abspath(expand(p)) for p in allowed) and os.path.isfile(path):
+            return short(path), True
     return "새 파일 필요(확인): %s" % (t or "?"), False
 
 
@@ -422,12 +425,7 @@ def verify_missing(rows, corpus, a, meter, shared, session_list):
         out = _verdicts(meter.ask(VERIFY % (len(rows), head + "\n\n".join(blocks))))
     except Exception:  # noqa
         return [None] * len(rows)
-    by_id = {}
-    for v in out:
-        try:
-            by_id[int(v.get("id", -1))] = v
-        except (TypeError, ValueError):
-            pass
+    by_id = _by_verdict_id(out, len(rows), meter)
     res = []
     for n in range(len(rows)):
         v = by_id.get(n)
@@ -436,14 +434,25 @@ def verify_missing(rows, corpus, a, meter, shared, session_list):
 
 
 # ───────────────────────── 실행 ─────────────────────────
+class CallLimitReached(RuntimeError):
+    pass
+
+
 class Meter:
-    def __init__(self, runner):
+    def __init__(self, runner, max_calls=DEFAULTS["max_llm_calls"]):
         self.runner, self.calls, self.cost, self.lock = runner, 0, 0.0, threading.Lock()
+        self.max_calls = max(0, int(max_calls))
+        self.budget_skips = 0
+        self.invalid_verdict_ids = 0
 
     def ask(self, prompt):
+        with self.lock:
+            if self.calls >= self.max_calls:
+                self.budget_skips += 1
+                raise CallLimitReached("모델 호출 상한 %d회 도달" % self.max_calls)
+            self.calls += 1
         text, cost = self.runner(prompt)
         with self.lock:
-            self.calls += 1
             self.cost += cost or 0.0
         return text
 
@@ -523,6 +532,24 @@ def _verdicts(text):
         i += max(end, 1)
 
 
+def _by_verdict_id(out, count, meter):
+    by_id, invalid = {}, 0
+    for v in out:
+        raw = v.get("id")
+        try:
+            n = int(raw) if type(raw) is int or isinstance(raw, str) else -1
+        except ValueError:
+            n = -1
+        if 0 <= n < count:
+            if v.get("verdict") in ("반영됨", "누락", "불필요"):
+                by_id[n] = v
+        else:
+            invalid += 1
+    with meter.lock:
+        meter.invalid_verdict_ids += invalid
+    return by_id
+
+
 def judge_batch(batch, allowed, rules, meter, shared=None, session_list="", retry=True):
     """batch = [(item, ctx_parts)] → [verdict dict] (같은 순서). 호출 1회(파싱이 빠진 항목만 단건 재시도)."""
     blocks = []
@@ -536,19 +563,14 @@ def judge_batch(batch, allowed, rules, meter, shared=None, session_list="", retr
         sh = "=== 이 세션에서 뽑힌 전체 항목(최종 상태 판단용 — 판정 대상 아님. 구간 번호가 클수록 뒤) ===\n%s\n\n%s" % (
             session_list, sh)
     try:
-        out = _verdicts(meter.ask(JUDGE % (len(batch), rules, "\n".join(short(x) for x in allowed),
-                                           sh + "\n\n" + "\n\n".join(blocks))))
+        text = meter.ask(JUDGE % (len(batch), rules, "\n".join(short(x) for x in allowed),
+                                  sh + "\n\n" + "\n\n".join(blocks)))
+        out = _verdicts(text)
+    except CallLimitReached as e:
+        return [dict(_fail(it, str(e)), verdict="미판정") for it, _ in batch]
     except Exception as e:  # noqa
-        out, err = [], "판정 호출 실패: %s" % e
-    else:
-        err = "판정 파싱 실패"
-    by_id = {}
-    for v in out:
-        if v.get("verdict") in ("반영됨", "누락", "불필요"):
-            try:
-                by_id[int(v.get("id", 0))] = v
-            except (TypeError, ValueError):
-                pass
+        return [_fail(it, "판정 호출 실패: %s" % e) for it, _ in batch]
+    by_id = _by_verdict_id(out, len(batch), meter)
     res = []
     for n, (it, parts) in enumerate(batch):
         if n in by_id:
@@ -556,7 +578,7 @@ def judge_batch(batch, allowed, rules, meter, shared=None, session_list="", retr
         elif retry and len(batch) > 1:
             res.append(judge_batch([(it, parts)], allowed, rules, meter, shared, session_list, retry=False)[0])
         else:
-            res.append(_fail(it, err))
+            res.append(_fail(it, "판정 파싱 실패"))
     return res
 
 
@@ -649,9 +671,9 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
     a = acfg(cfg)
     model, to = cfg["claude_model"], cfg["claude_timeout_sec"]
     if runner is None:
-        from .maintain import claude_json
-        runner = lambda pr: claude_json(pr, model, to)  # noqa: E731
-    meter = Meter(runner)
+        from .llm import call_claude
+        runner = lambda pr: call_claude(pr, model, to, kind="audit")  # noqa: E731
+    meter = Meter(runner, a["max_llm_calls"])
     turns = parse_transcript(transcript, since, a["turn_max_chars"], a["shell_max_chars"])
     if not turns:
         print("트랜스크립트에 대화 텍스트가 없다.")
@@ -660,7 +682,7 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
     if not os.path.exists(os.path.join(document_generation(DATA), "chunks.jsonl")):
         build(cfg)
     items, st = extract_items(turns, a, meter, max_items)
-    if not items and st["errors"]:
+    if not items and st["errors"] and not meter.budget_skips:
         raise SystemExit("항목 추출 실패: " + "; ".join(st["errors"]))
     chunks = load_chunks()
     corpus = GrepCorpus(cfg, a["grep_days"], now=now)
@@ -686,7 +708,8 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
         vs = judge_batch([(items[i], cands[i][0]) for i in idx], allowed, rules, meter,
                          shared_docs([cands[i][3] for i in idx], a, sess_mem), session_list)
         for v in vs:
-            v["target_file"] = resolve_target(v.get("target_file"), allowed)[0]
+            if not v.get("failed"):
+                v["target_file"] = resolve_target(v.get("target_file"), allowed)[0]
         return vs
 
     verdicts = [v for vs in _pmap(one, batches, a["workers"]) for v in vs]
@@ -706,9 +729,10 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
                 verdicts[i] = dict(nv, first_pass=verdicts[i])
     results = [(it, v, sorted({short(p) for p in c[1]}), c[2]) for it, v, c in zip(items, verdicts, cands)]
     missing = [r for r in results if r[1]["verdict"] == "누락"]
+    unjudged = [r for r in results if r[1]["verdict"] == "미판정"]
     done = [r for r in results if r[1]["verdict"] == "반영됨"]
     noneed = [r for r in results if r[1]["verdict"] == "불필요"]
-    failed = sum(1 for r in results if r[1].get("failed"))
+    failed = sum(1 for r in missing if r[1].get("failed"))
     sec = time.time() - t0
 
     ts = time.strftime("%Y%m%d-%H%M%S")
@@ -717,13 +741,19 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
          "대화 %d자(턴 %d개) → 구간 %d개(구간당 ≤%d자) → 원항목 %d → 기계 중복 정리 %d → LLM 묶기 후 %d(철회·낡은 진행상태 제외 %d, 상한 초과 제외 %d)" % (
              st["chars"], st["turns"], st["segments"], st["segment_chars"], st["raw"], st["mech"],
              len(items) + st["cut"], st["dropped"], st["cut"]),
-         "추출 %d건 / 반영됨 %d / 누락 %d / 불필요 %d (판정 실패 %d — 누락에 포함)" % (
-             len(items), len(done), len(missing), len(noneed), failed),
+         "추출 %d건 / 반영됨 %d / 누락 %d / 불필요 %d / 미판정 %d (판정 실패 %d — 누락에 포함)" % (
+             len(items), len(done), len(missing), len(noneed), len(unjudged), failed),
          "직접 grep 범위: 최근 %d일 수정 문서 %d개" % (a["grep_days"], len(corpus.docs)),
          "2차 확인: 1차 누락 %d건 중 %d건 뒤집힘" % (len(miss_idx), len(overturned)),
-         "소요 %.1f초 · claude 호출 %d회 · total_cost_usd $%.4f" % (sec, meter.calls, meter.cost), ""]
+         "소요 %.1f초 · Claude 요청 시도 %d회 (호출 상한 %d회, 상한으로 생략 %d회) · total_cost_usd $%.4f" % (
+             sec, meter.calls, meter.max_calls, meter.budget_skips, meter.cost),
+         "판정 ID 오류 %d건" % meter.invalid_verdict_ids, ""]
     for e in st["errors"]:
         L.append("- ⚠ %s" % e)
+    if unjudged:
+        L += ["", "## 미판정"]
+        for it, v, _, _ in unjudged:
+            L.append("- [%s] %s — %s" % (it.get("kind", "?"), it["content"], v["reason"]))
     L += ["", "## 누락"]
     for it, v, cp, kws in missing:
         L.append("- **%s** — %s" % (v.get("target_file", "?"), v.get("missing") or it["content"]))
@@ -749,9 +779,11 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
             "mech_items": st["mech_items"], "plan": st["plan"],
             "results": [{"item": it, "verdict": v, "candidates": cp, "keywords": kws} for it, v, cp, kws in results],
             "overturned": [{"item": it, "first": v1, "second": v2} for it, v1, v2 in overturned],
-            "sec": sec, "calls": meter.calls, "cost_usd": meter.cost}
+            "sec": sec, "calls": meter.calls, "cost_usd": meter.cost,
+            "max_llm_calls": meter.max_calls, "budget_skips": meter.budget_skips,
+            "invalid_verdict_ids": meter.invalid_verdict_ids}
     with open(path[:-3] + ".json", "w", encoding="utf-8") as f:
         json.dump(dump, f, ensure_ascii=False, indent=1)
-    print("구간 %d · 추출 %d · 반영됨 %d · 누락 %d · 불필요 %d · %.0f초 · 호출 %d회 $%.2f → %s" % (
-        st["segments"], len(items), len(done), len(missing), len(noneed), sec, meter.calls, meter.cost, path))
-    return 1 if missing else 0
+    print("구간 %d · 추출 %d · 반영됨 %d · 누락 %d · 불필요 %d · 미판정 %d · %.0f초 · 호출 시도 %d회 $%.2f → %s" % (
+        st["segments"], len(items), len(done), len(missing), len(noneed), len(unjudged), sec, meter.calls, meter.cost, path))
+    return 1 if missing or meter.budget_skips else 0

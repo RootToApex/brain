@@ -5,11 +5,12 @@ import io
 import os
 import time
 from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
 from tests.test_record import Base, SINCE, fake_extract, line, mkdec, write_tr
 from tests.test_record_fix3_x import quiet, rec_ns
-from brain import audit, llm, maintain
+from brain import audit, claude_app, indexer, llm, maintain, search
 from brain.record import DEFAULTS, claude, extract, hooks, local, review, rows, status, usage, worker
 from brain.record import __main__ as cli
 from brain.record.db import meta_get, meta_set
@@ -320,3 +321,154 @@ class TExtractionSetting(Base):
             call.assert_not_called()
             gate.assert_not_called()
         self.assertEqual(dict(self.con.execute("SELECT * FROM segments WHERE id=?", (seg["id"],)).fetchone()), seg)
+
+
+class TMiscAudit(Base):
+    def run_audit(self, runner=None, **settings):
+        root = Path(self.tmp)
+        (root / "chunks.jsonl").write_text("", encoding="utf-8")
+        tr = write_tr(self.tmp, "audit.jsonl", [line("u", "user", "정해진 항목을 확인한다")])
+        cfg = {"record": {"llm_extract": True}, "roots": [], "rules_doc": str(root / "rules.md"),
+               "claude_model": "sonnet", "claude_timeout_sec": 30, "audit": settings}
+        with mock.patch.object(audit, "DATA", self.tmp), mock.patch.object(audit, "load_config", return_value=cfg), \
+                mock.patch.object(audit, "load_chunks", return_value=[]), \
+                mock.patch.object(audit, "GrepCorpus", return_value=mock.Mock(docs=[], hits=lambda *a: [])), \
+                mock.patch.object(audit, "candidates", return_value=([], [], [], {})), \
+                mock.patch.object(audit.time, "strftime", return_value="20261012-010000"), mock.patch("sys.stdout"):
+            rc = audit.run(tr, runner=runner)
+        path = root / "audit-20261012-010000"
+        return rc, json.loads(path.with_suffix(".json").read_text(encoding="utf-8")), path.with_suffix(".md").read_text(encoding="utf-8")
+
+    def test_audit_call_limit_marks_unjudged_with_parallel_batches(self):
+        def fake(prompt):
+            if prompt.startswith("아래는 Claude Code"):
+                return json.dumps([{"kind": "결정", "content": word} for word in ("사과", "호두", "버섯", "오이")]), 0
+            return '[{"id":0,"verdict":"반영됨"}]', 0
+        runner = mock.Mock(side_effect=fake)
+        rc, report, md = self.run_audit(runner, max_llm_calls=2, judge_batch=1, workers=4)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual((rc, report["calls"]), (1, 2))
+        self.assertEqual([r["verdict"]["verdict"] for r in report["results"]].count("미판정"), 3)
+        self.assertIn("호출 상한", md)
+        self.assertIn("미판정 3", md)
+
+    def test_audit_batch_call_error_is_not_retried_and_counts(self):
+        runner = mock.Mock(side_effect=TimeoutError("시험 시간 초과"))
+        meter = audit.Meter(runner)
+        result = audit.judge_batch([({"content": word}, []) for word in ("첫 항목", "다음 항목")], [], "", meter)
+        self.assertEqual((runner.call_count, meter.calls), (1, 1))
+        self.assertTrue(all(v.get("failed") and "시간 초과" in v["reason"] for v in result))
+
+    def test_audit_invalid_ids_are_discarded_and_reported(self):
+        def fake(prompt):
+            if prompt.startswith("아래는 Claude Code"):
+                return '[{"kind":"결정","content":"시험"}]', 0
+            return ('[{"id":0,"verdict":"반영됨"},{"verdict":"불필요"},{"id":3,"verdict":"불필요"},'
+                    '{"id":false,"verdict":"불필요"},{"id":0.5,"verdict":"불필요"}]'), 0
+        _, report, md = self.run_audit(fake)
+        self.assertEqual(report["results"][0]["verdict"]["verdict"], "반영됨")
+        self.assertEqual(report["invalid_verdict_ids"], 4)
+        self.assertIn("판정 ID 오류 4", md)
+
+    def test_audit_usage_uses_its_own_kind(self):
+        with mock.patch.object(llm, "call_claude", return_value=("[]", 0.25)) as call:
+            _, report, _ = self.run_audit()
+        self.assertEqual(report["cost_usd"], 0.25)
+        self.assertEqual(call.call_args.kwargs["kind"], "audit")
+
+    def test_audit_target_must_be_in_prompt_allowlist(self):
+        root = Path(self.tmp)
+        allowed, outside = root / "기록.md", root / "소스.py"
+        for path in (allowed, outside):
+            path.touch()
+        self.assertTrue(audit.resolve_target(str(allowed), [str(allowed)])[1])
+        self.assertFalse(audit.resolve_target(str(outside), [str(allowed)])[1])
+
+
+class TMiscAppIndex(Base):
+    def test_app_index_excludes_stale_copies_and_reads_existing_index(self):
+        root = Path(self.tmp)
+        raw, docs = root / "raw", root / "docs_md"
+        projects, memories = raw / "projects", raw / "memories"
+        projects.mkdir(parents=True)
+        memories.mkdir()
+        project, memory = projects / "p.json", memories / "m.json"
+        project.write_text('{"name":"이전 제목"}', encoding="utf-8")
+        memory.write_text('{"memory_files":[{"path":"예전 기억","content":"보존"}]}', encoding="utf-8")
+        stale = Path(claude_app.export_docs(raw, docs)[0])
+        stale_memory = next(docs.glob("memory-예전-기억-*.md"))
+        old_chunks = [{"path": str(stale), "text": "기존 색인"}]
+        (root / "chunks.jsonl").write_text(json.dumps(old_chunks[0]), encoding="utf-8")
+        project.write_text('{"name":"현행 제목"}', encoding="utf-8")
+        memory.write_text('{"memory_files":[]}', encoding="utf-8")
+        live = {Path(p) for p in claude_app.export_docs(raw, docs)}
+        manual = docs / "수동.md"
+        manual.touch()
+        unrelated = root / stale.name
+        unrelated.touch()
+        cfg = {"claude_app_export": str(raw), "roots": [{"path": str(docs), "axis": "global"}],
+               "files": [{"path": str(p), "axis": "global"} for p in (stale, unrelated)], "exclude_dirs": [], "memory_glob": ""}
+        originals = {p: p.read_bytes() for p in (stale, stale_memory)}
+        self.assertEqual({Path(p) for p, _ in indexer.collect(cfg)}, live | {manual, unrelated})
+        self.assertEqual({p: p.read_bytes() for p in originals}, originals)
+        self.assertEqual(search.load_chunks(self.tmp), old_chunks)
+
+
+class TMiscRecord(Base):
+    def test_missed_review_visits_late_message_older_than_cursor(self):
+        message(self.con, "first", "user", "먼저 수집된 메시지")
+        answer = {"results": [{"msg": "o1", "missed": False}]}, {"cost": 0}
+        with mock.patch.object(review, "run_extract", return_value=answer) as call:
+            self.assertEqual(review.find_missed(self.con, self.c, [])["backlog_after"], 0)
+            message(self.con, "late", "user", "나중에 들어온 옛 메시지", ts="2026-09-01T01:00:00Z")
+            self.assertEqual(review.missed_backlog(self.con)[0], 1)
+            self.assertEqual(review.find_missed(self.con, self.c, [])["backlog_after"], 0)
+        self.assertEqual(call.call_count, 2)
+        self.assertIn("나중에 들어온 옛 메시지", call.call_args.args[0])
+
+    def test_missed_review_advances_after_repeated_missing_piece(self):
+        message(self.con, "stuck", "user", "앞부분 뒷부분")
+        message(self.con, "later", "user", "뒤쪽도 처리", ts="2026-10-12T02:00:00Z")
+        c = dict(self.c, review_missed_piece_chars=4, review_missed_batch=1)
+        def respond(prompt, *args, **kw):
+            results = [] if "뒷부분" in prompt else [{"msg": "o1", "missed": False}]
+            return {"results": results}, {"cost": 0}
+        with mock.patch.object(review, "run_extract", side_effect=respond):
+            self.assertEqual(review.find_missed(self.con, c, [])["backlog_after"], 2)
+            self.assertEqual(review.find_missed(self.con, c, [])["backlog_after"], 2)
+            self.assertEqual(review.find_missed(self.con, c, [])["backlog_after"], 0)
+        event = self.con.execute("SELECT page_id, detail FROM changelog WHERE kind='주간 검토 응답 누락'").fetchone()
+        self.assertEqual((event["page_id"], json.loads(event["detail"])["piece"]), ("stuck", 2))
+
+    def test_slim_hub_only_segment_preserves_unresolved_context(self):
+        text = "오류가 났다. 원인은 입력값이다. 입력을 고쳤다."
+        message(self.con, "hub", "assistant", text)
+        units = [{"uuid": "hub", "role": "assistant", "start": 0, "end": len(text), "ts": "2026-10-12T01:00:00Z"}]
+        self.con.execute("INSERT INTO segments(id, session_id, file, units, context) VALUES(1,'S1','/fixture/S.jsonl',?,'[]')", (json.dumps(units),))
+        self.con.execute("INSERT INTO unresolved VALUES('S1','[{\"text\":\"직전 제안\"}]','고정')")
+        seg = dict(self.con.execute("SELECT * FROM segments").fetchone())
+        with mock.patch.object(extract, "run_extract", return_value=({"items": []}, {"cost": 0})) as call:
+            extract.extract_segment(self.con, self.c, seg, mode="slim")
+        self.assertIs(call.call_args.args[1], extract.SCHEMA_TS)
+        self.assertEqual(tuple(self.con.execute("SELECT items, updated_at FROM unresolved").fetchone()),
+                         ('[{"text":"직전 제안"}]', "고정"))
+
+    def test_full_status_shows_backup_log_and_prompt_meta_sizes(self):
+        root = Path(self.tmp)
+        self.c["log"] = str(root / "record.log")
+        backup = root / "backup" / "2026-10-12"
+        backup.mkdir(parents=True)
+        (backup / "record.db").write_bytes(b"12345")
+        (root / "record.log").write_bytes(b"123")
+        (root / "launchd-record.log").write_bytes(b"12")
+        (root / "reranker.log").write_bytes(b"1234")
+        meta_set(self.con, "prompt:S1", "말")
+        meta_set(self.con, "other", "제외된다")
+        with mock.patch.object(maintain, "index_refresh_warning", return_value=None), \
+                mock.patch.object(status, "_embedding_backlog_lines", return_value=[]):
+            lines = status.summary_lines(self.con, self.c)
+            short = status.summary_lines(self.con, self.c, short=True)
+        size = next((entry for entry in lines if entry.startswith("저장 크기")), "")
+        for part in ("백업 5 B", "record.log 3 B", "launchd-record.log 2 B", "reranker.log 4 B", "prompt: 1건 12 B"):
+            self.assertIn(part, size)
+        self.assertFalse(any(entry.startswith("저장 크기") for entry in short))

@@ -9,6 +9,7 @@ import shutil
 from contextlib import contextmanager, nullcontext
 
 from . import DATA, expand, load_config, short
+from .claude_app import DOC_NAME, export_doc_names
 from .text import chunk_lines, headings, parse_frontmatter, split_to_budget
 
 
@@ -25,10 +26,30 @@ def collect(cfg):
     """[(path, axis)] — 원본은 읽기만 한다."""
     skip = set(cfg["exclude_dirs"])
     out, seen = [], set()
+    app_export = cfg.get("claude_app_export")
+    # 설정된 raw와 같은 폴더의 docs_md만 생성 사본으로 본다.
+    app_docs = None
+    if app_export:
+        parent = os.path.dirname(os.path.normpath(expand(app_export)))
+        app_docs = os.path.realpath(os.path.join(parent, "docs_md"))
+    app_names, app_checked = None, False
+
+    def stale_app_doc(p, rp):
+        nonlocal app_names, app_checked
+        if app_docs is None:
+            return False
+        for parent, name in ((os.path.realpath(os.path.dirname(p)), os.path.basename(p)), os.path.split(rp)):
+            if parent == app_docs and DOC_NAME.fullmatch(name):
+                if not app_checked:
+                    app_names = export_doc_names(app_export)
+                    app_checked = True
+                if app_names is not None and name not in app_names:
+                    return True
+        return False
 
     def add(p, axis):
         rp = os.path.realpath(p)
-        if rp not in seen and os.path.isfile(p):
+        if rp not in seen and os.path.isfile(p) and not stale_app_doc(p, rp):
             seen.add(rp)
             out.append((p, axis))
 

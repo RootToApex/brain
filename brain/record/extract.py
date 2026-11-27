@@ -426,6 +426,7 @@ def extract_segment(con, c, seg, mode=None):
             bump(con, today(), "extract_calls", len(jobs))
     meta = {"cost": 0, "in_tokens": 0, "out_tokens": 0, "calls": len(jobs), "mode": mode}
     items, unres_raw, allmap = [], [], {}
+    update_unresolved = False
     for prompt, schema, jm in jobs:
         out, m = run_extract(prompt, schema, model, c["claude_timeout_sec"])
         for k in ("cost", "in_tokens", "out_tokens"):
@@ -443,6 +444,7 @@ def extract_segment(con, c, seg, mode=None):
             it["_map"] = jm
             items.append(it)
         if schema is not SCHEMA_TS:
+            update_unresolved = True
             unres_raw += [dict(x, _map=jm) for x in (out.get("unresolved") or [])]
     out = {"items": items, "unresolved": unres_raw}
     items = out.get("items")
@@ -488,8 +490,9 @@ def extract_segment(con, c, seg, mode=None):
                          it.get("speaker"), it.get("decider"), it.get("certainty"), axis,
                          json.dumps(data, ensure_ascii=False), json.dumps(["정산"]), seg["session_id"], u["ts"],
                          "대기", now_iso()))
-        con.execute("INSERT INTO unresolved(session_id,items,updated_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET items=excluded.items, updated_at=excluded.updated_at",
-                    (seg["session_id"], json.dumps(unres, ensure_ascii=False), now_iso()))
+        if update_unresolved:
+            con.execute("INSERT INTO unresolved(session_id,items,updated_at) VALUES(?,?,?) ON CONFLICT(session_id) DO UPDATE SET items=excluded.items, updated_at=excluded.updated_at",
+                        (seg["session_id"], json.dumps(unres, ensure_ascii=False), now_iso()))
         con.execute("UPDATE segments SET status='성공', reason=?, updated_at=?, cost=cost+? WHERE id=?",
                     (None if jobs else "오너 발화·문제 해결 신호 없음 — 모델 안 부름", now_iso(), meta["cost"], seg["id"]))
     meta["context_dropped"] = len(meta_drop)

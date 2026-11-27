@@ -725,8 +725,9 @@ class WideInjectTests(SemanticFixture, unittest.TestCase):
         def post(body):
             return {'results': [{'index': i, 'relevance_score': 2 if body['query'] == 'positive' else -2}
                                 for i in range(len(body['documents']))]}
-        def run(rows, cfg, prompt, bm25, store, embed_fn, clock, **kwargs):
-            return real(rows, cfg, prompt, bm25, store, fake, clock, post=post)
+        def run(rows, cfg, prompt, bm25, store, embed_fn, clock, *, repair, **kwargs):
+            self.assertIs(repair, False)
+            return real(rows, cfg, prompt, bm25, store, fake, clock, post=post, repair=repair)
         with patch('brain.inject_eval.load_config', side_effect=lambda: self.cfg), \
              patch('brain.record.cfg', side_effect=lambda: self.cfg['record']), \
              patch('brain.inject_eval.semantic_relevant', side_effect=run):
@@ -1039,8 +1040,9 @@ class InjectEvalTests(SemanticFixture, unittest.TestCase):
         def fake(texts):
             calls.extend(texts)
             return [[1, 0] if texts[0] == 'positive' else [0, 1]]
-        def select(rows, cfg, prompt, bm25, store, embed_fn, clock):
-            return real(rows, cfg, prompt, bm25, store, fake, clock)
+        def select(rows, cfg, prompt, bm25, store, embed_fn, clock, *, repair):
+            self.assertIs(repair, False)
+            return real(rows, cfg, prompt, bm25, store, fake, clock, repair=repair)
         with patch('brain.inject_eval.load_config', return_value=self.cfg), \
              patch('brain.record.cfg', return_value=self.cfg['record']), \
              patch('brain.inject_eval.semantic_relevant', side_effect=select):

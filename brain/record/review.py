@@ -158,7 +158,7 @@ def _after(cur_ts, cur_uuid):
 
 def unlinked_owner_messages(con, days=7, since=None, limit=None, since_uuid=None):
     """since(없으면 지난 N일) 이후 오너 메시지 — (ts, uuid) 순서. since_uuid 를 주면 같은 시각은 그 UUID 뒤부터.
-    행이 이미 있는 메시지도 뺀다(한 메시지의 A·B 중 A만 저장돼도 그 메시지를 통째로 빼서 B 가 영원히 안 보였다).
+    행이 이미 있는 메시지도 포함한다(한 메시지의 A·B 중 A만 저장돼도 그 메시지를 통째로 빼서 B가 영원히 안 보였다).
     이미 이어진 행은 find_missed 가 '기록된 것'으로 모델에 같이 보인다."""
     since = since or con.execute("SELECT datetime('now', ?)", ("-%d day" % days,)).fetchone()[0].replace(" ", "T")
     cond, args = _after(since, since_uuid)
@@ -168,8 +168,11 @@ def unlinked_owner_messages(con, days=7, since=None, limit=None, since_uuid=None
 
 
 MISSED_CURSOR = "review_missed_cursor"
-MISSED_CURSOR_UUID = "review_missed_cursor_uuid"  # 커서 = (ts, uuid) 순서쌍 — ts 는 MISSED_CURSOR, uuid 는 여기(같은 tx 에서 같이 쓴다)
-MISSED_PIECE = "review_missed_piece"  # 긴 메시지를 조각까지 본 위치 {"uuid", "next"} — 커서(ts)는 메시지를 다 봐야 전진
+MISSED_CURSOR_UUID = "review_missed_cursor_uuid"
+MISSED_CURSOR_ROWID = "review_missed_cursor_rowid"  # 수집 순서. 시각과 UUID도 표시와 호환을 위해 함께 남긴다.
+MISSED_PIECE = "review_missed_piece"  # 긴 메시지를 조각까지 본 위치 {"uuid", "next"} — 커서는 메시지를 다 봐야 전진
+MISSED_RETRY = "review_missed_retry"
+MISSED_RETRY_LIMIT = 3
 MISSED_PER_MSG = 5  # 한 메시지에서 회수하는 항목 최대
 MISSED_PIECE_CHARS = 1500  # 모델에 보이는 오너 메시지 한 조각(넘으면 조각으로 나눠 모두 본다 — 예전엔 뒤를 잘라 버렸다)
 
@@ -177,14 +180,14 @@ MISSED_PIECE_CHARS = 1500  # 모델에 보이는 오너 메시지 한 조각(넘
 def _set_cursor(con, m):
     meta_set(con, MISSED_CURSOR, m["ts"])
     meta_set(con, MISSED_CURSOR_UUID, m["uuid"])
+    meta_set(con, MISSED_CURSOR_ROWID, m["collect_id"])
 
 
 def missed_backlog(con):
-    """놓친 결정 찾기가 아직 못 본 오너 메시지 수와 이어보기 지점(status 가 표시한다). 조회와 같은 (ts, uuid) 순서."""
-    cur = meta_get(con, MISSED_CURSOR)
-    cond, args = _after(cur or "0", meta_get(con, MISSED_CURSOR_UUID) if cur else None)
-    n = con.execute("SELECT COUNT(*) FROM messages m WHERE m.role='user' AND length(m.text)>=2 AND " + cond, args).fetchone()[0]
-    return n, cur
+    """아직 못 본 오너 메시지 수와 마지막으로 처리한 메시지 시각."""
+    rowid = int(meta_get(con, MISSED_CURSOR_ROWID) or 0)
+    n = con.execute("SELECT COUNT(*) FROM messages WHERE role='user' AND length(text)>=2 AND rowid>?", (rowid,)).fetchone()[0]
+    return n, meta_get(con, MISSED_CURSOR) if rowid else None
 
 
 def linked_records(con, uuid):
@@ -211,7 +214,7 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
     기간 하한 없이 이어보기 지점(커서)부터 끝까지 이어 본다. 회당 상한 = 묶음 크기(review_missed_batch)×횟수(review_missed_batches),
     그리고 사용량 예산(호출마다 관문 — 막히면 거기서 멈춤). 커서는 묶음 결과 저장과 같은 tx 에서 전진한다.
     한 메시지에서 여러 항목을 회수할 수 있다(MISSED_PER_MSG).
-    응답 완전성 — 모델이 결과를 낸 입력(조각)까지만 저장·전진하고, 결과가 빠진 첫 입력에서 멈춘다(그 뒤는 다음 묶음·회차).
+    결과가 빠진 첫 조각은 다음 회차에 다시 보고, 응답에서 세 번 빠지면 누락을 기록하고 다음 조각부터 진행한다.
     긴 메시지는 MISSED_PIECE_CHARS 조각으로 나눠 모두 보이고, 메시지를 다 못 보면 조각 위치(MISSED_PIECE)를 남겨 다음에 이어 본다."""
     from ..search import bm25_rank
     from ..text import tokenize
@@ -221,21 +224,28 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
     model = model or c.get("review_model", "haiku")
     batch = batch or c.get("review_missed_batch", 15)
     pn = c.get("review_missed_piece_chars", MISSED_PIECE_CHARS)
-    use_cursor = msgs is None
+    use_cursor = msgs is None and since is None
     left0 = None
     skip = None
-    if use_cursor:
+    if msgs is None:
         limit = limit or batch * c.get("review_missed_batches", 60)
-        start = since or meta_get(con, MISSED_CURSOR) or "0"
-        start_uuid = None if since else (meta_get(con, MISSED_CURSOR_UUID) if meta_get(con, MISSED_CURSOR) else None)
-        msgs = unlinked_owner_messages(con, days, start, limit, since_uuid=start_uuid)
-        left0 = missed_backlog(con)[0]
-        try:
-            skip = json.loads(meta_get(con, MISSED_PIECE) or "null")
-        except ValueError:
-            skip = None
+        if use_cursor:
+            # 옛 시각 커서만 있으면 이미 건너뛴 뒤늦은 메시지까지 처음부터 다시 본다.
+            rowid = meta_get(con, MISSED_CURSOR_ROWID)
+            msgs = [dict(r) for r in con.execute(
+                "SELECT rowid AS collect_id, * FROM messages WHERE rowid>? AND role='user' AND length(text)>=2 ORDER BY rowid LIMIT ?",
+                (int(rowid or 0), limit))]
+        else:
+            msgs = unlinked_owner_messages(con, days, since, limit)
     elif limit:
         msgs = msgs[:limit]
+    if use_cursor:
+        left0 = missed_backlog(con)[0]
+        if rowid is not None:
+            try:
+                skip = json.loads(meta_get(con, MISSED_PIECE) or "null")
+            except ValueError:
+                skip = None
     items = _pieces(msgs, pn, skip)
     retro_since = meta_get(con, "since") or ""
     recs = [dict(r) for r in con.execute(
@@ -274,18 +284,37 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
         res = out.get("results", [])
         answered = set()
         for x in res:
-            mm = re.match(r"o(\d+)", x.get("msg", ""))
+            mm = re.fullmatch(r"o(\d+)", x.get("msg", ""))
             if mm and 1 <= int(mm.group(1)) <= len(part):
                 answered.add(int(mm.group(1)))
         done = 0  # 앞에서부터 결과가 있는 입력 수 — 여기까지만 저장·전진(응답 완전성)
         while done < len(part) and (done + 1) in answered:
             done += 1
-        st["응답 누락"] += len(part) - done
+        st["응답 누락"] += len(part) - len(answered)
+        advanced = done
         with tx(con):
+            if use_cursor:
+                if meta_get(con, MISSED_CURSOR_ROWID) is None:
+                    meta_set(con, MISSED_CURSOR_ROWID, 0)
+                    con.execute("DELETE FROM meta WHERE k=?", (MISSED_PIECE,))
+                if done < len(part):
+                    m, j, _, _ = part[done]
+                    key = [m["uuid"], j]
+                    last = json.loads(meta_get(con, MISSED_RETRY) or "{}")
+                    attempts = last["attempts"] + 1 if last.get("key") == key else 1
+                    if attempts >= MISSED_RETRY_LIMIT:
+                        changelog(con, "주간 검토 응답 누락", m["uuid"], {"piece": j + 1, "attempts": attempts})
+                        st["응답 누락 건너뜀"] = st.get("응답 누락 건너뜀", 0) + 1
+                        con.execute("DELETE FROM meta WHERE k=?", (MISSED_RETRY,))
+                        advanced += 1
+                    else:
+                        meta_set(con, MISSED_RETRY, json.dumps({"key": key, "attempts": attempts}))
+                else:
+                    con.execute("DELETE FROM meta WHERE k=?", (MISSED_RETRY,))
             for x in res:
                 if not x.get("missed"):
                     continue
-                mm = re.match(r"o(\d+)", x.get("msg", ""))
+                mm = re.fullmatch(r"o(\d+)", x.get("msg", ""))
                 if not mm or not (1 <= int(mm.group(1)) <= done):
                     continue
                 m, j, nparts, txt = part[int(mm.group(1)) - 1]
@@ -326,19 +355,19 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
                 if stt == "기록":
                     st["missed"] += 1
                     changelog(con, "주간 검토 놓친 행", m["uuid"], {"kind": kind, "title": props["제목"]})
-            if use_cursor and done:
-                m, j, nparts, _ = part[done - 1]
+            if use_cursor and advanced:
+                m, j, nparts, _ = part[advanced - 1]
                 if j + 1 >= nparts:  # 메시지를 끝 조각까지 봤다 — 커서 전진, 조각 위치 지움
-                    _set_cursor(con, m)  # (ts, uuid) — 결과 저장과 같은 tx, 저장이 실패하면 지점도 안 간다
+                    _set_cursor(con, m)  # 결과 저장과 같은 tx, 저장이 실패하면 지점도 안 간다
                     con.execute("DELETE FROM meta WHERE k=?", (MISSED_PIECE,))
                 else:  # 긴 메시지 중간까지 — 커서는 앞 메시지에 두고 조각 위치만
-                    prev = next((p_[0] for p_ in reversed(part[:done]) if p_[0]["uuid"] != m["uuid"] and p_[1] + 1 >= p_[2]), None)
+                    prev = next((p_[0] for p_ in reversed(part[:advanced]) if p_[0]["uuid"] != m["uuid"] and p_[1] + 1 >= p_[2]), None)
                     if prev:
                         _set_cursor(con, prev)
                     meta_set(con, MISSED_PIECE, json.dumps({"uuid": m["uuid"], "next": j + 1}))
-        if done < len(part):
+        if advanced < len(part) and advanced == done:
             break  # 결과가 빠진 입력 — 거기서 멈추고 다음 회차에 그 입력부터(조용히 넘기지 않는다)
-        i += len(part)
+        i += advanced
     if use_cursor:
         st["backlog_after"] = missed_backlog(con)[0]
     return st

@@ -239,7 +239,8 @@ class T(unittest.TestCase):
 
     def test_resolve_target(self):
         with tempfile.NamedTemporaryFile(suffix=".md") as f:
-            self.assertEqual(resolve_target(f.name, []), (f.name, True))
+            self.assertEqual(resolve_target(f.name, [f.name]), (f.name, True))
+            self.assertFalse(resolve_target(f.name, [])[1])
         r, ok = resolve_target("/nonexistent/악기_결정.md", [])
         self.assertFalse(ok)
         self.assertTrue(r.startswith("새 파일 필요(확인)"))
