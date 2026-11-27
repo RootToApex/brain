@@ -1,11 +1,15 @@
 import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
+import contextlib
 import datetime
+import io
 import json
 import os
 import re
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -51,25 +55,6 @@ class T(unittest.TestCase):
             self.assertTrue(M.path_exists("~/Dev에서", home=td))
             self.assertFalse(M.path_exists("~/없는곳에서", home=td))
 
-    def test_handoff_rules(self):
-        cfg = dict(M.DEFAULTS)
-        today = datetime.date(2026, 10, 1)
-        old = datetime.datetime(2026, 8, 1).timestamp()
-        new = datetime.datetime(2026, 9, 30).timestamp()
-        big = "# t\n" + "가" * 6000 + "\n"  # > 15KB(UTF-8 3바이트)
-        self.assertIn("크기", M.analyze_handoff("/h.md", big, new, today, cfg)["reasons"][0])
-        oq = "# t\n## 열린 질문\n- 이거 정해야 함\n"
-        self.assertIsNotNone(M.analyze_handoff("/h.md", oq, old, today, cfg))   # 30일+열린 질문
-        self.assertIsNone(M.analyze_handoff("/h.md", oq, new, today, cfg))      # 최근 수정
-        empty = "# t\n## 열린 질문\n없음\n"
-        self.assertIsNone(M.analyze_handoff("/h.md", empty, old, today, cfg))
-        r = M.analyze_handoff("/h.md", "# t\n\n> 갱신 09-10\n", new, today, cfg)
-        self.assertIn("갱신", r["reasons"][0])
-        self.assertIsNone(M.analyze_handoff("/h.md", "# t\n\n> 갱신 09-25\n", new, today, cfg))
-        self.assertFalse(M.is_handoff_target("/x/HANDOFF/ACME_결정.md"))
-        self.assertFalse(M.is_handoff_target("/x/HANDOFF/ACME_조사_0926.md"))
-        self.assertTrue(M.is_handoff_target("/x/HANDOFF/ACME.md"))
-
     def test_call_cap(self):
         calls = []
         b = M.Budget(2, runner=lambda p: (calls.append(p) or "[]", 0.5))
@@ -99,7 +84,8 @@ class T(unittest.TestCase):
         arch = [{"name": "n", "keep": "/p/-Users-dev-A/memory/n.md",
                  "archive": [{"path": "/p/-Users-dev-Dead/memory/n.md", "mtime": "x"},
                              {"path": "/p/-Users-dev-Live/memory/n.md", "mtime": "x"}]}]
-        moves, kept = M.plan_archive(arch, {"-Users-dev-Live"})
+        with mock.patch.object(M, "_workspace_missing", side_effect=lambda p: p.endswith("-Dead")):
+            moves, kept = M.plan_archive(arch)
         self.assertEqual([m["path"] for m in moves], ["/p/-Users-dev-Dead/memory/n.md"])
         self.assertEqual(kept, 1)
         with tempfile.TemporaryDirectory() as td:
@@ -257,7 +243,7 @@ class T(unittest.TestCase):
             last = (datetime.datetime.now() - datetime.timedelta(days=days)).isoformat()
             with open(sp, "w") as fh:
                 json.dump({"done": {}, "seen": {"merge": [], "promote": []}, "last_run": last}, fh)
-            base = {"new_merge": 0, "new_promote": 0, "deferred": 0, "broken_active": 3, "handoff_over": 1,
+            base = {"new_merge": 0, "new_promote": 0, "deferred": 0, "broken_active": 3,
                     "seeded": False, "_seed": {}}
             base.update(counts)
             called = []
@@ -286,7 +272,6 @@ class T(unittest.TestCase):
                 json.dump({"records": []}, fh)
             with mock.patch.object(M, "DATA", td), mock.patch.object(M, "load_config", return_value=config), \
                     mock.patch.object(M, "load_memory_docs", return_value=[]), \
-                    mock.patch.object(M, "active_memory_dirs", return_value=set()), \
                     mock.patch.object(M, "claude_json") as model:
                 self.assertTrue(M.auto()[0])
                 second, why, _, result = M.auto()
@@ -310,8 +295,7 @@ class T(unittest.TestCase):
             with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as fh:
                 json.dump({"records": []}, fh)
             with mock.patch.object(M, "DATA", td), mock.patch.object(M, "load_config", return_value=config), \
-                    mock.patch.object(M, "load_memory_docs", return_value=[]), \
-                    mock.patch.object(M, "active_memory_dirs", return_value=set()):
+                    mock.patch.object(M, "load_memory_docs", return_value=[]):
                 M.save_state(previous)
                 M.run()
                 current = M.load_state()
@@ -319,24 +303,24 @@ class T(unittest.TestCase):
                 self.assertEqual(current["seen"], previous["seen"])
                 self.assertEqual(current["done"], previous["done"])
                 config["record"]["llm_extract"] = True
-                with mock.patch.object(M, "build_dupe_proposals", return_value=([], [{"key": "merge-a"}])), \
+                with mock.patch.object(M, "build_dupe_proposals", return_value=([], [{"key": "merge-a", "members": []}])), \
                         mock.patch.object(M, "_promote_keys", return_value=["promote-a"]):
                     counts = M.mechanical_check(M.mcfg(config), datetime.date.today(), current)
                 self.assertEqual((counts["new_merge"], counts["new_promote"], counts["deferred"]), (0, 0, 0))
 
-    def test_decisions_capped_at_five(self):
+    def test_decisions_respect_configured_cap(self):
         cfg = dict(M.DEFAULTS)
         P = {"archive_plan": {"moves": [1] * 5, "kept_active": 0, "index_lines": 0},
              "merges": [{"status": "written", "name": "n"}],
              "rules": [{"scope": "전역", "project": None, "rule_short": "전역 규칙이다."},
                        {"scope": "프로젝트", "project": "p", "rule_short": "프로젝트 규칙이다."}],
-             "rules_covered": [], "handoff": [{"path": "/a.md", "reasons": ["크기 16KB > 15KB"]}],
+             "rules_covered": [],
              "broken_refs": [{"paths": ["x"], "links": [], "handoff": True, "mtime": 0}]}
         st = {"sec": 1, "calls": 1, "max_calls": 8, "cost": 0.1, "deferred": ""}
-        out = M.render_report("2026-10-01", False, P, st, dict(cfg, max_decisions=4))
-        self.assertEqual(len([l for l in out.split("\n") if re.match(r"^\d+\. ", l)]), 4)
+        out = M.render_report("2026-10-01", False, P, st, dict(cfg, max_decisions=3))
+        self.assertEqual(len([l for l in out.split("\n") if re.match(r"^\d+\. ", l)]), 3)
         out5 = M.render_report("2026-10-01", False, P, st, cfg)
-        self.assertEqual(len([l for l in out5.split("\n") if re.match(r"^\d+\. ", l)]), 5)
+        self.assertEqual(len([l for l in out5.split("\n") if re.match(r"^\d+\. ", l)]), 4)
         self.assertIn("# 정리 리포트 2026-10-01", out5)
         self.assertTrue(out5.rstrip().split("\n")[-3].startswith("실행만 하면 되는 것"))
         self.assertEqual(out5.rstrip().split("\n")[-1], "다 보면 `brain notify --ack`")  # 보관 스크립트는 결정이 아님
@@ -399,7 +383,7 @@ class DailyIndex(unittest.TestCase):
         with open(sp, "w") as f:
             json.dump({"last_run": datetime.datetime.now().isoformat()}, f)
         counts = {"new_merge": 0, "new_promote": 0, "deferred": 0,
-                  "broken_active": 0, "handoff_over": 0}
+                  "broken_active": 0}
         return M.auto(self.cfg, check_fn=check or (lambda *a: counts),
                       run_fn=run or mock.Mock(), state_path=sp)
 
@@ -469,6 +453,313 @@ class DailyIndex(unittest.TestCase):
             with mock.patch.object(M, "auto", return_value=(False, "관문 닫힘", {}, None)), \
                     mock.patch("builtins.print"):
                 self.assertEqual(M.main(["--auto"]), 1)
+
+
+class MaintainRegressions(unittest.TestCase):
+    today = datetime.date(2026, 10, 1)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=tests.TEST_ROOT)
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.cfg = dict(M.DEFAULTS, global_claude_md=str(self.root / "CLAUDE.md"),
+                        global_skills_glob=str(self.root / "skills/*/SKILL.md"),
+                        themes_file=str(self.root / "themes.json"),
+                        handoff_glob=str(self.root / "Developer/*/HANDOFF/*.md"))
+        self.source_cfg = {"dupe_jaccard": 0.5, "rules_dir": "", "record": {"llm_extract": False},
+                           "maintain": self.cfg}
+        self.stats = dict(sec=1, calls=0, max_calls=8, cost=0, errors=[])
+        self.proposals = dict(archive_plan=dict(moves=[], kept_active=0, index_lines=0), archive=[],
+                              merges=[], rules=[], rules_covered=[], handoff=[], promote_stats={}, broken_refs=[])
+        self.patch(M, "DATA", str(self.root))
+        self.patch(M, "load_config", return_value=self.source_cfg)
+        self.patch(M, "ensure_index")
+        self.patch(M.time, "time", return_value=1790812800)
+        self.patch(M.os.path, "expanduser", side_effect=lambda p: str(self.root) + p[1:] if p.startswith("~") else p)
+
+    def patch(self, obj, name, *args, **kwargs):
+        patcher = mock.patch.object(obj, name, *args, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def index(self, *paths):
+        from brain import dupes
+        self.patch(dupes, "DATA", str(self.root))
+        self.write("index.json", json.dumps({"records": [
+            dict(path=str(p), axis="memory:d", description="", type="feedback") for p in paths
+        ]}))
+
+    def merge(self, text):
+        path = str(self.write("note.md", text))
+        proposal = dict(key="merge", name="note", members=[{"path": path}], merged=None, status="pending")
+        return proposal, {path: dict(path=path, mtime=1)}
+
+    def test_claude_disables_hooks_sessions_and_tools(self):
+        from brain import llm
+        from brain.record import claude, usage
+        self.patch(claude, "CWD", str(self.root))
+        tempdir = self.patch(tempfile, "mkdtemp", return_value=str(self.root / "temporary"))
+        self.patch(usage, "guard_call")
+        self.patch(usage, "record_call")
+        result = SimpleNamespace(returncode=0, stderr="", stdout='{"type":"result","result":"ok"}')
+        execute = self.patch(llm.subprocess, "run", return_value=result)
+        self.assertEqual(llm.call_claude("test", c={"llm_extract": True}), ("ok", 0.0))
+        cmd = execute.call_args.args[0]
+        for flag, arg in (("--settings", claude.NO_HOOKS), ("--tools", ""), ("--disallowedTools", "mcp__*")):
+            self.assertIn(flag, cmd)
+            self.assertEqual(cmd[cmd.index(flag) + 1], arg)
+        self.assertIn("--no-session-persistence", cmd)
+        self.assertEqual(execute.call_args.kwargs["cwd"], str(self.root))
+        tempdir.assert_not_called()
+
+    def test_disabled_blocks_every_shared_call_kind_before_budget(self):
+        from brain import llm
+        from brain.record import usage
+        guard = self.patch(usage, "guard_call", side_effect=llm.BudgetBlocked("unexpected budget check"))
+        execute = self.patch(llm.subprocess, "run")
+        for kind in ("brain", "maintain", "eval", "promote", "arbitrary", None):
+            with self.subTest(kind=kind), self.assertRaisesRegex(llm.BudgetBlocked, "llm_extract=true"):
+                llm.call_claude("test", kind=kind, c={"llm_extract": False})
+        guard.assert_not_called()
+        execute.assert_not_called()
+
+    def test_manual_model_commands_explain_disabled_setting(self):
+        from brain import __main__ as cli, audit, evalset, llm, promote, record
+        from brain.record import usage
+        self.patch(record, "cfg", return_value={"llm_extract": False})
+        self.patch(usage, "guard_call", side_effect=AssertionError("unexpected budget check"))
+        self.patch(llm.subprocess, "run", side_effect=AssertionError("unexpected model call"))
+        self.patch(audit, "load_config", return_value=self.source_cfg)
+        self.patch(cli, "load_config", return_value=self.source_cfg)
+        groups = self.patch(promote, "groups_for_promote", return_value=[])
+        chunks = self.patch(evalset, "load_chunks", return_value=[])
+        self.patch(evalset, "PATH", str(self.root / "eval.json"))
+        self.patch(evalset, "load_config", return_value=self.source_cfg)
+        self.index()
+        for main, args in ((cli.main, ["promote"]), (cli.main, ["eval", "--regen"]),
+                           (cli.main, ["eval"]), (cli.main, ["audit", "--transcript", "unused.jsonl"]),
+                           (M.main, [])):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                try:
+                    main(args)
+                except SystemExit:
+                    pass
+                self.assertIn("record.llm_extract=true", err.getvalue() + out.getvalue())
+        groups.assert_not_called()
+        chunks.assert_not_called()
+
+    def test_legacy_handoff_absent_from_owner_decisions(self):
+        self.proposals["handoff"] = [{"path": "/x/HANDOFF/old.md", "reasons": ["크기 초과"]}]
+        report = M.render_report(str(self.today), False, self.proposals, self.stats, self.cfg)
+        self.assertNotIn("낡은 인계", report)
+        self.assertIn("옛 인계 문서는 읽기 전용이라 점검하지 않는다", report)
+
+    def test_dry_run_preserves_official_report_and_state(self):
+        from brain import notify
+        self.index()
+        _, _, formal = M.run(today=self.today)
+        files = [Path(formal) / name for name in ("report.md", "proposals.json", "details.md")]
+        files.append(self.root / "maintain/state.json")
+        before = [p.read_bytes() for p in files]
+        _, _, practice = M.run(dry_run=True, today=self.today)
+        self.assertNotEqual(practice, formal)
+        self.assertEqual([p.read_bytes() for p in files], before)
+        self.assertIn(" (dry-run)", (Path(practice) / "report.md").read_text(encoding="utf-8"))
+        self.assertEqual(notify.latest_report(str(self.root / "maintain"))[1], str(files[0]))
+
+    def test_mechanical_counts_exclude_ended_project_with_recent_session(self):
+        self.index()
+        self.patch(M, "recent_session", return_value=True)
+        self.patch(M, "promote_groups", return_value=[
+            dict(score=3, docs=[dict(dir="Developer-projects-testdemo", path="/note.md")])
+        ])
+        counts = M.mechanical_check(self.cfg, self.today, {"seen": {"merge": [], "promote": []}})
+        self.assertEqual((counts["new_promote"], counts["deferred"]), (0, 0))
+
+    def test_oversized_merge_is_manual_and_excluded_from_auto(self):
+        self.index()
+        merge, docs = self.merge("한" * 11)
+        self.cfg["merge_max_chars"] = 10
+        self.patch(M, "build_dupe_proposals", return_value=([], [merge]))
+        budget = M.Budget(1, runner=mock.Mock(side_effect=AssertionError("unexpected model call")))
+        deferred, _ = M.run_merges([merge], budget, self.cfg, set(), docs)
+        self.assertEqual((merge["status"], deferred, budget.calls), ("too-large", [], 0))
+        counts = M.mechanical_check(self.cfg, self.today, {"seen": {"merge": [], "promote": []}})
+        self.assertEqual((counts["new_merge"], counts["deferred"]), (0, 0))
+        self.write("note.md", "한" * 10)
+        counts = M.mechanical_check(self.cfg, self.today, {"seen": {"merge": [], "promote": []}})
+        self.assertEqual((counts["new_merge"], counts["deferred"]), (1, 1))
+
+    def test_missing_indexed_memory_is_counted_and_skipped(self):
+        from brain import promote, record
+        existing = self.write("existing.md", "# 메모")
+        self.index(existing, self.root / "gone.md")
+        counts = M.mechanical_check(self.cfg, self.today, {})
+        self.assertEqual(counts["memory_skipped"], 1)
+        _, stats, out = M.run(today=self.today)
+        self.assertEqual(stats["memory_skipped"], 1)
+        self.assertIn("건너뛴 메모 파일 1개", (Path(out) / "report.md").read_text(encoding="utf-8"))
+        self.patch(record, "cfg", return_value={"llm_extract": True})
+        self.patch(promote, "DATA", str(self.root))
+        self.patch(promote, "groups_for_promote", return_value=[[
+            {"name": "메모", "dir": "d", "path": str(self.root / "gone.md")}
+        ]])
+        model = self.patch(promote, "run_claude", side_effect=AssertionError("unexpected model call"))
+        promote.run()
+        self.assertIn("건너뜀", (self.root / "rules-proposal.md").read_text(encoding="utf-8"))
+        model.assert_not_called()
+
+    def test_archive_requires_evidence_of_missing_workspace(self):
+        paths = ["Desktop/live", "Developer/a/b/c/d", "Developer/.hidden", "Developer/gone", "unknown",
+                 "Developer/ambiguous-name"]
+        for path in paths[:3]:
+            (self.root / path).mkdir(parents=True)
+        archive = {"name": "note", "keep": str(self.root / "keep.md"), "archive": []}
+        for relative in paths:
+            cwd = str(self.root / relative)
+            session = Path(".claude/projects") / M._enc(cwd)
+            if relative != "unknown":
+                self.write(session / "session.jsonl", json.dumps({"cwd": cwd}) + "\n")
+            note = self.write(session / "memory/note.md", "복사본")
+            archive["archive"].append({"path": str(note)})
+        alias = self.root / "Developer/ambiguous/name"
+        alias.mkdir(parents=True)
+        session = Path(".claude/projects") / M._enc(str(alias))
+        self.write(session / "other.jsonl", json.dumps({"cwd": str(alias)}) + "\n")
+        self.index()
+        self.patch(M, "build_dupe_proposals", return_value=([archive], []))
+        proposals, _, _ = M.run(today=self.today)
+        self.assertEqual([m["path"] for m in proposals["archive_plan"]["moves"]],
+                         [archive["archive"][3]["path"]])
+        self.assertEqual(proposals["archive_plan"]["kept_active"], 5)
+
+    def test_merge_finds_batch_json_after_explanatory_array(self):
+        merge, docs = self.merge("본문")
+        text = '설명 [1] 참고. [{"id":"m1","merged":"합친 문안"}]'
+        budget = M.Budget(1, runner=lambda p: (text, 0))
+        M.run_merges([merge], budget, self.cfg, set(), docs)
+        self.assertEqual((merge["status"], merge["merged"]), ("written", "합친 문안"))
+
+    def test_batch_without_expected_json_reports_error(self):
+        merge, docs = self.merge("본문")
+        budget = M.Budget(1, runner=lambda p: ('설명 [1]과 [{"other": "m1"}]만 있다', 0))
+        deferred, rejected = M.run_merges([merge], budget, self.cfg, set(), docs)
+        self.assertEqual((deferred, rejected), ([merge], 0))
+        self.assertTrue(budget.errors)
+
+    def test_report_trims_project_rules_before_global_rules(self):
+        for scope, word in (("전역", "global"), ("프로젝트", "project")):
+            for n in range(3):
+                self.proposals["rules"].append(dict(scope=scope, project="p", rule_short=word + str(n) + " " + "x" * 90 + "."))
+        self.cfg["report_max_bytes"] = 900
+        report = M.render_report(str(self.today), False, self.proposals, self.stats, self.cfg)
+        self.assertLessEqual(len(report.encode()), 900)
+        self.assertIn("global0", report)
+        self.assertNotIn("project2", report)
+
+    def test_broken_refs_skip_legacy_handoff_sources(self):
+        top = self.write("Developer/HANDOFF/top.md", "[[missing]]")
+        self.write("Developer/axis/HANDOFF/nested.md", "[[missing]]")
+        reference = self.write("reference.md", "[[top]] [[nested]]")
+        self.index(reference, top)
+        self.assertEqual(M.broken_ref_proposals(self.cfg), [])
+
+    def test_run_and_auto_share_exclusive_lock(self):
+        self.index()
+        original = M.build_dupe_proposals
+        unexpected = mock.Mock()
+
+        def build(*args):
+            self.assertFalse(M.auto(check_fn=lambda *a: {}, run_fn=unexpected)[0])
+            return original(*args)
+        with mock.patch.object(M, "build_dupe_proposals", side_effect=build):
+            M.run(today=self.today)
+        unexpected.assert_not_called()
+        self.assertFalse((self.root / "maintain/last_check.json").exists())
+        self.assertFalse(M.auto()[0])
+
+    def test_state_and_ack_survive_failed_atomic_replace(self):
+        from brain import notify
+        base = self.root / "maintain"
+        self.write("maintain/state.json", '{"done":{"old":"2026-10-01"}}')
+        self.write("maintain/acked.json", '{"old":"old-digest"}')
+        self.write("maintain/2026-10-01/report.md", "# 정리 리포트\n\n## 이번 주 결정\n1. a\n")
+        with mock.patch.object(os, "replace", side_effect=OSError("failed replacement")):
+            with self.assertRaises(OSError):
+                M.save_state({"done": {}})
+            with self.assertRaises(OSError):
+                notify.ack(str(base))
+        self.assertEqual(M.load_state()["done"], {"old": "2026-10-01"})
+        self.assertEqual(json.loads((base / "acked.json").read_text()), {"old": "old-digest"})
+
+    def test_run_preserves_prior_report_artifacts(self):
+        self.index()
+        old = self.write("maintain/2026-01-01/report.md", "이전 정리 기록")
+        audit = self.write("audit-2026-01-01.json", "{}")
+        M.run(today=self.today)
+        self.assertEqual(old.read_text(), "이전 정리 기록")
+        self.assertEqual(audit.read_text(), "{}")
+
+    def test_missing_merge_answer_is_not_truncation(self):
+        merge, docs = self.merge("본문")
+        other = dict(merge, key="other")
+        budget = M.Budget(1, runner=lambda p: ('[{"id":"m2","merged":"완성 문안"}]', 0))
+        deferred, rejected = M.run_merges([merge, other], budget, self.cfg, set(), docs)
+        self.assertEqual((deferred, rejected), ([merge], 0))
+
+    def test_details_use_configured_limits(self):
+        self.cfg.update(active_days=7, rules_per_week=2)
+        self.proposals["broken_refs"] = [{"file": "note.md", "paths": ["missing"], "links": [],
+                                           "mtime": M.time.time() - 8 * 86400}]
+        self.proposals["promote_stats"]["closed"] = [dict(project="p", name="n", score=2, paths=["note.md"])]
+        details = M.render_details(str(self.today), False, self.proposals, self.stats, self.cfg)
+        self.assertIn("주당 최대 2", details)
+        self.assertIn("최근 7일", details)
+        self.assertIn("현역 문서 0개", details)
+
+    def test_archive_index_matches_complete_file_name(self):
+        target = self.write("memory/a.md", "메모")
+        self.write("memory/MEMORY.md", "- [긴 이름](data.md)\n- [메모](a.md)\n- [[a.md|메모]]\n")
+        self.assertEqual(M._memory_index_lines(str(target)), ["- [메모](a.md)", "- [[a.md|메모]]"])
+
+    def test_undo_script_succeeds_when_destination_is_absent(self):
+        from subprocess import run
+        note = self.write("memory/a.md", "메모")
+        # 스크립트 본문의 이동 명령은 실행되지 않는다. 예정 보관 경로가 없다.
+        M.write_archive_scripts([{"path": str(note)}], str(self.root), str(self.today))
+        self.assertEqual(run(["/bin/sh", str(self.root / "undo-archive.sh")], capture_output=True).returncode, 0)
+        self.assertEqual(note.read_text(), "메모")
+
+    def test_unset_rules_dir_never_globs_root(self):
+        glob = self.patch(M.glob, "glob", return_value=[])
+        M.RuleIndex(self.cfg)
+        self.assertNotIn(mock.call("/*.md"), glob.call_args_list)
+
+    def test_auto_failed_run_records_ran_false(self):
+        self.index()
+        run = mock.Mock(side_effect=RuntimeError("run failed"))
+        with self.assertRaisesRegex(RuntimeError, "run failed"):
+            M.auto(self.cfg, run_fn=run)
+        info = json.loads((self.root / "maintain/last_check.json").read_text())
+        self.assertFalse(info["ran"])
+        self.assertIn("run failed", info["error"])
+
+    def test_audit_latest_without_transcript_has_specific_error(self):
+        from brain import __main__ as cli, audit, record
+        self.source_cfg["record"]["llm_extract"] = True
+        self.patch(cli, "load_config", return_value=self.source_cfg)
+        self.patch(record, "cfg", return_value={"llm_extract": True})
+        self.patch(audit, "latest_transcript", return_value=None)
+        with contextlib.redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit):
+            cli.main(["audit", "--latest"])
+        self.assertIn("최근 트랜스크립트를 찾지 못했습니다", output.getvalue())
 
 
 if __name__ == "__main__":

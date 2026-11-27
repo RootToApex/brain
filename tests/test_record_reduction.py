@@ -221,12 +221,9 @@ class TExtractionSetting(Base):
         runner = mock.Mock(side_effect=AssertionError("모델 호출"))
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(maintain, "load_config", return_value={"record": {"llm_extract": False}, "dupe_jaccard": 0.5}))
-            for name in ("ensure_index", "save_state"):
-                stack.enter_context(mock.patch.object(maintain, name))
-            stack.enter_context(mock.patch.object(maintain, "load_state", return_value={"done": {}}))
-            for name in ("load_memory_docs", "active_memory_dirs", "broken_ref_proposals"):
+            stack.enter_context(mock.patch.object(maintain, "ensure_index"))
+            for name in ("load_memory_docs", "broken_ref_proposals"):
                 stack.enter_context(mock.patch.object(maintain, name, return_value=[]))
-            stack.enter_context(mock.patch.object(maintain, "handoff_proposals", return_value=([], 0)))
             stack.enter_context(mock.patch.object(maintain, "write_archive_scripts", return_value=0))
             promote = stack.enter_context(mock.patch.object(maintain, "run_promote"))
             merges = stack.enter_context(mock.patch.object(maintain, "run_merges"))

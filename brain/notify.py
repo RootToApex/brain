@@ -78,12 +78,18 @@ def message(base=None):
 
 def ack(base=None):
     """최근 정식 리포트를 '확인함'으로 기록. 기록한 날짜 또는 None."""
+    from .maintain import _exclusive_lock, _save_json
+
     base = base or _dir()
-    r = _latest_report(base)
-    if not r:
+    if not os.path.isdir(base):
         return None
-    a = _acked(base)
-    a[r[0]] = r[4]
-    with open(os.path.join(base, "acked.json"), "w", encoding="utf-8") as f:
-        json.dump(a, f, ensure_ascii=False, indent=1)
-    return r[0]
+    with _exclusive_lock(os.path.join(base, ".ack.lock")) as locked:
+        if not locked:
+            return None
+        r = _latest_report(base)
+        if not r:
+            return None
+        a = _acked(base)
+        a[r[0]] = r[4]
+        _save_json(os.path.join(base, "acked.json"), a)
+        return r[0]

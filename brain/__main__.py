@@ -170,15 +170,23 @@ def main(argv=None):
             print("기록 %(chunks)d행 · 임베딩 신규 %(new)d · 재사용 %(reused)d · %(dim)d차원 · %(sec).1fs" % r)
     elif args.cmd == "eval":
         from .evalset import evaluate
-        t, n = evaluate(args.regen)
+        from .llm import BudgetBlocked
+        try:
+            t, n = evaluate(args.regen)
+        except BudgetBlocked as e:
+            ap.error(str(e))
         print("질문 %d개\n%s" % (n, t))
     elif args.cmd == "dupes":
         from .dupes import run
         gs = run()
         print("묶음 %d개 → data/dupes.md" % len(gs))
     elif args.cmd == "promote":
+        from .llm import BudgetBlocked
         from .promote import run
-        n = run(args.min_dirs, args.limit)
+        try:
+            n = run(args.min_dirs, args.limit)
+        except BudgetBlocked as e:
+            ap.error(str(e))
         print("대상 묶음 %d개 → data/rules-proposal.md" % n)
     elif args.cmd == "notify":
         from . import notify
@@ -191,9 +199,15 @@ def main(argv=None):
                 print(m)
     elif args.cmd == "audit":
         from .audit import latest_transcript, run
+        from .llm import LLM_DISABLED
+        if not (args.transcript or args.latest):
+            ap.error("--transcript 또는 --latest 필요")
+        if not load_config().get("record", {}).get("llm_extract", False):
+            print(LLM_DISABLED, file=sys.stderr)
+            return 0
         t = args.transcript or (latest_transcript() if args.latest else None)
         if not t:
-            ap.error("--transcript 또는 --latest 필요")
+            ap.error("최근 트랜스크립트를 찾지 못했습니다. --transcript로 직접 지정하세요.")
         return run(t, args.since, args.max_items)
     return 0
 

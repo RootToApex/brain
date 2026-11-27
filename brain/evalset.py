@@ -5,7 +5,7 @@ import random
 
 from . import DATA, load_config, short
 from .embed import content_key, query_vector
-from .llm import extract_json, run_claude
+from .llm import extract_json, require_llm_enabled, run_claude
 from .search import load_chunks, search
 
 PATH = os.path.join(DATA, "eval_queries.json")
@@ -36,6 +36,7 @@ def pick_files(chunks, n=30, seed=42):
 
 
 def generate(n=30, seed=42, chunks=None):
+    require_llm_enabled()
     chunks = chunks or load_chunks()
     picked = pick_files(chunks, n, seed)
     items = []
@@ -65,8 +66,8 @@ def load_or_generate(regen=False):
 
 
 def evaluate(regen=False, k=5, log=print):
-    cfg, chunks = load_config(), load_chunks()
     qs = load_or_generate(regen)
+    cfg, chunks = load_config(), load_chunks()
     configs = [("bm25", "bm25", None), ("vec", "vec", None)] + \
               [("hybrid " + n, "hybrid", w) for n, w in WEIGHTS]
     rows = []

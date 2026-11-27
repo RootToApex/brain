@@ -212,6 +212,9 @@ class TQuote(Base):
 class TGate(Base):
     def setUp(self):
         super().setUp()
+        cwd = mock.patch.object(claude, "CWD", os.path.join(self.tmp, "claude-cwd"))
+        cwd.start()
+        self.addCleanup(cwd.stop)
         self.c["budget"] = {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "probe_stale": True}
 
     def _ok(self, text="답", cost=0.001):

@@ -6,7 +6,7 @@ from . import DATA, load_config, short
 from .text import jaccard, parse_frontmatter, trigrams
 
 
-def load_memory_docs():
+def load_memory_docs(on_skip=None):
     from .indexer import document_generation
     with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
@@ -14,8 +14,13 @@ def load_memory_docs():
     for r in recs:
         if not r["axis"].startswith("memory:") or os.path.basename(r["path"]) == "MEMORY.md":
             continue
-        with open(r["path"], encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        try:
+            with open(r["path"], encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            if on_skip is not None:
+                on_skip(r["path"])
+            continue
         fm, start = parse_frontmatter(text)
         body = "\n".join(text.split("\n")[start:])
         docs.append({"path": r["path"], "axis": r["axis"], "dir": r["axis"][7:],

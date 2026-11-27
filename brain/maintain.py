@@ -1,10 +1,11 @@
-"""주 1회 정리 담당: 중복 메모·규칙 승격·낡은 인계·깨진 참조 → data/maintain/<날짜>/{report.md,proposals.json}
+"""주 1회 정리 담당: 중복 메모·규칙 승격·깨진 참조 → data/maintain/<날짜>/{report.md,proposals.json}
 
 원본 문서·메모리·~/.claude 는 읽기만 한다. 쓰는 곳은 data/ 아래뿐.
 실행: python3 -m brain.maintain [--dry-run] [--max-calls N]
 """
 import argparse
 import datetime
+import fcntl
 import glob
 import hashlib
 import json
@@ -15,10 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 
 from . import DATA, expand, load_config, short
 from .dupes import find_groups, load_memory_docs
-from .llm import extract_json
+from .llm import LLM_DISABLED, extract_json
 from .text import jaccard
 
 DEFAULTS = {
@@ -28,7 +30,7 @@ DEFAULTS = {
     "rules_per_week": 5,          # 주당 승격 제안 최대
     "merges_per_week": 5,         # 주당 합침 문안 최대
     "merge_batch": 3,
-    "merge_max_chars": 12000,     # 묶음 전문이 이보다 길면 다음 주로
+    "merge_max_chars": 12000,     # 묶음 전문이 이보다 길면 수동 검토
     "passages": 3,                # 묶음마다 brain 검색으로 붙일 규칙 문서 청크 수
     "active_days": 30,            # 이 안에 수정된 문서는 '현역'
     "report_max_bytes": 3072,
@@ -42,9 +44,6 @@ DEFAULTS = {
     "global_keys": ["", "~", "developer", "docs", "notes", "project", "projects", "archive"],
     "sessions_base": "~/.claude/projects",
     "copy_body_jaccard": 0.9,     # 본문 trigram Jaccard 이 이상이면 단순 복사본
-    "handoff_max_bytes": 15360,
-    "handoff_stale_days": 30,
-    "handoff_updated_days": 14,
     "index_max_age_hours": 24,
     "timeout_sec": 400,
     "global_skills_glob": "~/.claude/skills/*/SKILL.md",
@@ -162,107 +161,6 @@ def build_dupe_proposals(docs, cfg):
     return archive, merges
 
 
-# ───────────────────────── 3. 낡은 인계 ─────────────────────────
-_OPEN_H = re.compile(r"(열린\s*질문|오너가\s*정할\s*것)")
-_EMPTY_LINE = re.compile(r"^[\s>\-*•(（]*(없음|해당\s*없음|none|n/?a)?[\s)）.]*$", re.I)
-_DATE1 = re.compile(r"갱신\s*[:·]?\s*(?:(\d{4})-)?(\d{1,2})[-./](\d{1,2})")
-_DATE2 = re.compile(r"(?:(\d{4})-)?(\d{1,2})-(\d{1,2})\s*갱신")
-_DATE3 = re.compile(r"지금\s*진행\s*중\s*\((?:(\d{4})-)?(\d{1,2})-(\d{1,2})")
-_SKIP_SUFFIX = ("_결정.md", "_운영법.md")
-_SURVEY = re.compile(r"_\d{4}\.md$")
-
-
-def is_handoff_target(path):
-    b = os.path.basename(path)
-    return not (b.endswith(_SKIP_SUFFIX) or _SURVEY.search(b) or b.startswith("_"))
-
-
-def _sections(lines):
-    """[(heading, start_idx, end_idx_exclusive)]"""
-    hs = [(i, ln) for i, ln in enumerate(lines) if re.match(r"^#{1,3}\s", ln)]
-    out = []
-    for k, (i, ln) in enumerate(hs):
-        j = hs[k + 1][0] if k + 1 < len(hs) else len(lines)
-        out.append((ln.lstrip("# ").strip(), i, j))
-    return out
-
-
-def open_question_lines(lines):
-    n = 0
-    for h, s, e in _sections(lines):
-        if _OPEN_H.search(h):
-            n += sum(1 for ln in lines[s + 1:e] if ln.strip() and not _EMPTY_LINE.match(ln))
-    return n
-
-
-def last_updated_date(lines, today):
-    """머리말 15줄의 '갱신 MM-DD'·'MM-DD 갱신'·'지금 진행 중 (날짜)' 중 가장 최근. 없으면 None."""
-    best = None
-    for ln in lines[:15] + [l for l in lines if _DATE3.search(l)][:3]:
-        for rx in (_DATE1, _DATE2, _DATE3):
-            for m in rx.finditer(ln):
-                y, mo, d = m.groups()
-                try:
-                    yy = int(y) if y else today.year
-                    dt = datetime.date(yy, int(mo), int(d))
-                    if not y and dt > today:
-                        dt = datetime.date(yy - 1, int(mo), int(d))
-                except ValueError:
-                    continue
-                if best is None or dt > best:
-                    best = dt
-    return best
-
-
-def analyze_handoff(path, text, mtime, today, cfg):
-    """낡은 인계 판정. 사유가 없으면 None. (순수 함수 — 테스트용)"""
-    lines = text.split("\n")
-    size = len(text.encode("utf-8"))
-    reasons = []
-    if size > cfg["handoff_max_bytes"]:
-        reasons.append("크기 %.1fKB > %.0fKB" % (size / 1024, cfg["handoff_max_bytes"] / 1024))
-    age = (today - datetime.date.fromtimestamp(mtime)).days
-    oq = open_question_lines(lines)
-    if age >= cfg["handoff_stale_days"] and oq > 0:
-        reasons.append("%d일 미수정인데 열린 질문/오너가 정할 것 %d줄 남음" % (age, oq))
-    upd = last_updated_date(lines, today)
-    if upd is not None and (today - upd).days > cfg["handoff_updated_days"]:
-        reasons.append("'갱신' 날짜 %s (%d일 전)" % (upd.isoformat(), (today - upd).days))
-    if not reasons:
-        return None
-    secs = sorted(((len("\n".join(lines[s:e]).encode("utf-8")), h) for h, s, e in _sections(lines)),
-                  reverse=True)[:3]
-    todo = []
-    if size > cfg["handoff_max_bytes"]:
-        todo.append("큰 섹션 %s 중 끝났다는 근거가 있는 항목을 `blog/자료/` 등 자료 폴더로 옮기거나 요약해 15KB 이하로 새로 쓴다"
-                    % ", ".join("「%s」(%.1fKB)" % (h[:24], b / 1024) for b, h in secs))
-    if oq > 0 and age >= cfg["handoff_stale_days"]:
-        todo.append("열린 질문은 답이 난 것을 결정 대장으로 옮기고 남은 것만 ④칸에 둔다")
-    if upd is not None and (today - upd).days > cfg["handoff_updated_days"]:
-        todo.append("이전 항목을 끝남(근거)/계속/바뀜 으로 판정한 뒤 갱신일을 새로 적는다")
-    return {"path": path, "bytes": size, "age_days": age, "updated": upd.isoformat() if upd else None,
-            "reasons": reasons, "suggestion": " / ".join(todo)}
-
-
-def handoff_proposals(cfg, today=None):
-    today = today or datetime.date.today()
-    out, skipped = [], 0
-    for p in sorted(glob.glob(expand(cfg["handoff_glob"]))):
-        if not is_handoff_target(p):
-            skipped += 1
-            continue
-        try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            mt = os.stat(p).st_mtime
-        except OSError:
-            continue
-        r = analyze_handoff(p, text, mt, today, cfg)
-        if r:
-            out.append(r)
-    return out, skipped
-
-
 # ───────────────────────── 4. 깨진 참조 ─────────────────────────
 _PATH = re.compile(r"(?<![\w/.])(?:~|/Users/dev)/[^\s`'\"<>()\[\]{}|,;*?$\\]+")
 _LINK = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
@@ -316,13 +214,19 @@ def broken_refs(text, known_names, home=None):
 
 
 def broken_ref_proposals(cfg):
+    """메모의 참조를 점검한다. 읽기 전용 인계 문서는 링크의 대상 이름만 제공한다."""
     from .indexer import document_generation
     with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
     mem = [r["path"] for r in recs if r["axis"].startswith("memory:")]
-    files = sorted(set(mem) | set(glob.glob(expand(cfg["handoff_glob"]))))
+    files = sorted({p for p in mem if "HANDOFF" not in p.split(os.sep)})
+    handoff_glob = expand(cfg["handoff_glob"])
+    handoff = glob.glob(handoff_glob)
+    nested = "*/HANDOFF/*.md"
+    if handoff_glob.endswith(nested):
+        handoff += glob.glob(handoff_glob[:-len(nested)] + "HANDOFF/*.md")
     known = set()
-    for p in files:
+    for p in files + handoff:
         b = os.path.basename(p)
         known.add(_lk(b))
         known.add(_lk(b[:-3] if b.endswith(".md") else b))
@@ -331,12 +235,12 @@ def broken_ref_proposals(cfg):
         try:
             with open(p, encoding="utf-8", errors="replace") as f:
                 t = f.read()
+                mtime = os.fstat(f.fileno()).st_mtime
         except OSError:
             continue
         bp, bl = broken_refs(t, known)
         if bp or bl:
-            out.append({"file": p, "paths": bp, "links": bl, "mtime": os.stat(p).st_mtime,
-                    "handoff": "/HANDOFF/" in p})
+            out.append({"file": p, "paths": bp, "links": bl, "mtime": mtime})
     return out
 
 
@@ -387,49 +291,67 @@ def _enc(p):
     return re.sub(r"[^A-Za-z0-9]", "-", p)
 
 
-def active_memory_dirs(home=None, depth=3):
-    """지금도 세션이 열릴 수 있는 폴더의 메모리 디렉터리 이름 집합(경로 → -로 인코딩)."""
-    home = home or os.path.expanduser("~")
-    skip = {"node_modules", ".git", "venv", ".venv", "__pycache__", "build", "dist"}
-    out = {_enc(home)}
-    base = os.path.join(home, "Developer")
-    for dp, dns, _ in os.walk(base):
-        rel = os.path.relpath(dp, base)
-        d = 0 if rel == "." else rel.count(os.sep) + 1
-        out.add(_enc(dp))
-        if d >= depth:
-            dns[:] = []
-        else:
-            dns[:] = [x for x in dns if x not in skip and not x.startswith(".")]
-    return out
+def _workspace_missing(namespace):
+    """세션 기록에서 네임스페이스에 해당하는 작업 경로 하나를 확인한 경우만 판정한다."""
+    name = os.path.basename(namespace)
+    paths = set()
+    try:
+        for filename in os.listdir(namespace):
+            if not filename.endswith(".jsonl"):
+                continue
+            with open(os.path.join(namespace, filename), encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    cwd = row.get("cwd") if isinstance(row, dict) else None
+                    if isinstance(cwd, str) and os.path.isabs(cwd) and _enc(cwd) == name:
+                        paths.add(cwd)
+                    if len(paths) > 1:
+                        return False
+    except OSError:
+        return False
+    if not paths:
+        return False
+    try:
+        os.lstat(next(iter(paths)))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
-def plan_archive(archive, active):
-    """복사본 중 '죽은 폴더'(경로가 더는 없는 옛 네임스페이스)에 있는 것만 보관 대상.
-    살아 있는 폴더의 복사본은 그 폴더 세션이 읽으므로 건드리지 않는다."""
+def plan_archive(archive):
+    """작업 경로가 사라졌음을 확인한 복사본만 보관 후보로 삼는다."""
     moves, kept_active = [], 0
+    missing = {}
     for a in archive:
         for x in a["archive"]:
-            memdir = os.path.dirname(x["path"])
-            if os.path.basename(os.path.dirname(memdir)) in active:
-                kept_active += 1
-            else:
+            namespace = os.path.dirname(os.path.dirname(x["path"]))
+            if namespace not in missing:
+                missing[namespace] = _workspace_missing(namespace)
+            if missing[namespace]:
                 moves.append({"path": x["path"], "keep": a["keep"], "name": a["name"]})
+            else:
+                kept_active += 1
     return moves, kept_active
 
 
 def _memory_index_lines(path):
     idx = os.path.join(os.path.dirname(path), "MEMORY.md")
-    base = os.path.basename(path)
+    name = re.compile(r"(?<![\w.-])" + re.escape(os.path.basename(path)) + r"(?![\w.-])")
     try:
         with open(idx, encoding="utf-8", errors="replace") as f:
-            return [ln.strip() for ln in f if base in ln]
+            return [ln.strip() for ln in f if name.search(ln)]
     except OSError:
         return []
 
 
 def write_archive_scripts(moves, out_dir, date):
     import shlex
+    from .indexer import atomic_write
     q = shlex.quote
     A = ["#!/bin/sh", "# 복사본 보관(%d개): 각 memory 폴더의 _보관/%s/ 로 mv. 되돌리기 = undo-archive.sh" % (len(moves), date),
          "set -e"]
@@ -444,10 +366,10 @@ def write_archive_scripts(moves, out_dir, date):
             todo.append("%s: %s" % (short(os.path.join(os.path.dirname(m["path"]), "MEMORY.md")), ln[:120]))
     A += ["echo '보관 %d개 완료. MEMORY.md 에서 아래 줄은 지우지 않았다 — 직접 정리(%d줄):'" % (len(moves), len(todo))]
     A += ["echo %s" % q(t) for t in todo]
+    U.append("exit 0")
     for name, lines in (("apply-archive.sh", A), ("undo-archive.sh", U)):
         p = os.path.join(out_dir, name)
-        with open(p, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
+        atomic_write(p, "\n".join(lines) + "\n")
         os.chmod(p, 0o755)
     return len(todo)
 
@@ -503,8 +425,10 @@ class RuleIndex:
         files = {"CLAUDE.md": expand(cfg["global_claude_md"])}
         for p in sorted(glob.glob(expand(cfg["global_skills_glob"]))):
             files["skill:" + os.path.basename(os.path.dirname(p))] = p
-        for p in sorted(glob.glob(expand(load_config().get("rules_dir", "")) + "/*.md")):
-            files["rule:" + os.path.basename(p)] = p
+        rules_dir = load_config().get("rules_dir")
+        if rules_dir:
+            for p in sorted(glob.glob(os.path.join(expand(rules_dir), "*.md"))):
+                files["rule:" + os.path.basename(p)] = p
         self.corpus = {}
         for name, p in files.items():
             t = _read(p)
@@ -592,6 +516,23 @@ def _group_text(gid, docs, per=900, extra=""):
     return "\n".join(parts)
 
 
+def _closed_project(scope, project, dirs, cfg):
+    return scope == "프로젝트" and (project in cfg.get("ended_projects", []) or
+                                  not recent_session(dirs, cfg["active_days"], cfg["sessions_base"]))
+
+
+def _batch_answers(text, ids, field):
+    def expected(value):
+        return (isinstance(value, list) and
+                all(isinstance(a, dict) and isinstance(a.get("id"), str) for a in value) and
+                any(a["id"] in ids and isinstance(a.get(field), str) for a in value))
+
+    answers = extract_json(text, expected)
+    if answers is None:
+        raise ValueError("요청한 ID와 %s 항목을 담은 JSON 배열을 찾지 못했습니다" % field)
+    return {a["id"]: a for a in answers if a["id"] in ids and isinstance(a.get(field), str)}
+
+
 def run_promote(cands, budget, cfg, state_done, ridx=None):
     """cands: promote_groups() 결과(점수 내림차순). 날짜 점수 >=2 만 LLM 에 보내고, 규칙 문서에 없는 것 중 상위 N개만 제안."""
     ridx = ridx or RuleIndex(cfg)
@@ -599,14 +540,12 @@ def run_promote(cands, budget, cfg, state_done, ridx=None):
     theme_ids = {t["id"] for t in themes}
     themes_txt = "\n".join("%s: %s" % (t["id"], t["topic"]) for t in themes)
     pool, closed = [], []
-    ended_projects = cfg.get("ended_projects", [])
     for c in cands:
         if c["score"] < 2:
             continue
-        c["scope"], c["project"] = scope_of(sorted({d["dir"] for d in c["docs"]}), cfg)
-        if c["scope"] == "프로젝트" and (c["project"] in ended_projects or
-                                        not recent_session(sorted({d["dir"] for d in c["docs"]}),
-                                                          cfg["active_days"], cfg["sessions_base"])):
+        dirs = sorted({d["dir"] for d in c["docs"]})
+        c["scope"], c["project"] = scope_of(dirs, cfg)
+        if _closed_project(c["scope"], c["project"], dirs, cfg):
             closed.append({"name": c["docs"][0]["name"], "project": c["project"], "score": c["score"],
                            "paths": [d["path"] for d in c["docs"]][:3]})
             continue
@@ -629,13 +568,13 @@ def run_promote(cands, budget, cfg, state_done, ridx=None):
             extra = "[가까운 규칙 조각]\n" + "\n".join("(%s) %s" % (n, t.replace("\n", " ")) for n, t in ps)
             blocks.append(_group_text(i, reps, 700, extra))
         try:
-            ans = extract_json(budget.ask(PROMOTE_PROMPT % {"themes": themes_txt, "groups": "\n\n".join(blocks)})) or []
+            prompt = PROMOTE_PROMPT % {"themes": themes_txt, "groups": "\n\n".join(blocks)}
+            by = _batch_answers(budget.ask(prompt), ids, "rule")
         except BudgetExceeded:
             break
         except Exception as e:  # noqa
             budget.errors.append("promote 배치: %s" % e)
             continue
-        by = {a.get("id"): a for a in ans if isinstance(a, dict)}
         for i, c in ids.items():
             a = by.get(i)
             if not a:
@@ -659,22 +598,27 @@ def run_promote(cands, budget, cfg, state_done, ridx=None):
     return new[:cfg["rules_per_week"]], [r for r in results if r["covered"]], stats
 
 
+def _merge_too_large(merge, cfg):
+    return sum(len(_read(m["path"])) for m in merge["members"]) > cfg["merge_max_chars"]
+
+
 def run_merges(merges, budget, cfg, state_done, docs_by_path):
     ordered = sorted(merges, key=lambda m: (m["key"] in state_done,))
     take, deferred = [], []
     for m in ordered:
-        docs = [docs_by_path[x["path"]] for x in m["members"]]
-        total = sum(len(_read(d["path"])) for d in docs)
-        (take if total <= cfg["merge_max_chars"] and len(take) < cfg["merges_per_week"] else deferred).append(m)
+        if _merge_too_large(m, cfg):
+            m["status"] = "too-large"
+            continue
+        (take if len(take) < cfg["merges_per_week"] else deferred).append(m)
     rejected = 0
     bs = cfg["merge_batch"]
     for i in range(0, len(take), bs):
         batch = take[i:i + bs]
         ids = {"m%d" % (k + 1): m for k, m in enumerate(batch)}
-        txt = "\n\n".join(_group_text(i2, [docs_by_path[x["path"]] for x in m["members"]], 20000)
+        txt = "\n\n".join(_group_text(i2, [docs_by_path[x["path"]] for x in m["members"]], cfg["merge_max_chars"])
                           for i2, m in ids.items())
         try:
-            ans = extract_json(budget.ask(MERGE_PROMPT % {"groups": txt})) or []
+            by = _batch_answers(budget.ask(MERGE_PROMPT % {"groups": txt}), ids, "merged")
         except BudgetExceeded:
             deferred.extend(batch)
             continue
@@ -682,30 +626,51 @@ def run_merges(merges, budget, cfg, state_done, docs_by_path):
             budget.errors.append("merge 배치: %s" % e)
             deferred.extend(batch)
             continue
-        by = {a.get("id"): a for a in ans if isinstance(a, dict)}
         for i2, m in ids.items():
-            a = by.get(i2)
-            if a and a.get("merged") and not _TRUNC.search(a["merged"]):
-                m["merged"], m["status"] = a["merged"], "written"
-            else:
-                (m.__setitem__("status", "rejected-truncation") if a and a.get("merged") else None)
+            merged = by.get(i2, {}).get("merged", "")
+            if not merged.strip():
+                budget.errors.append("merge 배치: %s 합침 문안 누락" % m["key"])
+                deferred.append(m)
+            elif _TRUNC.search(merged):
+                m["status"] = "rejected-truncation"
                 rejected += 1
                 deferred.append(m)
+            else:
+                m["merged"], m["status"] = merged, "written"
     return deferred, rejected
 
 
 # ───────────────────────── 상태(다음 주 이월) ─────────────────────────
+def _state_path():
+    return os.path.join(DATA, "maintain", "state.json")
+
+
 def load_state():
-    try:
-        with open(os.path.join(DATA, "maintain", "state.json"), encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {"done": {}}
+    return _load(_state_path())
+
+
+def _save_json(path, value):
+    from .indexer import atomic_write
+    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=1))
 
 
 def save_state(st):
-    with open(os.path.join(DATA, "maintain", "state.json"), "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
+    _save_json(_state_path(), st)
+
+
+@contextmanager
+def _exclusive_lock(path):
+    with open(path, "a", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+class MaintainBusy(RuntimeError):
+    pass
 
 
 # ───────────────────────── 깨진 참조 분류 ─────────────────────────
@@ -743,9 +708,9 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     cfg = cfg or DEFAULTS
     A = P["archive_plan"]
     mw = [m for m in P["merges"] if m["status"] == "written"]
-    R, C, H = P["rules"], P["rules_covered"], P["handoff"]
+    R, C = P["rules"], P["rules_covered"]
     act, old = split_broken(P["broken_refs"], active_days=cfg["active_days"])
-    od = "data/maintain/%s" % date
+    od = "data/maintain/%s%s" % (date, "-dry" if dry else "")
     RG = [r for r in R if r.get("scope", "전역") == "전역"]
     RP = [r for r in R if r.get("scope") == "프로젝트"]
     D = []  # (결정 한 줄, 규칙 문장 후보)
@@ -757,9 +722,6 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     if mw:
         D.append(("**합친 메모 %d개** — 같은 주제가 따로 저장된 것. 채택하면 대표 메모를 합친 문안으로 교체(%s%s)" % (
             len(mw), ", ".join(m["name"] for m in mw[:3]), " 외 %d" % (len(mw) - 3) if len(mw) > 3 else ""), None))
-    if H:
-        D.append(("**낡은 인계 %d개 정리** — %s. 규칙 문서의 갱신 절차로 요약·보관" % (
-            len(H), ", ".join("%s(%s)" % (os.path.basename(h["path"]), h["reasons"][0][:20]) for h in H)[:150]), None))
     if sum(_n(b) for b in act):
         D.append(("**현역 문서 깨진 참조 %d건**(파일 %d개) — 경로가 사라짐. 고치거나 지울지는 `details.md` §4" % (
             sum(_n(b) for b in act), len(act)), None))
@@ -782,7 +744,10 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
             tc[r["theme_id"] or "(주제 미연결)"] = tc.get(r["theme_id"] or "(주제 미연결)", 0) + 1
         L.append("규칙은 있는데 안 지켜지는 중이면 skill-loop 대상 %d건: %s" % (len(C), ", ".join(
             "`%s`×%d" % kv for kv in sorted(tc.items(), key=lambda kv: -kv[1])[:3])))
+    L.append("옛 인계 문서는 읽기 전용이라 점검하지 않는다.")
     L.append("옛 문서의 깨진 참조 %d건(보관 메모 %d개)은 무시해도 됨." % (sum(_n(b) for b in old), len(old)))
+    if stats.get("memory_skipped"):
+        L.append("건너뛴 메모 파일 %d개(사라졌거나 읽을 수 없음)." % stats["memory_skipped"])
     if A["moves"]:
         L.append("실행만 하면 되는 것: 복사본 %d개 보관(되돌리기 `undo-archive.sh`) — `bash ~/Developer/projects/brain/%s/apply-archive.sh`" % (len(A["moves"]), od))
     nx = stats.get("deferred") or ""
@@ -792,13 +757,16 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     def build(k):
         LL = list(L)
         shown = 0
-        for pos, rs in reversed(sub):
+        inserts = []
+        for pos, rs in sub:
             lines = []
             for r in rs:
                 t = one_line_rule(r, cfg["rule_line_max"])
                 if t and shown < k:
                     lines.append("   - " + t)
                     shown += 1
+            inserts.append((pos, lines))
+        for pos, lines in reversed(inserts):
             LL[pos:pos] = lines
         return "\n".join(LL) + "\n"
     out = build(10)
@@ -809,20 +777,22 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     return out
 
 
-def render_details(date, dry, P, stats):
+def render_details(date, dry, P, stats, cfg=None):
+    cfg = cfg or DEFAULTS
     A = P["archive_plan"]
-    M, R, C, H = P["merges"], P["rules"], P["rules_covered"], P["handoff"]
-    act, old = split_broken(P["broken_refs"])
+    M, R, C = P["merges"], P["rules"], P["rules_covered"]
+    act, old = split_broken(P["broken_refs"], active_days=cfg["active_days"])
     L = ["# 주간 정리 상세 %s%s" % (date, " (dry-run)" if dry else ""), ""]
     L.append("## 1-a. 복사본 보관 (스크립트 apply-archive.sh)")
-    L.append("- 보관 대상 %d개 · 살아 있는 폴더의 복사본 %d개는 제외(그 폴더 세션이 읽음) · MEMORY.md 에 남는 줄 %d개(직접 정리)" % (
+    L.append("- 보관 대상 %d개 · 작업 경로가 살아 있거나 확인할 수 없는 복사본 %d개 제외 · MEMORY.md 에 남는 줄 %d개(직접 정리)" % (
         len(A["moves"]), A["kept_active"], A["index_lines"]))
     for a in P["archive"]:
         L.append("- **%s** 유지 `%s` / 후보 %s" % (a["name"], short(a["keep"]), len(a["archive"])))
     L.append("")
     L.append("## 1-b. 합침 (이번 주 문안 %d / 후보 %d묶음)" % (len([m for m in M if m["status"] == "written"]), len(M)))
     for m in M:
-        L.append("#### %s — 폴더 %s [%s]" % (m["name"], ", ".join(m["dirs"]), m["status"]))
+        status = "too-large · 길이 초과로 수동 검토" if m["status"] == "too-large" else m["status"]
+        L.append("#### %s — 폴더 %s [%s]" % (m["name"], ", ".join(m["dirs"]), status))
         for x in m["members"]:
             L.append("- `%s` (%s, %s)" % (short(x["path"]), x["mtime"], x["type"] or "?"))
         if m["status"] == "written":
@@ -831,8 +801,8 @@ def render_details(date, dry, P, stats):
         L.append("")
     L.append("## 2. 규칙 승격 (같은 지적이 서로 다른 날짜 2회+, 복사본은 1개로 계산)")
     ps = P["promote_stats"]
-    L.append("- feedback 묶음 %s개 중 날짜 점수 ≥2 %s개 → LLM 판정 %s개 → 규칙 문서에 없음 %d개 제안(주당 최대 5)" % (
-        ps.get("total", 0), ps.get("score_ok", 0), ps.get("sent", 0), len(R)))
+    L.append("- feedback 묶음 %s개 중 날짜 점수 ≥2 %s개 → LLM 판정 %s개 → 규칙 문서에 없음 %d개 제안(주당 최대 %d)" % (
+        ps.get("total", 0), ps.get("score_ok", 0), ps.get("sent", 0), len(R), cfg["rules_per_week"]))
     for r in R:
         L.append("- **규칙**[%s%s]: %s" % (r.get("scope", "전역"), "·" + r["project"] if r.get("project") else "", r["rule"]))
         L.append("  - 근거: %s (날짜 %d개: %s)" % (r["evidence"], r["score"], ", ".join(r["dates"][:6])))
@@ -841,7 +811,8 @@ def render_details(date, dry, P, stats):
             L.append("  - ⚠ %s" % r["check_note"])
     L.append("")
     cl = ps.get("closed", [])
-    L.append("### 끝난 프로젝트의 반복 지적 %d건 (최근 30일 세션 없음 — 제안 안 함, 참고만)" % len(cl))
+    L.append("### 끝난 프로젝트의 반복 지적 %d건 (종료 목록 또는 최근 %d일 세션 없음, 참고용)" %
+             (len(cl), cfg["active_days"]))
     for c in cl:
         L.append("- [%s] %s (날짜 %d개) `%s`" % (c["project"], c["name"], c["score"], short(c["paths"][0])))
     L.append("")
@@ -849,18 +820,16 @@ def render_details(date, dry, P, stats):
     for r in C:
         L.append("- %s → %s · skill-loop 주제 `%s`" % (r["rule"], r["covered_where"], r["theme_id"] or "(연결 못 찾음)"))
     L.append("")
-    L.append("## 3. 낡은 인계 (%d개, 결정 대장·운영법·조사 파일 %d개는 대상 외)" % (len(H), stats["handoff_skipped"]))
-    for h in H:
-        L.append("- `%s` (%.1fKB, 수정 %d일 전) — %s" % (short(h["path"]), h["bytes"] / 1024, h["age_days"], "; ".join(h["reasons"])))
-        L.append("  - 제안: %s" % h["suggestion"])
+    L.append("옛 인계 문서는 읽기 전용이라 점검하지 않는다.")
     L.append("")
-    L.append("## 4. 깨진 참조 — 현역 문서 %d개(HANDOFF·최근 30일 수정 메모)" % len(act))
+    L.append("## 4. 깨진 참조 — 현역 문서 %d개(최근 %d일 수정 메모)" % (len(act), cfg["active_days"]))
     for b in act:
         items = ["`%s`" % p for p in b["paths"][:8]] + ["`[[%s]]`" % x for x in b["links"][:8]]
         more = _n(b) - len(items)
         L.append("- `%s`: %s%s" % (short(b["file"]), ", ".join(items), " … 외 %d건" % more if more > 0 else ""))
     L.append("")
-    L.append("옛 문서(30일 넘게 안 고친 보관 메모) %d개 / %d건 — 목록은 proposals.json 의 broken_refs" % (len(old), sum(_n(b) for b in old)))
+    L.append("옛 문서(%d일 넘게 안 고친 보관 메모) %d개 / %d건 — 목록은 proposals.json 의 broken_refs" %
+             (cfg["active_days"], len(old), sum(_n(b) for b in old)))
     L.append("")
     L.append("## 실행 기록")
     L.append("- 소요 %.1f초 · claude 호출 %d회(상한 %d) · total_cost_usd 합 $%.4f%s" % (
@@ -902,6 +871,18 @@ def index_refresh_warning():
 
 
 def run(dry_run=False, max_calls=None, runner=None, today=None):
+    state_path = _state_path()
+    base = os.path.dirname(state_path)
+    os.makedirs(base, exist_ok=True)
+    with _exclusive_lock(os.path.join(base, ".maintain.lock")) as locked:
+        if not locked:
+            raise MaintainBusy("다른 정리 작업이 실행 중입니다.")
+        return _run(dry_run, max_calls, runner, today, state_path)
+
+
+def _run(dry_run, max_calls, runner, today, state_path):
+    from .indexer import atomic_write
+
     t0 = time.time()
     source_cfg = load_config()
     use_llm = not dry_run and source_cfg.get("record", {}).get("llm_extract", False)
@@ -911,51 +892,54 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     today = today or datetime.date.today()
     date = today.isoformat()
     ensure_index(cfg)
-    out_dir = os.path.join(DATA, "maintain", date)
+    out_dir = os.path.join(os.path.dirname(state_path), date + ("-dry" if dry_run else ""))
     os.makedirs(out_dir, exist_ok=True)
     budget = Budget(cfg["max_llm_calls"] if use_llm else 0, runner, cfg["timeout_sec"])
-    state = load_state()
-    done = set(state["done"])
+    state = _load(state_path)
+    done = set(state.setdefault("done", {}))
 
-    docs = attach_mtime(load_memory_docs())
+    skipped = []
+    docs = attach_mtime(load_memory_docs(on_skip=skipped.append))
     by_path = {d["path"]: d for d in docs}
     archive, merges = build_dupe_proposals(docs, cfg)
-    moves, kept_active = plan_archive(archive, active_memory_dirs())
+    moves, kept_active = plan_archive(archive)
     idx_lines = write_archive_scripts(moves, out_dir, date)
-    handoff, skipped = handoff_proposals(cfg, today)
     broken = broken_ref_proposals(cfg)
-    rules, covered, pstats, deferred_merges, rejected = [], [], {}, [], 0
+    rules, covered, pstats, rejected = [], [], {}, 0
     if use_llm:
         cands = promote_groups(docs, cfg["copy_body_jaccard"])
         rules, covered, pstats = run_promote(cands, budget, cfg, done)
-        deferred_merges, rejected = run_merges(merges, budget, cfg, done, by_path)
+        _, rejected = run_merges(merges, budget, cfg, done, by_path)
         for r in rules + covered:
             state["done"][r["key"]] = date
         for m in merges:
             if m["status"] == "written":
                 state["done"][m["key"]] = date
-    nd = len([m for m in merges if m["status"] != "written"])
+    else:
+        for m in merges:
+            if _merge_too_large(m, cfg):
+                m["status"] = "too-large"
+    nd = sum(m["status"] not in ("written", "too-large") for m in merges)
     stats = {"calls": budget.calls, "max_calls": budget.max_calls, "cost": budget.cost,
-             "errors": budget.errors, "handoff_skipped": skipped,
+             "errors": budget.errors, "memory_skipped": len(skipped),
+             "llm_disabled": not dry_run and not use_llm,
              "deferred": "" if dry_run or not nd else "합침 %d묶음" % nd}
     P = {"date": date, "dry_run": dry_run, "archive": archive, "merges": merges,
          "archive_plan": {"moves": moves, "kept_active": kept_active, "index_lines": idx_lines},
          "rules": rules, "rules_covered": covered, "promote_stats": pstats,
-         "handoff": handoff, "broken_refs": broken, "merge_rejected_truncation": rejected}
+         "broken_refs": broken, "merge_rejected_truncation": rejected}
     stats["sec"] = time.time() - t0
-    with open(os.path.join(out_dir, "proposals.json"), "w", encoding="utf-8") as f:
-        json.dump(dict(P, stats=stats), f, ensure_ascii=False, indent=1)
-    with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
-        f.write(render_report(date, dry_run, P, stats, cfg, mechanical_only=not use_llm))
-    with open(os.path.join(out_dir, "details.md"), "w", encoding="utf-8") as f:
-        f.write(render_details(date, dry_run, P, stats))
+    _save_json(os.path.join(out_dir, "proposals.json"), dict(P, stats=stats))
+    atomic_write(os.path.join(out_dir, "details.md"), render_details(date, dry_run, P, stats, cfg))
+    atomic_write(os.path.join(out_dir, "report.md"), render_report(date, dry_run, P, stats, cfg, mechanical_only=not use_llm))
     if use_llm:
         cutoff = (today - datetime.timedelta(days=56)).isoformat()
         state["done"] = {k: v for k, v in state["done"].items() if v >= cutoff}
-        state["seen"] = {"merge": [m["key"] for m in merges], "promote": _promote_keys(cands, cfg)}
+        state["seen"] = {"merge": [m["key"] for m in merges if m["status"] != "too-large"],
+                         "promote": _promote_keys(cands, cfg)}
     if not dry_run:
         state["last_run"] = datetime.datetime.now().isoformat(timespec="seconds")
-        save_state(state)
+        _save_json(state_path, state)
     return P, stats, out_dir
 
 
@@ -967,8 +951,8 @@ def _promote_keys(cands, cfg):
         if c["score"] < 2:
             continue
         dirs = sorted({d["dir"] for d in c["docs"]})
-        sc, _p = scope_of(dirs, cfg)
-        if sc == "프로젝트" and not recent_session(dirs, cfg["active_days"], cfg["sessions_base"]):
+        scope, project = scope_of(dirs, cfg)
+        if _closed_project(scope, project, dirs, cfg):
             continue
         out.append(_group_key(c["docs"]))
     return out
@@ -976,18 +960,18 @@ def _promote_keys(cands, cfg):
 
 def mechanical_check(cfg, today, state):
     """LLM 없이 새 후보 수를 센다. 반환 숫자 dict. seen 이 없으면(첫 점검) 현재 후보로 시드하고 새 것은 0."""
-    docs = attach_mtime(load_memory_docs())
+    skipped = []
+    docs = attach_mtime(load_memory_docs(on_skip=skipped.append))
     _, merges = build_dupe_proposals(docs, cfg)
     pk = _promote_keys(promote_groups(docs, cfg["copy_body_jaccard"]), cfg)
-    mk = [m["key"] for m in merges]
+    mk = [m["key"] for m in merges if not _merge_too_large(m, cfg)]
     seeded = "seen" not in state
     seen = state.get("seen") or {"merge": mk, "promote": pk}
-    handoff, _ = handoff_proposals(cfg, today)
     act, _old = split_broken(broken_ref_proposals(cfg), active_days=cfg["active_days"])
     done = set(state.get("done", {}))
     return {"new_merge": len(set(mk) - set(seen["merge"])), "new_promote": len(set(pk) - set(seen["promote"])),
             "deferred": len([k for k in mk + pk if k not in done]),
-            "broken_active": sum(_n(b) for b in act), "handoff_over": len([h for h in handoff if h["bytes"] > cfg["handoff_max_bytes"]]),
+            "broken_active": sum(_n(b) for b in act), "memory_skipped": len(skipped),
             "seeded": seeded, "_seed": {"merge": mk, "promote": pk}}
 
 
@@ -1019,27 +1003,41 @@ def auto_decide(c, days, cfg):
 
 def auto(cfg=None, check_fn=None, run_fn=None, today=None, state_path=None, now=None):
     """매일 색인·임베딩 갱신 후 기계 점검. 기준을 넘을 때만 정식 실행(run_fn)."""
+    state_path = state_path or _state_path()
+    base = os.path.dirname(state_path)
+    os.makedirs(base, exist_ok=True)
+    with _exclusive_lock(os.path.join(base, ".maintain.lock")) as locked:
+        if not locked:
+            return False, "다른 정리 작업이 실행 중입니다.", {}, None
+        return _auto(cfg, check_fn, run_fn, today, state_path, now)
+
+
+def _auto(cfg, check_fn, run_fn, today, state_path, now):
     cfg = cfg or mcfg(load_config())
     ensure_index(cfg)
     today = today or datetime.date.today()
-    state_path = state_path or os.path.join(DATA, "maintain", "state.json")
-    os.makedirs(os.path.dirname(state_path), exist_ok=True)
     state = _load(state_path)
     c = (check_fn or mechanical_check)(cfg, today, state)
     days = days_since_last_run(state, state_path, now)
     go, why = auto_decide(c, days, cfg)
     if c.get("seeded") and not go and "seen" not in state:  # 첫 점검 시드 저장
         state["seen"] = c["_seed"]
-        with open(state_path, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=1)
+        _save_json(state_path, state)
     rec = {k: v for k, v in c.items() if k != "_seed"}
     rec.update({"checked": datetime.datetime.now().isoformat(timespec="seconds"), "days_since_last_run": days,
-                "ran": go, "reason": why})
-    with open(os.path.join(os.path.dirname(state_path), "last_check.json"), "w", encoding="utf-8") as f:
-        json.dump(rec, f, ensure_ascii=False, indent=1)
+                "ran": False, "reason": why})
+    check_path = os.path.join(os.path.dirname(state_path), "last_check.json")
+    _save_json(check_path, rec)
     res = None
     if go:
-        res = (run_fn or run)()
+        try:
+            res = run_fn() if run_fn is not None else _run(False, None, None, today, state_path)
+        except Exception as e:
+            rec["error"] = "%s: %s" % (type(e).__name__, e)
+            _save_json(check_path, rec)
+            raise
+        rec["ran"] = True
+        _save_json(check_path, rec)
     return go, why, rec, res
 
 
@@ -1053,7 +1051,7 @@ def _load(path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="brain.maintain", description="정리 담당(제안 파일만 만든다)")
-    ap.add_argument("--dry-run", action="store_true", help="LLM 없이 1·3·4 기계 판정만")
+    ap.add_argument("--dry-run", action="store_true", help="LLM 없이 기계 판정만 실행")
     ap.add_argument("--auto", action="store_true", help="기계 점검 후 기준을 넘을 때만 정식 실행(매일 launchd 용)")
     ap.add_argument("--max-calls", type=int, help="LLM 호출 상한(기본 maintain.max_llm_calls=8)")
     a = ap.parse_args(argv)
@@ -1065,12 +1063,20 @@ def main(argv=None):
         if not go:
             if warning:
                 return 1
-            print("조용히 종료: %s | %s" % (why, json.dumps({k: rec[k] for k in ("new_merge", "new_promote", "deferred", "broken_active", "handoff_over")}, ensure_ascii=False)))
+            print("조용히 종료: %s | %s" % (why, json.dumps(
+                {k: rec[k] for k in ("new_merge", "new_promote", "deferred", "broken_active", "memory_skipped") if k in rec},
+                ensure_ascii=False)))
             return 0
         P, st, d = res
         print("정식 실행(%s) → %s/report.md  (%.1fs · 호출 %d회 · $%.4f)" % (why, short(d), st["sec"], st["calls"], st["cost"]))
         return 1 if warning else 0
-    P, st, d = run(a.dry_run, a.max_calls)
+    try:
+        P, st, d = run(a.dry_run, a.max_calls)
+    except MaintainBusy as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if st["llm_disabled"]:
+        print(LLM_DISABLED, file=sys.stderr)
     print("→ %s/report.md  (%.1fs · 호출 %d회 · $%.4f)" % (short(d), st["sec"], st["calls"], st["cost"]))
     return 0
 
