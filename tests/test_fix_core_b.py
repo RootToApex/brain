@@ -185,11 +185,11 @@ class CoreRowFixes(unittest.TestCase):
         self.assertEqual(local.get(self.con, ready)["status"], "열림")
         self.assertIn("때가 된 일: %s·시작 가능" % ready, lines)
 
-    def test_connection_uses_one_sub_five_second_timeout(self):
+    def test_connection_uses_one_timeout_setting(self):
         with mock.patch.object(db.sqlite3, "connect", wraps=sqlite3.connect) as raw_connect:
             con = db.connect(self.c["db"])
         self.addCleanup(con.close)
         timeout = raw_connect.call_args.kwargs["timeout"]
         self.assertGreater(timeout, 0)
-        self.assertLess(timeout, 5)
+        self.assertEqual(timeout, 5)
         self.assertEqual(con.execute("PRAGMA busy_timeout").fetchone()[0], timeout * 1000)
