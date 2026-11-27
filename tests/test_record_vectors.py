@@ -723,19 +723,32 @@ class RecordVectorTests(unittest.TestCase):
     def test_rec_repairs_only_registered_row_after_commit_and_failure_is_success(self):
         import argparse
         from brain.record import DEFAULTS, __main__ as cli
+        from brain.record.db import connect
         from brain.record.vectors import load_record_store
-        self.add('unrelated', props={'내용': '미처리 기존 행'})
         c = dict(DEFAULTS, **self.cfg['record'])
+        c['db'] = os.path.join(self.tmp.name, 'rec.db')
+        self.con = connect(c['db'])
+        self.addCleanup(self.con.close)
+        self.add('unrelated', props={'내용': '미처리 기존 행'})
         a = argparse.Namespace(kind='지식', title='등록 제목', content='등록 내용', evidence='합성 시험',
                                quote='', axis='미정', status=None, decider='허브', reason='', scope='',
                                alternatives='', next='', done='', related='', withdraw_reason='',
                                ktype='', remaining='', always=False, no_wake=True, session='S', message_uuid=None)
+        opened = []
+
+        def open_command_db(path):
+            con = connect(path)
+            self.addCleanup(con.close)
+            opened.append(con)
+            return con
+
         def fake(texts, cfg, timeout):
-            self.assertFalse(self.con.in_transaction)
+            self.assertFalse(opened[-1].in_transaction)
             self.assertGreater(timeout, 0)
             self.calls.extend(texts)
             return [[1, 0] for _ in texts]
-        with patch.object(cli, 'connect', return_value=self.con), \
+
+        with patch.object(cli, 'connect', side_effect=open_command_db), \
              patch('brain.record.rows.last_owner', return_value=(None, None)), \
              patch('brain.record.send.allow_ids', return_value=set()), \
              patch('brain.load_config', return_value=self.cfg), \
@@ -756,6 +769,9 @@ class RecordVectorTests(unittest.TestCase):
                 self.assertEqual(cli.cmd_rec(a, c), 0)
                 load.assert_not_called()
         self.assertEqual(self.con.execute('SELECT COUNT(*) FROM records').fetchone()[0], 4)
+        for con in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                con.execute('SELECT 1')
 
     def test_empty_zero_dimension_store_accepts_first_1024_dimension_batch(self):
         from brain.record.vectors import load_record_store, sync_records

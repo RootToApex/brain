@@ -277,8 +277,9 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
                     if owned:
                         rc = record_cfg() | cfg.get('record', {})
                         record_con = sqlite3.connect('file:%s?mode=ro' % os.path.expanduser(rc['db']), uri=True)
-                        record_con.row_factory = sqlite3.Row
                     try:
+                        if owned:
+                            record_con.row_factory = sqlite3.Row
                         projections = projection_enabled(cfg)
                         # W는 기존 2회 예산을 full-v1/proj-v2에 한 배치씩 나눈다.
                         result['records'] = sync_records(record_con, cfg, bounded_embed,

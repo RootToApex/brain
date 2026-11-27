@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -186,6 +187,17 @@ class OwnerQuoteReviewTests(Base):
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(second, first.replace("(기록,", "(중복 요청,"))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records").fetchone()[0], 1)
+
+    def test_rec_rolls_back_and_closes_connection_on_error(self):
+        con = rec_cli.connect(self.c["db"])
+        self.addCleanup(con.close)
+        with mock.patch.object(rec_cli, "connect", return_value=con), \
+                mock.patch("brain.record.rows.write_local_row", side_effect=RuntimeError("합성 기록 실패")), \
+                self.assertRaisesRegex(RuntimeError, "합성 기록 실패"):
+            self.rec("current")
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 0)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            con.execute("SELECT 1")
 
 
 class ConversationReviewTests(unittest.TestCase):

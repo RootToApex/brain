@@ -68,10 +68,10 @@ def connect(path, timeout=5, *, readonly=False):
     else:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         con = sqlite3.connect(path, timeout=timeout, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
-    con.row_factory = sqlite3.Row
-    if readonly:
-        return con
     try:
+        con.row_factory = sqlite3.Row
+        if readonly:
+            return con
         con.execute("PRAGMA journal_mode=WAL")
         con.executescript(SCHEMA)
         for t, col, typ in MIGRATE:
@@ -81,7 +81,7 @@ def connect(path, timeout=5, *, readonly=False):
                     con.execute("ALTER TABLE %s ADD COLUMN %s %s" % (t, col, typ))
                 except sqlite3.OperationalError:  # 다른 프로세스가 먼저 더함
                     pass
-    except sqlite3.Error:
+    except BaseException:
         con.close()
         raise
     return con

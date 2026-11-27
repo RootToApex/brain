@@ -42,8 +42,7 @@ def cmd_fill_todo(a, c):
     from . import local
     from .check import missing_fields
     from .rows import ACTIVE_STATUS
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         r = local.get(con, a.id.upper())
         if not r or r["db"] != "todo" or r["status"] not in ACTIVE_STATUS["todo"] + ("보류(조건 부족)",):
             print("거부: --id 는 열린·기다림·기존 조건 부족 할 일에만 사용", file=sys.stderr)
@@ -77,8 +76,7 @@ def cmd_wait(a, c):
     from . import local
     from .check import missing_fields
     from .rows import ACTIVE_STATUS
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         r = local.get(con, a.id.upper())
         if not r or r["db"] != "todo" or r["status"] not in ACTIVE_STATUS["todo"]:
             print("거부: 열린·기다림 할 일만 전환 가능", file=sys.stderr)
@@ -146,145 +144,145 @@ def cmd_rec(a, c):
     if not (a.evidence or "").strip():
         print("거부: --evidence(근거: 세션·메시지·날짜·인용) 가 비었다", file=sys.stderr)
         return 1
-    con = connect(c["db"])
-    axis = a.axis if a.axis in c["axes"] else "미정"
-    supersedes = (getattr(a, 'supersedes', '') or '').upper()
-    partial_remaining = getattr(a, 'partial_remaining', '') or ''
-    if (supersedes and kind != '결정') or (partial_remaining and not supersedes):
-        print('거부: --supersedes는 결정에만, --partial-remaining은 --supersedes와 함께 사용', file=sys.stderr)
-        return 1
-    suggestions, suggestion_error = [], False
-    if kind == '결정':
-        try:
-            from .history import is_current, similar
-            from .rows import current_search_body
-            existing = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")]
-            existing = [r for r in existing if is_current(con, r) and current_search_body(r, local.props(r))]
-            suggestions = similar(existing, a.title + ' ' + a.content, axis, 3)
-        except Exception:
-            suggestion_error = True
-    quote = (a.quote or "").strip()
-    session = (a.session or "").strip()
-    src_uuid, sa, sb, ts = (a.message_uuid or "").strip() or None, 0, 0, None
-    owner_decision = a.decider == "오너" and kind in ("결정", "번복", "철회")
-    if owner_decision and quote and not (session or src_uuid):
-        session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
-    ver = verify_owner_quote(con, c, quote, session or None, src_uuid)
-    want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
-    fail = None
-    if want and not (session or src_uuid):
-        fail = "오너 원문 대조 실패: %s" % ver["why"]
-    elif want and a.decider != "오너":
-        fail = "결정자가 오너가 아님(%s)" % a.decider
-    if ver["ok"]:
-        src_uuid, sa, sb, ts = ver["uuid"] or src_uuid, ver["start"], ver["end"], ver["ts"]
-        quote = ver["quote"]
-    near = None
-    if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 행의 '중복 의심' 표시용)
-        nu, nts = last_owner(con, c, session)
-        if nu:
-            near = {"uuid": nu, "ts": nts}
-            ts = ts or nts
-    session = session or (ver.get("session") if ver["ok"] else "") or ""
-    if not session and src_uuid:
-        r = con.execute("SELECT session_id FROM messages WHERE uuid=?", (src_uuid,)).fetchone()
-        session = r["session_id"] if r else ""
-    proposal_uuid = getattr(a, "proposal_uuid", "")
-    proposal = rec_proposal(con, c, session, src_uuid, proposal_uuid)
-    if proposal_uuid and not proposal:
-        print("거부: 같은 세션의 오너 답 이전 허브 제안 UUID를 못 찾음", file=sys.stderr)
-        return 1
-    confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
-    key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
-    if supersedes:
-        key = hashlib.sha1((key + ':' + supersedes + ':' + partial_remaining).encode()).hexdigest()[:20]
-    cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
-            "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
-            "speaker": "오너" if confirmed else "허브", "decider": a.decider,
-            "certainty": "승인" if confirmed else "제안", "axis": axis,
-            "proposal_quote": proposal["text"] if proposal else "", "proposal_uuid": proposal["uuid"] if proposal else None}
-    data = {"title": a.title, "content": a.content, "reason": a.reason or "", "scope": a.scope or "",
-            "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
-            "related": a.related or "", "withdraw_reason": a.withdraw_reason or "", "knowledge_type": a.ktype or "",
-            "remaining_scope": a.remaining or "", "partial": bool((a.remaining or "").strip())}
-    if kind == "할 일":
-        data.update(wait_date=wait_date, wait_until=wait_until)
-    if supersedes:
-        data.update(supersedes=supersedes, related=supersedes,
-                    remaining_scope=partial_remaining, partial=bool(partial_remaining.strip()))
-    docs = [{"path": path, "status": "반영" if getattr(a, "doc_applied", False) else "미반영",
-             "evidence": getattr(a, "doc_evidence", "")} for path in getattr(a, "doc", [])]
-    if docs:
-        data["documents"] = docs
-    if near:
-        data["_near_msg"] = near
-    if a.axis and a.axis not in c["axes"]:
-        data["_axis_raw"] = a.axis
-    db, props = build_props(c, cand, data, ["rec"], "즉시")
-    props["근거"] = a.evidence
-    confirm_hint = 'brain-rec confirm %s --quote "오너 원문 인용" --message-uuid <답 UUID>'
-    if fail:
-        review(props, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % "<번호>")
-    if a.always and db == "decision":
-        props["항상 읽기"] = "__YES__"
-    content = body_md(con, cand, ["rec"])
-    ok, _, _, flags, miss = check_payload(db, props, content, location(con, src_uuid, sa, sb))
-    if not ok:
-        print("거부: 필수 칸 없음 — %s" % ", ".join(miss), file=sys.stderr)
-        return 1
-    moved = None
-    with tx(con):
-        resolve_target(con, kind, data, props)  # 대상 표시(대체한 결정) — 옛 행 전이는 유효가 될 때 make_valid 가
-        con.execute("""INSERT OR IGNORE INTO candidates(req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,
-          axis,data,paths,session_id,ts,status,created_at,proposal_uuid,proposal_quote) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (key, kind, cand["quote"], src_uuid, sa, sb, cand["speaker"], a.decider,
-                     cand["certainty"], cand["axis"], json.dumps(data, ensure_ascii=False), json.dumps(["rec"]),
-                     cand["session_id"], cand["ts"], "행됨", now_iso(), cand["proposal_uuid"], cand["proposal_quote"]))
-        cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
-        st = write_local_row(con, key, "create", db, props, content, cid)
-        if st == "기록" and props.get("_want_valid"):
-            mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (key,)).fetchone()["page_id"]
-            res = make_valid(con, c, mine, quote, "오너", a.evidence)
-            if res["ok"]:
-                moved = res.get("moved")
+    with closing(connect(c["db"])) as con:
+        axis = a.axis if a.axis in c["axes"] else "미정"
+        supersedes = (getattr(a, 'supersedes', '') or '').upper()
+        partial_remaining = getattr(a, 'partial_remaining', '') or ''
+        if (supersedes and kind != '결정') or (partial_remaining and not supersedes):
+            print('거부: --supersedes는 결정에만, --partial-remaining은 --supersedes와 함께 사용', file=sys.stderr)
+            return 1
+        suggestions, suggestion_error = [], False
+        if kind == '결정':
+            try:
+                from .history import is_current, similar
+                from .rows import current_search_body
+                existing = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")]
+                existing = [r for r in existing if is_current(con, r) and current_search_body(r, local.props(r))]
+                suggestions = similar(existing, a.title + ' ' + a.content, axis, 3)
+            except Exception:
+                suggestion_error = True
+        quote = (a.quote or "").strip()
+        session = (a.session or "").strip()
+        src_uuid, sa, sb, ts = (a.message_uuid or "").strip() or None, 0, 0, None
+        owner_decision = a.decider == "오너" and kind in ("결정", "번복", "철회")
+        if owner_decision and quote and not (session or src_uuid):
+            session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+        ver = verify_owner_quote(con, c, quote, session or None, src_uuid)
+        want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
+        fail = None
+        if want and not (session or src_uuid):
+            fail = "오너 원문 대조 실패: %s" % ver["why"]
+        elif want and a.decider != "오너":
+            fail = "결정자가 오너가 아님(%s)" % a.decider
+        if ver["ok"]:
+            src_uuid, sa, sb, ts = ver["uuid"] or src_uuid, ver["start"], ver["end"], ver["ts"]
+            quote = ver["quote"]
+        near = None
+        if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 행의 '중복 의심' 표시용)
+            nu, nts = last_owner(con, c, session)
+            if nu:
+                near = {"uuid": nu, "ts": nts}
+                ts = ts or nts
+        session = session or (ver.get("session") if ver["ok"] else "") or ""
+        if not session and src_uuid:
+            r = con.execute("SELECT session_id FROM messages WHERE uuid=?", (src_uuid,)).fetchone()
+            session = r["session_id"] if r else ""
+        proposal_uuid = getattr(a, "proposal_uuid", "")
+        proposal = rec_proposal(con, c, session, src_uuid, proposal_uuid)
+        if proposal_uuid and not proposal:
+            print("거부: 같은 세션의 오너 답 이전 허브 제안 UUID를 못 찾음", file=sys.stderr)
+            return 1
+        confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
+        key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
+        if supersedes:
+            key = hashlib.sha1((key + ':' + supersedes + ':' + partial_remaining).encode()).hexdigest()[:20]
+        cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
+                "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
+                "speaker": "오너" if confirmed else "허브", "decider": a.decider,
+                "certainty": "승인" if confirmed else "제안", "axis": axis,
+                "proposal_quote": proposal["text"] if proposal else "", "proposal_uuid": proposal["uuid"] if proposal else None}
+        data = {"title": a.title, "content": a.content, "reason": a.reason or "", "scope": a.scope or "",
+                "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
+                "related": a.related or "", "withdraw_reason": a.withdraw_reason or "", "knowledge_type": a.ktype or "",
+                "remaining_scope": a.remaining or "", "partial": bool((a.remaining or "").strip())}
+        if kind == "할 일":
+            data.update(wait_date=wait_date, wait_until=wait_until)
+        if supersedes:
+            data.update(supersedes=supersedes, related=supersedes,
+                        remaining_scope=partial_remaining, partial=bool(partial_remaining.strip()))
+        docs = [{"path": path, "status": "반영" if getattr(a, "doc_applied", False) else "미반영",
+                 "evidence": getattr(a, "doc_evidence", "")} for path in getattr(a, "doc", [])]
+        if docs:
+            data["documents"] = docs
+        if near:
+            data["_near_msg"] = near
+        if a.axis and a.axis not in c["axes"]:
+            data["_axis_raw"] = a.axis
+        db, props = build_props(c, cand, data, ["rec"], "즉시")
+        props["근거"] = a.evidence
+        confirm_hint = 'brain-rec confirm %s --quote "오너 원문 인용" --message-uuid <답 UUID>'
+        if fail:
+            review(props, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % "<번호>")
+        if a.always and db == "decision":
+            props["항상 읽기"] = "__YES__"
+        content = body_md(con, cand, ["rec"])
+        ok, _, _, flags, miss = check_payload(db, props, content, location(con, src_uuid, sa, sb))
+        if not ok:
+            print("거부: 필수 칸 없음 — %s" % ", ".join(miss), file=sys.stderr)
+            return 1
+        moved = None
+        with tx(con):
+            resolve_target(con, kind, data, props)  # 대상 표시(대체한 결정) — 옛 행 전이는 유효가 될 때 make_valid 가
+            con.execute("""INSERT OR IGNORE INTO candidates(req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,
+              axis,data,paths,session_id,ts,status,created_at,proposal_uuid,proposal_quote) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (key, kind, cand["quote"], src_uuid, sa, sb, cand["speaker"], a.decider,
+                         cand["certainty"], cand["axis"], json.dumps(data, ensure_ascii=False), json.dumps(["rec"]),
+                         cand["session_id"], cand["ts"], "행됨", now_iso(), cand["proposal_uuid"], cand["proposal_quote"]))
+            cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
+            st = write_local_row(con, key, "create", db, props, content, cid)
+            if st == "기록" and props.get("_want_valid"):
+                mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (key,)).fetchone()["page_id"]
+                res = make_valid(con, c, mine, quote, "오너", a.evidence)
+                if res["ok"]:
+                    moved = res.get("moved")
+                else:
+                    fail = res["why"]
+                    rp = {}
+                    review(rp, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % mine)
+                    _append_review(con, mine, rp)
+        did = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
+        if did and c.get('vectors', True):
+            try:
+                from .. import load_config
+                from .vectors import project_row, repair_rows
+                vector_cfg = load_config()
+                vector_cfg = dict(vector_cfg, record=dict(vector_cfg.get('record', {}), **c))
+                row = project_row(dict(con.execute('SELECT * FROM records WHERE page_id=?', (did['page_id'],)).fetchone()))
+                if row is not None:
+                    repair_rows([row], vector_cfg)
+            except Exception:
+                pass  # 기록은 이미 commit됐다. 벡터 실패가 등록 성공을 바꾸지 않는다.
+        print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st,
+                                             (did["status"] if did else None) or props.get("상태") or props.get("검증"),
+                                             _old_transition(moved),
+                                             ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
+        if fail:
+            print("주의: 유효로 넣지 못함(미확정) — %s" % fail, file=sys.stderr)
+            if did:
+                print("안내: 다시 rec 하지 말고 오너 원문을 찾아 `%s` 로 기존 행을 확정하세요." %
+                      (confirm_hint % did["display_id"]), file=sys.stderr)
+        if kind == '결정':
+            if suggestion_error:
+                print('연결 확인 안 함 — 색인 조회 실패')
             else:
-                fail = res["why"]
-                rp = {}
-                review(rp, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % mine)
-                _append_review(con, mine, rp)
-    did = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
-    if did and c.get('vectors', True):
-        try:
-            from .. import load_config
-            from .vectors import project_row, repair_rows
-            vector_cfg = load_config()
-            vector_cfg = dict(vector_cfg, record=dict(vector_cfg.get('record', {}), **c))
-            row = project_row(dict(con.execute('SELECT * FROM records WHERE page_id=?', (did['page_id'],)).fetchone()))
-            if row is not None:
-                repair_rows([row], vector_cfg)
-        except Exception:
-            pass  # 기록은 이미 commit됐다. 벡터 실패가 등록 성공을 바꾸지 않는다.
-    print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st,
-                                         (did["status"] if did else None) or props.get("상태") or props.get("검증"),
-                                         _old_transition(moved),
-                                         ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
-    if fail:
-        print("주의: 유효로 넣지 못함(미확정) — %s" % fail, file=sys.stderr)
-        if did:
-            print("안내: 다시 rec 하지 말고 오너 원문을 찾아 `%s` 로 기존 행을 확정하세요." %
-                  (confirm_hint % did["display_id"]), file=sys.stderr)
-    if kind == '결정':
-        if suggestion_error:
-            print('연결 확인 안 함 — 색인 조회 실패')
-        else:
-            print('연결 후보(같은 축+전역, 상위 3건):')
-            for r in suggestions:
-                print('- %s [%s] %s — history %s' % (r['display_id'], r['status'], r['title'], r['display_id']))
-            if not suggestions:
-                print('(후보 없음)')
-    if not a.no_wake:
-        wake_worker(c)
-    return 0 if st in ("기록", "대기", "중복 요청") else 1
+                print('연결 후보(같은 축+전역, 상위 3건):')
+                for r in suggestions:
+                    print('- %s [%s] %s — history %s' % (r['display_id'], r['status'], r['title'], r['display_id']))
+                if not suggestions:
+                    print('(후보 없음)')
+        if not a.no_wake:
+            wake_worker(c)
+        return 0 if st in ("기록", "대기", "중복 요청") else 1
 
 
 def _recall_text(r, p):
@@ -309,110 +307,110 @@ def cmd_recall(a, c):
     if a.axis not in axes:
         print("거부: 모르는 축 %r. 사용 가능한 축: %s" % (a.axis, ", ".join(axes)), file=sys.stderr)
         return 2
-    con = connect(c["db"])
-    from .history import is_current, origin, previous, relations, walk
-    _, history_edges = relations(con)
-    displayed = set()
-    # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
-    sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
-    kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
-    if a.note or want == "지식":
-        kinds.append(("지식", "note", sts_of["note"]))
-    if want:
-        kinds = [k for k in kinds if k[0] == want]
-    words = " ".join(a.words)
-    axes = ("미정",) if a.axis == "미정" else (a.axis, "전역")
-    out, counts = [], []
+    with closing(connect(c["db"])) as con:
+        from .history import is_current, origin, previous, relations, walk
+        _, history_edges = relations(con)
+        displayed = set()
+        # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
+        sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
+        kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
+        if a.note or want == "지식":
+            kinds.append(("지식", "note", sts_of["note"]))
+        if want:
+            kinds = [k for k in kinds if k[0] == want]
+        words = " ".join(a.words)
+        axes = ("미정",) if a.axis == "미정" else (a.axis, "전역")
+        out, counts = [], []
 
-    def ranked(rows):
-        if not words:
-            rows.sort(key=lambda r: ((local.props(r).get("date:날짜:start") or r["created_at"] or "")), reverse=True)
-            return [(None, r) for r in rows], []
-        texts = ["%s %s" % (r["title"], _recall_text(r, local.props(r))) for r in rows]
-        sc = {i: s for s, i in bm25_rank(words, [tokenize(t) for t in texts])}
-        ph = " ".join(words.split())
-        for i, t in enumerate(texts):  # 작업어가 글자 그대로 붙어 있으면 가산(예: '배포 뒤')
-            if len(a.words) > 1 and ph in " ".join(t.split()):
-                sc[i] = sc.get(i, 0) + 5.0
-        hit = sorted(sc, key=lambda i: -sc[i])
-        return [(sc[i], rows[i]) for i in hit], [rows[i] for i in range(len(rows)) if i not in sc]
+        def ranked(rows):
+            if not words:
+                rows.sort(key=lambda r: ((local.props(r).get("date:날짜:start") or r["created_at"] or "")), reverse=True)
+                return [(None, r) for r in rows], []
+            texts = ["%s %s" % (r["title"], _recall_text(r, local.props(r))) for r in rows]
+            sc = {i: s for s, i in bm25_rank(words, [tokenize(t) for t in texts])}
+            ph = " ".join(words.split())
+            for i, t in enumerate(texts):  # 작업어가 글자 그대로 붙어 있으면 가산(예: '배포 뒤')
+                if len(a.words) > 1 and ph in " ".join(t.split()):
+                    sc[i] = sc.get(i, 0) + 5.0
+            hit = sorted(sc, key=lambda i: -sc[i])
+            return [(sc[i], rows[i]) for i in hit], [rows[i] for i in range(len(rows)) if i not in sc]
 
-    def line(label, score, r):
-        p = local.props(r)
-        cond = (" · 다시 꺼낼 조건: %s" % p["다시 꺼낼 조건"]) if p.get("다시 꺼낼 조건") else ""
-        displayed.add(r['display_id'])
-        text = "- %s [%s·%s·%s] %s — %s%s | 원문 날짜: %s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
-                                                     shown_body(r, p, 200), cond, origin(con, r)[1], (p.get("근거") or "")[:120])
-        n = len(previous(r['display_id'], history_edges)) if r['db'] == 'decision' else 0
-        return text + ('\n  이전 %d건 — history %s' % (n, r['display_id']) if n else '')
+        def line(label, score, r):
+            p = local.props(r)
+            cond = (" · 다시 꺼낼 조건: %s" % p["다시 꺼낼 조건"]) if p.get("다시 꺼낼 조건") else ""
+            displayed.add(r['display_id'])
+            text = "- %s [%s·%s·%s] %s — %s%s | 원문 날짜: %s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
+                                                         shown_body(r, p, 200), cond, origin(con, r)[1], (p.get("근거") or "")[:120])
+            n = len(previous(r['display_id'], history_edges)) if r['db'] == 'decision' else 0
+            return text + ('\n  이전 %d건 — history %s' % (n, r['display_id']) if n else '')
 
-    from .usage import retro_unconfirmed_ids
-    retro = retro_unconfirmed_ids(con)  # 소급 미확정은 본 결과에서 빼고 보조 결과로
+        from .usage import retro_unconfirmed_ids
+        retro = retro_unconfirmed_ids(con)  # 소급 미확정은 본 결과에서 빼고 보조 결과로
 
-    def event(r):  # 설정 변경 사건(미확정)은 결정 목록에 안 낸다 — 방침이면 confirm(make_valid)을 거쳐 유효가 된다
-        return r["db"] == "decision" and r["kind"] == "설정 변경" and r["status"] == "미확정"
+        def event(r):  # 설정 변경 사건(미확정)은 결정 목록에 안 낸다 — 방침이면 confirm(make_valid)을 거쳐 유효가 된다
+            return r["db"] == "decision" and r["kind"] == "설정 변경" and r["status"] == "미확정"
 
-    def live(rows):  # 재추출로 거둔 행은 --closed 일 때만
-        rows = [r for r in rows if r["page_id"] not in retro and not event(r)]
-        return rows if getattr(a, "closed", False) else [r for r in rows if not local.props(r).get(RETRACT_MARK)]
+        def live(rows):  # 재추출로 거둔 행은 --closed 일 때만
+            rows = [r for r in rows if r["page_id"] not in retro and not event(r)]
+            return rows if getattr(a, "closed", False) else [r for r in rows if not local.props(r).get(RETRACT_MARK)]
 
-    total_hit = 0
-    for label, db, sts in kinds:
-        q = "SELECT * FROM records WHERE db=? AND axis IN (%s) AND status IN (%s)" % (",".join("?" * len(axes)), ",".join("?" * len(sts)))
-        rows = live([dict(r) for r in con.execute(q, (db,) + tuple(axes) + tuple(sts))])
-        hit, miss = ranked(rows)
-        total_hit += len(hit)
-        counts.append("%s %d/%d" % (label, len(hit), len(rows)))
-        out.append("## %s — %s %d건%s" % (label, "일치" if words else "전체", len(hit),
-                                          (" · 일치 없음 %d건" % len(miss)) if words else ""))
-        for _, r in hit[:a.limit]:
-            out.append(line(label, _, r))
-        if len(hit) > a.limit:
-            out.append("… 외 %d건(--limit)" % (len(hit) - a.limit))
-        if a.all and miss:
-            out.append("### %s — 일치 없음(점수 0) %d건" % (label, len(miss)))
-            out += [line(label, 0, r) for r in miss[:a.limit]]
-    aux = []
-    if a.axis != "미정":  # 축 미정 행은 보조 결과로(축을 못 정한 소급·정산 행)
+        total_hit = 0
         for label, db, sts in kinds:
-            q = "SELECT * FROM records WHERE db=? AND axis='미정' AND status IN (%s)" % ",".join("?" * len(sts))
-            rows = live([dict(r) for r in con.execute(q, (db,) + tuple(sts))])
+            q = "SELECT * FROM records WHERE db=? AND axis IN (%s) AND status IN (%s)" % (",".join("?" * len(axes)), ",".join("?" * len(sts)))
+            rows = live([dict(r) for r in con.execute(q, (db,) + tuple(axes) + tuple(sts))])
+            hit, miss = ranked(rows)
+            total_hit += len(hit)
+            counts.append("%s %d/%d" % (label, len(hit), len(rows)))
+            out.append("## %s — %s %d건%s" % (label, "일치" if words else "전체", len(hit),
+                                              (" · 일치 없음 %d건" % len(miss)) if words else ""))
+            for _, r in hit[:a.limit]:
+                out.append(line(label, _, r))
+            if len(hit) > a.limit:
+                out.append("… 외 %d건(--limit)" % (len(hit) - a.limit))
+            if a.all and miss:
+                out.append("### %s — 일치 없음(점수 0) %d건" % (label, len(miss)))
+                out += [line(label, 0, r) for r in miss[:a.limit]]
+        aux = []
+        if a.axis != "미정":  # 축 미정 행은 보조 결과로(축을 못 정한 소급·정산 행)
+            for label, db, sts in kinds:
+                q = "SELECT * FROM records WHERE db=? AND axis='미정' AND status IN (%s)" % ",".join("?" * len(sts))
+                rows = live([dict(r) for r in con.execute(q, (db,) + tuple(sts))])
+                hit, _ = ranked(rows) if words else ([], [])
+                aux += [line(label, s, r) for s, r in hit[:10]]
+        aux_retro = []
+        if retro and any(db == "decision" for _, db, _ in kinds):
+            rows = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status='미확정' AND axis IN (%s)"
+                                                 % ",".join("?" * len(axes)), tuple(axes)) if r["page_id"] in retro]
             hit, _ = ranked(rows) if words else ([], [])
-            aux += [line(label, s, r) for s, r in hit[:10]]
-    aux_retro = []
-    if retro and any(db == "decision" for _, db, _ in kinds):
-        rows = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status='미확정' AND axis IN (%s)"
-                                             % ",".join("?" * len(axes)), tuple(axes)) if r["page_id"] in retro]
-        hit, _ = ranked(rows) if words else ([], [])
-        aux_retro = [line("결정", s, r) for s, r in hit[:10]]
-    print("[recall %s %s] %s · %s · %s" % (a.axis, words, now_iso()[:16], " · ".join(counts), copy_time(con)))
-    for ln in out:
-        print(ln)
-    if aux:
-        print("## 보조: 축 미정 행 중 일치 %d건(상위 10)" % len(aux))
-        for ln in aux:
+            aux_retro = [line("결정", s, r) for s, r in hit[:10]]
+        print("[recall %s %s] %s · %s · %s" % (a.axis, words, now_iso()[:16], " · ".join(counts), copy_time(con)))
+        for ln in out:
             print(ln)
-    if aux_retro:
-        print("## 보조: 소급 미확정 결정 중 일치 %d건(상위 10, 오너 확인 전)" % len(aux_retro))
-        for ln in aux_retro:
-            print(ln)
-    decision_rows, _ = relations(con)
-    live_ids = {did for did in displayed if did in decision_rows and is_current(con, decision_rows[did])}
-    while live_ids:
-        did = min(live_ids)
-        group = walk([did], history_edges, confirmed_only=True) & live_ids
-        live_ids -= group
-        if len(group) > 1:
-            print('함께 유효 — 확인 후보: ' + ', '.join(sorted(group)))
-    if words and not total_hit:
-        print("(일치 없음 — '%s' 와 겹치는 행이 없다. 결정이 없다는 뜻은 아니다: 낱말을 바꾸거나 --all 로 전부 본다)" % words)
-    elif not words and not total_hit:
-        print("(이 축 행 없음 — 로컬 원본 기준)")
-    sys.stdout.flush()
-    with skip_locked(con), tx(con):
-        con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
-                    (now_iso(), a.axis, 1, total_hit, 1, "recall(로컬) " + words))
-    return 0
+        if aux:
+            print("## 보조: 축 미정 행 중 일치 %d건(상위 10)" % len(aux))
+            for ln in aux:
+                print(ln)
+        if aux_retro:
+            print("## 보조: 소급 미확정 결정 중 일치 %d건(상위 10, 오너 확인 전)" % len(aux_retro))
+            for ln in aux_retro:
+                print(ln)
+        decision_rows, _ = relations(con)
+        live_ids = {did for did in displayed if did in decision_rows and is_current(con, decision_rows[did])}
+        while live_ids:
+            did = min(live_ids)
+            group = walk([did], history_edges, confirmed_only=True) & live_ids
+            live_ids -= group
+            if len(group) > 1:
+                print('함께 유효 — 확인 후보: ' + ', '.join(sorted(group)))
+        if words and not total_hit:
+            print("(일치 없음 — '%s' 와 겹치는 행이 없다. 결정이 없다는 뜻은 아니다: 낱말을 바꾸거나 --all 로 전부 본다)" % words)
+        elif not words and not total_hit:
+            print("(이 축 행 없음 — 로컬 원본 기준)")
+        sys.stdout.flush()
+        with skip_locked(con), tx(con):
+            con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
+                        (now_iso(), a.axis, 1, total_hit, 1, "recall(로컬) " + words))
+        return 0
 
 
 def cmd_history(a, c):
@@ -451,8 +449,7 @@ def cmd_context(a, c):
 def cmd_done(a, c):
     """할 일 끝남(끝남 근거 필수). GitHub 닫힘만으로 쓰지 않는다 — 끝남 기준을 확인한 근거를 적는다."""
     from .rows import close_todo
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         ok, msg = close_todo(con, a.id.upper(), "끝남", a.evidence, "끝남(done)")
     print(msg)
     return 0 if ok else 1
@@ -461,8 +458,7 @@ def cmd_done(a, c):
 def cmd_drop(a, c):
     """할 일 취소 → 상태 '미실행 종결'(종결 사유 필수)."""
     from .rows import close_todo
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         ok, msg = close_todo(con, a.id.upper(), "미실행 종결", a.reason, "취소(drop)")
     print(msg)
     return 0 if ok else 1
@@ -471,8 +467,7 @@ def cmd_drop(a, c):
 def cmd_supersede(a, c):
     """옛 결정을 이미 있는 유효 결정이 대체(번복 경로와 같은 상태 전이·양쪽 관계·변경 이력)."""
     from .rows import supersede
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         ok, msg = supersede(con, a.id.upper(), a.by.upper(), a.reason,
                             partial_remaining=getattr(a, 'partial_remaining', None))
     print(msg)
@@ -482,8 +477,7 @@ def cmd_supersede(a, c):
 def cmd_retract(a, c):
     """결정 철회(중복·잘못 들어간 행): 새 행 없이 옛 행만 '철회됨'(사유 필수, 변경 이력)."""
     from .rows import retract_decision
-    con = connect(c["db"])
-    with tx(con):
+    with closing(connect(c["db"])) as con, tx(con):
         ok, msg = retract_decision(con, a.id.upper(), a.reason)
     print(msg)
     return 0 if ok else 1
@@ -492,17 +486,17 @@ def cmd_retract(a, c):
 def cmd_fill_note_content(a, c):
     """지식 행 '내용' 칸 채우기: 정산이 빠뜨린 내용을 후보 data 에서. 정식 update 경로(변경 이력)."""
     from .local import update
-    con = connect(c["db"])
-    n = 0
-    with tx(con):
-        for r in con.execute("""SELECT r.page_id, c.data FROM records r JOIN candidates c ON c.req_key=r.record_key
-                                WHERE r.db='note' AND json_extract(r.props,'$.내용') IS NULL""").fetchall():
-            v = (json.loads(r["data"] or "{}").get("content") or "").strip()
-            if v:
-                update(con, r["page_id"], {"내용": v}, "내용 채움(후보 data)")
-                n += 1
-    print("지식 행 내용 채움 %d건" % n)
-    return 0
+    with closing(connect(c["db"])) as con:
+        n = 0
+        with tx(con):
+            for r in con.execute("""SELECT r.page_id, c.data FROM records r JOIN candidates c ON c.req_key=r.record_key
+                                    WHERE r.db='note' AND json_extract(r.props,'$.내용') IS NULL""").fetchall():
+                v = (json.loads(r["data"] or "{}").get("content") or "").strip()
+                if v:
+                    update(con, r["page_id"], {"내용": v}, "내용 채움(후보 data)")
+                    n += 1
+        print("지식 행 내용 채움 %d건" % n)
+        return 0
 
 
 def _seg_ids(spec):
@@ -553,89 +547,89 @@ def _reextract(a, c):
         print("작업자가 도는 중(잠금) — 나중에 다시")
         return 1
     try:
-        con = connect(c["db"])
-        since = meta_get(con, "since") or ""
-        segs = {r["id"]: dict(r) for r in con.execute(
-            "SELECT * FROM segments WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
-        retro = any(_is_retro(s["units"], since) for s in segs.values())
-        okb, why = retro_gate(con, c) if retro else gate(c, probe_fn=logged_probe(c))
-        print("사용량 관문(%s): %s" % ("소급" if retro else "라이브", why))
-        if not okb:
-            return 1
-        if not a.keep_old:
-            print("거둠: %s" % json.dumps(retract_segments(con, ids, a.reason), ensure_ascii=False))
-        res = {"ok": 0, "fail": 0, "cost": 0.0, "held": 0}
-        for sid in ids:
-            seg = con.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
-            if not seg or seg["status"] == "성공":
-                continue
-            early = [r["id"] for r in con.execute("SELECT id FROM segments WHERE session_id=? AND id<? AND status<>'성공'",
-                                                  (seg["session_id"], sid))]
-            if early:
-                res["held"] += 1
-                print("구간 %d 건너뜀: 같은 세션 앞 구간 %s 가 아직 미처리(순서)" % (sid, early[:5]))
-                continue
-            kind = "retro" if _is_retro(seg["units"], since) else "live"
-            try:
-                k, meta = extract_segment(con, c, dict(seg))
-                res["ok"] += 1
-                res["cost"] += meta.get("cost") or 0
-                if meta.get("calls", 1):
-                    log_call(con, kind, meta.get("rate"), sid)
-                w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
-                print("구간 %d: 후보 %d · 5시간 %s" % (sid, k, w.get("utilization")))
-                if w.get("utilization") is not None and 100 * w["utilization"] >= a.five_hour_stop:
-                    print("5시간 창 %d%% — 멈춤(남은 구간은 '대기')" % round(100 * w["utilization"]))
-                    break
-                over = rate_over(c, meta.get("rate"))  # 회차 중 주간 85%·5시간 상한
-                if over:
-                    print("사용량 예산: %s — 멈춤(남은 구간은 '대기')" % over)
-                    break
-            except (ClaudeError, ValueError, KeyError, TypeError) as e:
-                res["fail"] += 1
-                with tx(con):
-                    con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
-                                ("%s: %s" % (getattr(e, "kind", "파싱 실패"), str(e)[:300]), now_iso(), sid))
-                    log_call(con, kind + "-실패", getattr(e, "rate", None), sid)
-                print("구간 %d 실패: %s" % (sid, str(e)[:200]))
-        merge_captures(con, c)
-        res["rows"] = plan_rows(con, c, allow_ids(con, c))
-        res["cost"] = round(res["cost"], 4)
-        print(json.dumps(res, ensure_ascii=False))
-        return 0 if not res["fail"] else 1
+        with closing(connect(c["db"])) as con:
+            since = meta_get(con, "since") or ""
+            segs = {r["id"]: dict(r) for r in con.execute(
+                "SELECT * FROM segments WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
+            retro = any(_is_retro(s["units"], since) for s in segs.values())
+            okb, why = retro_gate(con, c) if retro else gate(c, probe_fn=logged_probe(c))
+            print("사용량 관문(%s): %s" % ("소급" if retro else "라이브", why))
+            if not okb:
+                return 1
+            if not a.keep_old:
+                print("거둠: %s" % json.dumps(retract_segments(con, ids, a.reason), ensure_ascii=False))
+            res = {"ok": 0, "fail": 0, "cost": 0.0, "held": 0}
+            for sid in ids:
+                seg = con.execute("SELECT * FROM segments WHERE id=?", (sid,)).fetchone()
+                if not seg or seg["status"] == "성공":
+                    continue
+                early = [r["id"] for r in con.execute("SELECT id FROM segments WHERE session_id=? AND id<? AND status<>'성공'",
+                                                      (seg["session_id"], sid))]
+                if early:
+                    res["held"] += 1
+                    print("구간 %d 건너뜀: 같은 세션 앞 구간 %s 가 아직 미처리(순서)" % (sid, early[:5]))
+                    continue
+                kind = "retro" if _is_retro(seg["units"], since) else "live"
+                try:
+                    k, meta = extract_segment(con, c, dict(seg))
+                    res["ok"] += 1
+                    res["cost"] += meta.get("cost") or 0
+                    if meta.get("calls", 1):
+                        log_call(con, kind, meta.get("rate"), sid)
+                    w = ((meta.get("rate") or {}).get("unifiedWindows") or {}).get("five_hour") or {}
+                    print("구간 %d: 후보 %d · 5시간 %s" % (sid, k, w.get("utilization")))
+                    if w.get("utilization") is not None and 100 * w["utilization"] >= a.five_hour_stop:
+                        print("5시간 창 %d%% — 멈춤(남은 구간은 '대기')" % round(100 * w["utilization"]))
+                        break
+                    over = rate_over(c, meta.get("rate"))  # 회차 중 주간 85%·5시간 상한
+                    if over:
+                        print("사용량 예산: %s — 멈춤(남은 구간은 '대기')" % over)
+                        break
+                except (ClaudeError, ValueError, KeyError, TypeError) as e:
+                    res["fail"] += 1
+                    with tx(con):
+                        con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
+                                    ("%s: %s" % (getattr(e, "kind", "파싱 실패"), str(e)[:300]), now_iso(), sid))
+                        log_call(con, kind + "-실패", getattr(e, "rate", None), sid)
+                    print("구간 %d 실패: %s" % (sid, str(e)[:200]))
+            merge_captures(con, c)
+            res["rows"] = plan_rows(con, c, allow_ids(con, c))
+            res["cost"] = round(res["cost"], 4)
+            print(json.dumps(res, ensure_ascii=False))
+            return 0 if not res["fail"] else 1
     finally:
         os.close(fd)
 
 
 def cmd_show(a, c):
     from .local import get
-    con = connect(c["db"])
-    r = get(con, a.id.upper())
-    if not r:
-        print("없음: %s" % a.id)
-        return 1
-    p = local.props(r)
-    print("%s [%s · %s · %s] %s" % (r["display_id"], r["db"], r["status"], r["axis"], r["title"]))
-    for k, v in p.items():
-        if v not in ("", None, [], "__NO__") and k not in ("제목",):
-            print("  %s: %s" % (k, v))
-    if r["body"]:
-        print("--- 본문\n" + r["body"])
-    return 0
+    with closing(connect(c["db"])) as con:
+        r = get(con, a.id.upper())
+        if not r:
+            print("없음: %s" % a.id)
+            return 1
+        p = local.props(r)
+        print("%s [%s · %s · %s] %s" % (r["display_id"], r["db"], r["status"], r["axis"], r["title"]))
+        for k, v in p.items():
+            if v not in ("", None, [], "__NO__") and k not in ("제목",):
+                print("  %s: %s" % (k, v))
+        if r["body"]:
+            print("--- 본문\n" + r["body"])
+        return 0
 
 
 def cmd_note_verify(a, c):
     """로컬 지식 행을 검증됨으로(주간 검토·허브). 종류가 TIL·트러블슈팅·정책이면 다음 야간에 노션으로 발행된다."""
     from .local import get, update
-    con = connect(c["db"])
-    r = get(con, a.id.upper())
-    if not r or r["db"] != "note":
-        print("지식 행 아님: %s" % a.id)
-        return 1
-    with tx(con):
-        update(con, r["page_id"], {"검증": "검증됨"}, "검증")
-    print("%s 검증됨 (%s)" % (r["page_id"], r["kind"]))
-    return 0
+    with closing(connect(c["db"])) as con:
+        r = get(con, a.id.upper())
+        if not r or r["db"] != "note":
+            print("지식 행 아님: %s" % a.id)
+            return 1
+        with tx(con):
+            update(con, r["page_id"], {"검증": "검증됨"}, "검증")
+        print("%s 검증됨 (%s)" % (r["page_id"], r["kind"]))
+        return 0
 
 
 def cmd_confirm(a, c):
@@ -644,26 +638,26 @@ def cmd_confirm(a, c):
     번복·철회에서 온 행이면 옛 행 전이도 같이. 변경 이력(changelog)에 남는다."""
     from .local import get
     from .rows import make_valid
-    con = connect(c["db"])
-    r = get(con, a.id.upper())
-    if not r or r["db"] != "decision":
-        print("결정 행 아님: %s" % a.id)
-        return 1
-    if a.decider == "오너" and not (a.quote or "").strip():
-        print("거부: 오너 확정은 --quote(오너 원문 인용)가 있어야 한다 — 오너 말이 없으면 --decider 허브 --evidence ..")
-        return 1
-    with tx(con):
-        res = make_valid(con, c, r["page_id"], a.quote, a.decider, a.evidence, session=a.session or None,
-                         uuid=a.message_uuid or None)
-    if not res["ok"]:
-        print("유효로 못 올림: %s" % res["why"])
-        return 1
-    r = get(con, r["page_id"])
-    p = local.props(r)
-    print("%s 유효 (결정자 %s%s · 남은 검토 사유: %s)" % (r["page_id"], a.decider,
-                                                 _old_transition(res.get("moved")),
-                                                 p.get("검토 사유") or "없음"))
-    return 0
+    with closing(connect(c["db"])) as con:
+        r = get(con, a.id.upper())
+        if not r or r["db"] != "decision":
+            print("결정 행 아님: %s" % a.id)
+            return 1
+        if a.decider == "오너" and not (a.quote or "").strip():
+            print("거부: 오너 확정은 --quote(오너 원문 인용)가 있어야 한다 — 오너 말이 없으면 --decider 허브 --evidence ..")
+            return 1
+        with tx(con):
+            res = make_valid(con, c, r["page_id"], a.quote, a.decider, a.evidence, session=a.session or None,
+                             uuid=a.message_uuid or None)
+        if not res["ok"]:
+            print("유효로 못 올림: %s" % res["why"])
+            return 1
+        r = get(con, r["page_id"])
+        p = local.props(r)
+        print("%s 유효 (결정자 %s%s · 남은 검토 사유: %s)" % (r["page_id"], a.decider,
+                                                     _old_transition(res.get("moved")),
+                                                     p.get("검토 사유") or "없음"))
+        return 0
 
 
 class _Abort(Exception):
@@ -674,22 +668,22 @@ def cmd_demote(a, c):
     """유효 결정 → 미확정(검토 담당 허브). 소급에서 잘못 유효가 된 행을 되돌리는 정식 경로.
     ID 여러 개(쉼표)는 한 트랜잭션 — 하나라도 거부되면 아무것도 바꾸지 않는다."""
     from .rows import demote_decision
-    con = connect(c["db"])
-    ids = [x.strip().upper() for x in a.id.split(",") if x.strip()]
-    msgs = []
-    try:
-        with tx(con):
-            for did in ids:
-                ok, msg = demote_decision(con, did, a.reason, owner=a.owner)
-                msgs.append(msg)
-                if not ok:
-                    raise _Abort(msg)
-    except _Abort as e:
-        print("거부(아무것도 안 바꿈): %s" % e)
-        return 1
-    for msg in msgs:
-        print(msg)
-    return 0
+    with closing(connect(c["db"])) as con:
+        ids = [x.strip().upper() for x in a.id.split(",") if x.strip()]
+        msgs = []
+        try:
+            with tx(con):
+                for did in ids:
+                    ok, msg = demote_decision(con, did, a.reason, owner=a.owner)
+                    msgs.append(msg)
+                    if not ok:
+                        raise _Abort(msg)
+        except _Abort as e:
+            print("거부(아무것도 안 바꿈): %s" % e)
+            return 1
+        for msg in msgs:
+            print(msg)
+        return 0
 
 
 def cmd_unblock(a, c):
@@ -703,20 +697,20 @@ def cmd_unblock(a, c):
     if not (a.reason or "").strip():
         print("거부: --reason(무엇을 고쳤나) 이 비었다", file=sys.stderr)
         return 1
-    con = connect(c["db"])
-    n = 0
-    with tx(con):
-        for i in ids:
-            r = con.execute("SELECT status FROM segments WHERE id=?", (i,)).fetchone()
-            if not r or r["status"] != BLOCKED:
-                print("구간 %d: 차단 아님(%s) — 건너뜀" % (i, r["status"] if r else "없음"))
-                continue
-            con.execute("UPDATE segments SET status='대기', attempts=0, reason=?, updated_at=? WHERE id=?",
-                        ("재시작(unblock): " + a.reason, now_iso(), i))
-            changelog(con, "구간 재시작(unblock)", "seg:%d" % i, {"reason": a.reason})
-            n += 1
-    print("재시작 %d구간" % n)
-    return 0 if n else 1
+    with closing(connect(c["db"])) as con:
+        n = 0
+        with tx(con):
+            for i in ids:
+                r = con.execute("SELECT status FROM segments WHERE id=?", (i,)).fetchone()
+                if not r or r["status"] != BLOCKED:
+                    print("구간 %d: 차단 아님(%s) — 건너뜀" % (i, r["status"] if r else "없음"))
+                    continue
+                con.execute("UPDATE segments SET status='대기', attempts=0, reason=?, updated_at=? WHERE id=?",
+                            ("재시작(unblock): " + a.reason, now_iso(), i))
+                changelog(con, "구간 재시작(unblock)", "seg:%d" % i, {"reason": a.reason})
+                n += 1
+        print("재시작 %d구간" % n)
+        return 0 if n else 1
 
 
 def cmd_retry_queue(a, c):
@@ -873,23 +867,23 @@ def cmd_reorder_mark(a, c):
     """같은 세션에서 앞 구간이 미처리인데 뒤 구간이 이미 성공한 경우(순서 역전)를 찾아 '앞 구간 처리 뒤 재추출' 표시를 남긴다.
     실제 재추출은 작업자가 앞 구간을 다 처리한 뒤 순서대로(모델 호출은 그때). --apply 없으면 미리보기."""
     from .worker import Locked, acquire, mark_reordered
-    con = connect(c["db"])
-    fd = None
-    if a.apply:
+    with closing(connect(c["db"])) as con:
+        fd = None
+        if a.apply:
+            try:
+                fd = acquire(c)
+            except Locked:
+                print("작업자가 도는 중(잠금) — 나중에 다시")
+                return 1
         try:
-            fd = acquire(c)
-        except Locked:
-            print("작업자가 도는 중(잠금) — 나중에 다시")
-            return 1
-    try:
-        out = mark_reordered(con, apply=a.apply)
-    finally:
-        if fd is not None:
-            os.close(fd)
-    for sess, sid, early in out:
-        print("세션 %s · 뒤 구간 %d (앞 미처리 %d개: %s~%s)" % (sess[:8], sid, len(early), early[0], early[-1]))
-    print("%s %d개" % ("표시함" if a.apply else "(미리보기) 표시할 구간", len(out)))
-    return 0
+            out = mark_reordered(con, apply=a.apply)
+        finally:
+            if fd is not None:
+                os.close(fd)
+        for sess, sid, early in out:
+            print("세션 %s · 뒤 구간 %d (앞 미처리 %d개: %s~%s)" % (sess[:8], sid, len(early), early[0], early[-1]))
+        print("%s %d개" % ("표시함" if a.apply else "(미리보기) 표시할 구간", len(out)))
+        return 0
 
 
 def cmd_set_axis(a, c):
@@ -900,22 +894,22 @@ def cmd_set_axis(a, c):
     if a.axis not in c["axes"]:
         print("축 목록에 없음: %s (가능: %s)" % (a.axis, ", ".join(c["axes"])))
         return 1
-    con = connect(c["db"])
-    r = get(con, a.id.upper())
-    if not r:
-        print("없음: %s" % a.id)
-        return 1
-    with tx(con):
-        res = change_axis(con, r["page_id"], a.axis, "축 변경(set-axis)")
-    print("%s 축 %s → %s (남은 검토 사유: %s)%s" % (r["page_id"], res["old"], a.axis, " / ".join(res["left"]) or "없음",
-                                               " — 소급 전역 정책: 유효 → 미확정(허브 확인)" if res["held"] else ""))
-    return 0
+    with closing(connect(c["db"])) as con:
+        r = get(con, a.id.upper())
+        if not r:
+            print("없음: %s" % a.id)
+            return 1
+        with tx(con):
+            res = change_axis(con, r["page_id"], a.axis, "축 변경(set-axis)")
+        print("%s 축 %s → %s (남은 검토 사유: %s)%s" % (r["page_id"], res["old"], a.axis, " / ".join(res["left"]) or "없음",
+                                                   " — 소급 전역 정책: 유효 → 미확정(허브 확인)" if res["held"] else ""))
+        return 0
 
 
 def cmd_import(a, c):
     from . import importer
-    con = connect(c["db"])
     cb = []
+    con = connect(c["db"])
     try:
         importer.check_overwrite(con, a.overwrite)
         data = importer.read_all(c, cb, page_size=a.page_size)
@@ -945,14 +939,14 @@ def cmd_import(a, c):
 
 def cmd_status(a, c):
     from .status import summary_lines
-    con = connect(c["db"])
-    for ln in summary_lines(con, c):
-        print(ln)
-    print("기준 시각(since): %s · 마지막 실행: %s · 마지막 사본: %s" % (meta_get(con, "since"), meta_get(con, "last_run"),
-                                                            meta_get(con, "last_sync")))
-    for r in con.execute("SELECT stage, err_kind, detail, updated_at FROM worker_state WHERE err_kind IS NOT NULL"):
-        print("실패 %s · %s · %s · %s" % (r["stage"], r["err_kind"], r["updated_at"][:16], (r["detail"] or "")[:200]))
-    return 0
+    with closing(connect(c["db"])) as con:
+        for ln in summary_lines(con, c):
+            print(ln)
+        print("기준 시각(since): %s · 마지막 실행: %s · 마지막 사본: %s" % (meta_get(con, "since"), meta_get(con, "last_run"),
+                                                                meta_get(con, "last_sync")))
+        for r in con.execute("SELECT stage, err_kind, detail, updated_at FROM worker_state WHERE err_kind IS NOT NULL"):
+            print("실패 %s · %s · %s · %s" % (r["stage"], r["err_kind"], r["updated_at"][:16], (r["detail"] or "")[:200]))
+        return 0
 
 
 def _has_refusals(counts):
@@ -962,70 +956,70 @@ def _has_refusals(counts):
 def cmd_review(a, c):
     """주간 검토: 모델 판정(지식 초안 검증·놓친 결정 찾기, 사용량 예산 안) + 기계 부분(확인 필요·인용 불일치·안 묶인 훅 후보·실패 구간)."""
     from .. import DATA
-    con = connect(c["db"])
-    out = ["# 주간 검토 %s" % today(), ""]
-    code = 0
-    if not getattr(a, "no_model", False):
-        from . import review
-        try:
-            res = review.run(con, c)
-        except Exception as e:
-            res = {"error": str(e)[:300] or type(e).__name__}
-        skip = res.get("skip", "")
-        if skip.startswith("작업자가 돌고 있음"):
-            code = 3
-        elif (res.get("error") or (skip and skip != "전체 추출 꺼짐(설정)")
-              or ("budget" in res and "notes" not in res)
-              or _has_refusals(res.get("publish_queue", {}))
-              or res.get("missed", {}).get("응답 누락")
-              or any(isinstance(v, dict) and v.get("fail") for v in res.values())):
-            code = 1
-        out.append("## 모델 판정")
-        out.append("- 예산: %s" % res.get("budget"))
-        for k in ("skip", "error"):
-            if res.get(k):
-                out.append("- %s: %s" % (k, res[k]))
-        if "notes" in res:
-            n = res["notes"]
-            out.append("- 지식 초안 %d건 → 검증됨 %d · 반려 %d · 실패 %d" % (n["want"], n["검증됨"], n["반려"], n["fail"]))
-        if "dups" in res:
-            d = res["dups"]
-            out.append("- 중복 의심(둘 다 유효) %d쌍 → 하나 철회 %d · 다른 결정 %d · 허브 몫 %d · 실패 %d" % (
-                d["want"], d["철회"], d["다른 결정"], d["허브 몫"], d["fail"]))
-        if "missed" in res:
-            m = res["missed"]
-            out.append("- 이어지지 않은 오너 메시지 %d개(조각 %d) → 놓친 결정·할 일 %d건(미확정·확인 필요로 기록) · 응답 누락 %d(그 입력에서 멈춤)" % (
-                m["messages"], m.get("pieces", 0), m["missed"], m.get("응답 누락", 0)))
-        if "publish_queue" in res:
-            out.append("- 노션 발행 대기열: %s" % res["publish_queue"])
-        out.append("- 비용(목록가) $%s" % res.get("cost", 0))
-        out.append("")
-    out.append("## 확인 필요(로컬 원본, 담당별)")
-    for r in con.execute("""SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요'
-                          AND NOT (db='todo' AND COALESCE(status,'') IN ('기다림','보류(조건 부족)')) GROUP BY review_owner"""):
-        out.append("- %s %d건 · 가장 오래된 %s" % (r["review_owner"] or "미정", r["n"], r["d"]))
-    out.append("\n## 지난 7일 후보 → 상태")
-    for r in con.execute("SELECT status, COUNT(*) n FROM candidates WHERE created_at >= date('now','-7 day') GROUP BY status"):
-        out.append("- %s %d" % (r["status"], r["n"]))
-    out.append("\n## 원문과 글자 그대로 안 맞는 인용")
-    for r in con.execute("SELECT id, src_uuid, substr(quote,1,80) q FROM candidates WHERE data LIKE '%_quote_mismatch%' AND created_at >= date('now','-7 day')"):
-        out.append("- 후보 %d · %s · %s" % (r["id"], r["src_uuid"], r["q"]))
-    out.append("\n## 아직 메시지와 안 이어진 훅 후보(승인 신호·선택지 답)")
-    for r in con.execute("SELECT id, path, session_id, ts, answer_text FROM captures WHERE answer_uuid IS NULL"):
-        out.append("- %d %s 세션 %s %s “%s”" % (r["id"], r["path"], (r["session_id"] or "")[:8], (r["ts"] or "")[:16], (r["answer_text"] or "")[:40]))
-    out.append("\n## 실패 구간")
-    for r in con.execute("SELECT id, file, reason, attempts FROM segments WHERE status='실패'"):
-        out.append("- 구간 %d (%d회) %s · %s" % (r["id"], r["attempts"], os.path.basename(r["file"] or ""), r["reason"]))
-    out.append("\n## 거부·실패 대기열")
-    for r in con.execute("SELECT id, status, db, last_error FROM queue WHERE status IN ('검사 거부','대상 거부','실패','오너 편집')"):
-        out.append("- %d %s %s · %s" % (r["id"], r["status"], r["db"], (r["last_error"] or "")[:160]))
-    d = os.path.join(DATA, "record")
-    os.makedirs(d, exist_ok=True)
-    p = os.path.join(d, "review-%s.md" % today())
-    with open(p, "w", encoding="utf-8") as f:
-        f.write("\n".join(out) + "\n")
-    print(p)
-    return code
+    with closing(connect(c["db"])) as con:
+        out = ["# 주간 검토 %s" % today(), ""]
+        code = 0
+        if not getattr(a, "no_model", False):
+            from . import review
+            try:
+                res = review.run(con, c)
+            except Exception as e:
+                res = {"error": str(e)[:300] or type(e).__name__}
+            skip = res.get("skip", "")
+            if skip.startswith("작업자가 돌고 있음"):
+                code = 3
+            elif (res.get("error") or (skip and skip != "전체 추출 꺼짐(설정)")
+                  or ("budget" in res and "notes" not in res)
+                  or _has_refusals(res.get("publish_queue", {}))
+                  or res.get("missed", {}).get("응답 누락")
+                  or any(isinstance(v, dict) and v.get("fail") for v in res.values())):
+                code = 1
+            out.append("## 모델 판정")
+            out.append("- 예산: %s" % res.get("budget"))
+            for k in ("skip", "error"):
+                if res.get(k):
+                    out.append("- %s: %s" % (k, res[k]))
+            if "notes" in res:
+                n = res["notes"]
+                out.append("- 지식 초안 %d건 → 검증됨 %d · 반려 %d · 실패 %d" % (n["want"], n["검증됨"], n["반려"], n["fail"]))
+            if "dups" in res:
+                d = res["dups"]
+                out.append("- 중복 의심(둘 다 유효) %d쌍 → 하나 철회 %d · 다른 결정 %d · 허브 몫 %d · 실패 %d" % (
+                    d["want"], d["철회"], d["다른 결정"], d["허브 몫"], d["fail"]))
+            if "missed" in res:
+                m = res["missed"]
+                out.append("- 이어지지 않은 오너 메시지 %d개(조각 %d) → 놓친 결정·할 일 %d건(미확정·확인 필요로 기록) · 응답 누락 %d(그 입력에서 멈춤)" % (
+                    m["messages"], m.get("pieces", 0), m["missed"], m.get("응답 누락", 0)))
+            if "publish_queue" in res:
+                out.append("- 노션 발행 대기열: %s" % res["publish_queue"])
+            out.append("- 비용(목록가) $%s" % res.get("cost", 0))
+            out.append("")
+        out.append("## 확인 필요(로컬 원본, 담당별)")
+        for r in con.execute("""SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요'
+                              AND NOT (db='todo' AND COALESCE(status,'') IN ('기다림','보류(조건 부족)')) GROUP BY review_owner"""):
+            out.append("- %s %d건 · 가장 오래된 %s" % (r["review_owner"] or "미정", r["n"], r["d"]))
+        out.append("\n## 지난 7일 후보 → 상태")
+        for r in con.execute("SELECT status, COUNT(*) n FROM candidates WHERE created_at >= date('now','-7 day') GROUP BY status"):
+            out.append("- %s %d" % (r["status"], r["n"]))
+        out.append("\n## 원문과 글자 그대로 안 맞는 인용")
+        for r in con.execute("SELECT id, src_uuid, substr(quote,1,80) q FROM candidates WHERE data LIKE '%_quote_mismatch%' AND created_at >= date('now','-7 day')"):
+            out.append("- 후보 %d · %s · %s" % (r["id"], r["src_uuid"], r["q"]))
+        out.append("\n## 아직 메시지와 안 이어진 훅 후보(승인 신호·선택지 답)")
+        for r in con.execute("SELECT id, path, session_id, ts, answer_text FROM captures WHERE answer_uuid IS NULL"):
+            out.append("- %d %s 세션 %s %s “%s”" % (r["id"], r["path"], (r["session_id"] or "")[:8], (r["ts"] or "")[:16], (r["answer_text"] or "")[:40]))
+        out.append("\n## 실패 구간")
+        for r in con.execute("SELECT id, file, reason, attempts FROM segments WHERE status='실패'"):
+            out.append("- 구간 %d (%d회) %s · %s" % (r["id"], r["attempts"], os.path.basename(r["file"] or ""), r["reason"]))
+        out.append("\n## 거부·실패 대기열")
+        for r in con.execute("SELECT id, status, db, last_error FROM queue WHERE status IN ('검사 거부','대상 거부','실패','오너 편집')"):
+            out.append("- %d %s %s · %s" % (r["id"], r["status"], r["db"], (r["last_error"] or "")[:160]))
+        d = os.path.join(DATA, "record")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, "review-%s.md" % today())
+        with open(p, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+        print(p)
+        return code
 
 
 def _worker_exit_code(c, result, started):
@@ -1196,12 +1190,14 @@ def main(argv=None):
         if a.enable:
             c = dict(c, search_text=dict(search_text_options(c), enabled=True))
         # dry-run/꺼짐은 스키마 생성·DB journal 변경조차 하지 않는다.
-        if a.dry_run or not search_text_options(c)['enabled']:
+        readonly = a.dry_run or not search_text_options(c)['enabled']
+        if readonly:
             con = sqlite3.connect('file:' + quote(os.path.abspath(os.path.expanduser(c['db']))) + '?mode=ro', uri=True)
-            con.row_factory = sqlite3.Row
         else:
             con = connect(c['db'])
         try:
+            if readonly:
+                con.row_factory = sqlite3.Row
             ids = [x for part in a.ids for x in part.split(',') if x] if a.ids is not None else None
             result = backfill(con, c, limit=a.limit, dry_run=a.dry_run, ids=ids, sample=a.sample, seed=a.seed,
                               review_out=a.review_out)
@@ -1251,14 +1247,14 @@ def main(argv=None):
     if a.cmd == "review":
         return cmd_review(a, c)
     if a.cmd == "init":
-        con = connect(c["db"])
-        cur = meta_get(con, "since")
-        if cur and not a.since:
-            print("since 이미 %s" % cur)
+        with closing(connect(c["db"])) as con:
+            cur = meta_get(con, "since")
+            if cur and not a.since:
+                print("since 이미 %s" % cur)
+                return 0
+            meta_set(con, "since", a.since or now_iso())
+            print("since = %s" % meta_get(con, "since"))
             return 0
-        meta_set(con, "since", a.since or now_iso())
-        print("since = %s" % meta_get(con, "since"))
-        return 0
 
 
 if __name__ == "__main__":

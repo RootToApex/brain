@@ -252,14 +252,15 @@ def _run(c, no_sync, extract, send):
         fd = acquire(c)
     except Locked:
         return {"skip": "이미 실행 중"}
-    t0 = time.time()
-    stop_at = t0 + c["run_max_sec"]
-    con = connect(c["db"])
-    res = {"cost": 0.0}
-    if not llm_extract:
-        res["extract"] = "전체 추출 꺼짐(설정)"
-    cost_box = []
+    con = None
     try:
+        t0 = time.time()
+        stop_at = t0 + c["run_max_sec"]
+        con = connect(c["db"])
+        res = {"cost": 0.0}
+        if not llm_extract:
+            res["extract"] = "전체 추출 꺼짐(설정)"
+        cost_box = []
         prev = meta_get(con, "run_open")
         if prev:  # 직전 실행이 끝 표시 없이 멈췄다(강제 종료·잠자기 중 종료 등)
             stage_err(con, "작업자", "중단", "직전 실행 %s 이 끝나지 않음" % prev)
@@ -596,5 +597,8 @@ def _run(c, no_sync, extract, send):
         log(c, "worker %s" % res)
         return res
     finally:
-        con.close()
-        os.close(fd)
+        try:
+            if con is not None:
+                con.close()
+        finally:
+            os.close(fd)
