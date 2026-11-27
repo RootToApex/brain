@@ -9,6 +9,7 @@ import re
 from . import now_iso, parse_ts, today
 from .check import check_payload
 from .db import bump, changelog, tx
+from .local import props as row_props
 from ..text import jaccard, trigrams
 
 DB_OF = {"결정": "decision", "번복": "decision", "철회": "decision", "미결 논의": "decision",
@@ -49,9 +50,17 @@ def evidence(cand):
                                           _date(cand.get("ts")), q)
 
 
+def merge_reasons(old, add="", drop_prefixes=()):
+    """검토 사유를 순서대로 읽고 지정한 접두사의 기존 사유를 뺀다."""
+    left = [reason for reason in (old or "").split(" / ") if reason and not reason.startswith(drop_prefixes)]
+    if add:
+        left.append(add)
+    return left
+
+
 def review(props, reason, owner="주간 검토", nxt=REVIEW_NEXT):
     props["검토"] = "확인 필요"
-    props["검토 사유"] = ((props.get("검토 사유") + " / ") if props.get("검토 사유") else "") + reason
+    props["검토 사유"] = " / ".join(merge_reasons(props.get("검토 사유"), reason))
     props["검토 담당"] = owner
     props["검토 다음 행동"] = nxt
     props["date:검토 올린 날:start"] = today()
@@ -102,7 +111,7 @@ def retro_global_policy(retro, axis):
 def is_retro_row(con, r):
     """이 행이 소급(수집 기준 시각 since 이전 원문)에서 나왔나: props.소급, 또는 이어진 후보의 원문 ts < since(usage.retro_unconfirmed_ids 와 같은 판별)."""
     from .db import meta_get
-    p = json.loads(r.get("props") or "{}")
+    p = row_props(r)
     if p.get("소급") is not None:
         return True
     since = meta_get(con, "since")
@@ -118,10 +127,10 @@ def change_axis(con, rid, axis, why):
     → dict(old, left(남은 검토 사유), held(정책으로 미확정이 됐나))."""
     from . import local
     r = local.get(con, rid)
-    p = json.loads(r["props"] or "{}")
+    p = row_props(r)
     up = {"축": axis}
-    reasons = [x for x in (p.get("검토 사유") or "").split(" / ") if x]
-    left = [x for x in reasons if not x.startswith("축 판정 안 됨")]
+    reasons = merge_reasons(p.get("검토 사유"))
+    left = merge_reasons(p.get("검토 사유"), drop_prefixes=("축 판정 안 됨",))
     if len(left) != len(reasons):
         if left:
             up["검토 사유"] = " / ".join(left)
@@ -131,9 +140,8 @@ def change_axis(con, rid, axis, why):
     if r["db"] == "decision" and r["status"] == "유효" and is_retro_row(con, r):
         block, reason, owner = retro_global_policy(True, axis)
         if block:
-            rp = {}
+            rp = {"검토 사유": " / ".join(left)}
             review(rp, reason, owner=owner, nxt="원문을 보고 brain-rec confirm(오너 인용) 또는 retract")
-            rp["검토 사유"] = " / ".join(left + [rp["검토 사유"]])
             up.update(rp)
             if not p.get("대체한 결정"):  # 다른 행을 대체한 행은 상태를 두고 허브 확인만(demote 와 같은 이유 — 옛 행 상태가 어긋난다)
                 up["상태"] = "미확정"
@@ -181,7 +189,7 @@ def make_valid(con, c, row, quote, decider, evidence, session=None, uuid=None):
             return {"ok": False, "why": "결정자 허브는 근거(evidence)가 있어야 한다"}
     else:
         return {"ok": False, "why": "결정자는 오너 또는 허브(%s)" % decider}
-    p = json.loads(r["props"] or "{}")
+    p = row_props(r)
     target = None
     tdata = json.loads(cd.get("data") or "{}")
     if cd.get("kind") in ("번복", "철회") or (cd.get('kind') == '결정' and tdata.get('supersedes')):
@@ -201,7 +209,7 @@ def make_valid(con, c, row, quote, decider, evidence, session=None, uuid=None):
     up = {"상태": "유효", "결정자": [decider], "확정 근거": evidence}
     if ver:
         up["확정 인용"] = "“%s” (메시지 %s)" % (re.sub(r"\s+", " ", q)[:300], ver.get("uuid") or "-")
-    left = [x for x in (p.get("검토 사유") or "").split(" / ") if x and not x.startswith(VALID_CLEAR)]
+    left = merge_reasons(p.get("검토 사유"), drop_prefixes=VALID_CLEAR)
     if left:
         up["검토 사유"] = " / ".join(left)
     else:
@@ -222,15 +230,13 @@ def demote_decision(con, did, reason, owner="허브"):
         return False, "결정 행 아님: %s" % did
     if r["status"] != "유효":
         return False, "%s 는 %s — 유효만 되돌린다" % (did, r["status"])
-    p = json.loads(r["props"] or "{}")
+    p = row_props(r)
     if p.get("대체한 결정"):
         return False, "%s 는 %s 를 대체했다 — 되돌리면 옛 행 상태가 어긋난다(손으로 확인)" % (did, p["대체한 결정"])
     if not (reason or "").strip():
         return False, "사유가 비었다"
-    up = {"상태": "미확정"}
+    up = {"상태": "미확정", "검토 사유": p.get("검토 사유")}
     review(up, reason, owner=owner, nxt="원문을 보고 brain-rec confirm(오너 인용) 또는 retract")
-    if p.get("검토 사유"):
-        up["검토 사유"] = p["검토 사유"] + " / " + up["검토 사유"]
     local.update(con, r["page_id"], up, "미확정으로(demote)")
     return True, "%s 유효 → 미확정 (%s)" % (did, reason)
 
@@ -243,7 +249,7 @@ def _waiting_dates(con, day):
     from .check import missing_fields
     ready, incomplete = [], 0
     for r in con.execute("SELECT * FROM records WHERE db='todo' AND status='기다림'"):
-        p = json.loads(r["props"] or "{}")
+        p = row_props(r)
         date = (p.get("시작 날짜") or "").strip()
         if date and date <= day and is_active(dict(r), p):
             if missing_fields("todo", p):
@@ -274,7 +280,7 @@ def waiting_lines(con):
         lines.append("날짜 지났으나 조건 부족 %d건" % incomplete)
     conditions = []
     for r in con.execute("SELECT * FROM records WHERE db='todo' AND status='기다림' ORDER BY display_id"):
-        p = json.loads(r["props"] or "{}")
+        p = row_props(r)
         if (p.get("시작 조건") or "").strip() and is_active(dict(r), p):
             conditions.append((r, p))
     lines.append("기다리는 일 %d건(조건형)" % len(conditions))
@@ -289,7 +295,7 @@ def waiting_lines(con):
 def is_active(r, p=None):
     """주입·recall 기본 결과에 낼 행인가: 반려 지식·철회됨·대체됨·미실행 종결·끝남·재추출로 거둔 행은 빼고 옵션으로만.
     (노션에서 가져온 조사·운영법 지식처럼 검증 칸이 없는 행은 살아 있는 것으로 본다.)"""
-    p = p if p is not None else json.loads(r.get("props") or "{}")
+    p = p if p is not None else row_props(r)
     return r.get("status") not in CLOSED_STATUS.get(r.get("db"), ()) and not p.get(RETRACT_MARK)
 
 
@@ -412,7 +418,7 @@ def local_target(con, uuid, related):
 
 def retired(r, p=None):
     """철회됨 결정 · 재추출로 거둔 행."""
-    p = p if p is not None else json.loads(r.get("props") or "{}")
+    p = p if p is not None else row_props(r)
     return r.get("status") == "철회됨" or bool(p.get(RETRACT_MARK))
 
 
@@ -428,7 +434,7 @@ def similar(con, db, text, thr=0.6, title=None, c=None):
     tt = trigrams(title or "")
     best = (0, None)
     for r in _copy_rows(con, db):
-        p = json.loads(r["props"] or "{}")
+        p = row_props(r)
         if retired(r, p):
             continue  # 거둔 행과 같은 문구를 다시 정하면 새 행이다(재채택·재추출)
         s = jaccard(tg, trigrams("%s %s" % (r["title"], p.get("내용", "") or p.get("다음 행동", ""))))
@@ -457,7 +463,7 @@ def write_local_row(con, key, op, db, props, content, cand_id, *, target=None):
     if op == "update" and db == "todo":
         current = local.get(con, target)
         if current:
-            merged = json.loads(current["props"] or "{}")
+            merged = row_props(current)
             merged.update(props)
             if merged.get("상태") == "기다림":
                 check_props = merged
@@ -509,9 +515,9 @@ def _append_review(con, did, rp):
     """이미 있는 행에 검토 사유를 덧붙인다(앞 사유 유지)."""
     from . import local
     r = local.get(con, did)
-    old = json.loads(r["props"] or "{}").get("검토 사유") if r else None
+    old = row_props(r).get("검토 사유") if r else None
     if old:
-        rp["검토 사유"] = old + " / " + rp["검토 사유"]
+        rp["검토 사유"] = " / ".join(merge_reasons(old, rp["검토 사유"]))
     local.update(con, did, rp, "검토")
 
 
@@ -524,7 +530,7 @@ def _patch_paths(con, cand_key, paths):
 
 
 def _decision_day(r):
-    p = json.loads(r["props"] or "{}")
+    p = row_props(r)
     return (p.get("date:날짜:start") or "")[:10] or (r.get("created_at") or "")[:10]
 
 
@@ -550,7 +556,7 @@ def requestion_check(con, cand, thr=6.0, cover=0.5):
     if not rows:
         return None
     qtok = set(tokenize(cand.get("quote", "")))
-    rank = bm25_rank(cand.get("quote", ""), [tokenize("%s %s" % (r["title"], json.loads(r["props"] or "{}").get("내용", ""))) for r in rows])
+    rank = bm25_rank(cand.get("quote", ""), [tokenize("%s %s" % (r["title"], row_props(r).get("내용", ""))) for r in rows])
     for score, i in rank:
         if score < thr:
             break
@@ -588,7 +594,7 @@ def origin_bounds(con, r):
     t = parse_ts(cd["ts"]) if cd and cd["ts"] else None
     if t is not None:
         return t, t
-    day = (json.loads(r.get("props") or "{}").get("date:날짜:start") or "")[:10]
+    day = (row_props(r).get("date:날짜:start") or "")[:10]
     if day:
         d0 = parse_ts(day + "T00:00:00Z")
         if d0 is not None:
@@ -680,7 +686,7 @@ def retract_decision(con, did, reason):
         return False, "결정 행 아님: %s" % did
     if r["status"] in ("대체됨", "철회됨"):
         return False, "%s 는 이미 %s" % (did, r["status"])
-    replaced = json.loads(r["props"] or "{}").get("대체한 결정")
+    replaced = row_props(r).get("대체한 결정")
     if replaced and r["status"] != "미확정":
         return False, ("%s 는 %s 를 대체했다 — 철회 전에 먼저 옛 결정의 원문과 상태를 확인하고 "
                        "허브에서 어떤 규칙을 유지할지 정해야 한다") % (did, ", ".join(replaced))
@@ -772,7 +778,7 @@ def link_dup(con, a_did, b_did):
         r = local.get(con, x)
         if not r:
             continue
-        cur = json.loads(r["props"] or "{}").get("중복 의심 행") or []
+        cur = row_props(r).get("중복 의심 행") or []
         if y not in cur:
             local.update(con, x, {"중복 의심 행": sorted(set(cur) | {y})}, "중복 의심 연결")
 
@@ -878,7 +884,8 @@ def _jsonl_owner(path, max_bytes=3_000_000):
         return out
     for ln in data.splitlines():
         try:
-            m = parse_line(json.loads(ln))
+            obj = json.loads(ln)
+            m = parse_line(obj) if isinstance(obj, dict) else None
         except (ValueError, ParseError, AttributeError):
             continue
         if m and m["role"] == "user":
@@ -1016,7 +1023,8 @@ def rec_proposal(con, c, session, owner_uuid, proposal_uuid=None):
             with open(path, encoding="utf-8") as f:
                 for line in f:
                     try:
-                        m = parse_line(json.loads(line))
+                        obj = json.loads(line)
+                        m = parse_line(obj) if isinstance(obj, dict) else None
                     except (ValueError, TypeError, ParseError):
                         continue
                     if m and m.get("session_id") == session and m.get("uuid"):

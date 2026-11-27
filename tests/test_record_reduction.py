@@ -7,8 +7,8 @@ import time
 from contextlib import ExitStack
 from unittest import mock
 
-from test_record import Base, SINCE, fake_extract, line, mkdec, write_tr
-from test_record_fix3_x import quiet, rec_ns
+from tests.test_record import Base, SINCE, fake_extract, line, mkdec, write_tr
+from tests.test_record_fix3_x import quiet, rec_ns
 from brain import audit, llm, maintain
 from brain.record import DEFAULTS, claude, extract, hooks, local, review, rows, status, usage, worker
 from brain.record import __main__ as cli

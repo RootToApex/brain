@@ -15,6 +15,12 @@ DB_LOCAL = {"decision": "decision", "todo": "todo", "knowledge": "note", "note":
 REL_KEYS = ("관련 결정", "대체한 결정", "대체된 결정", "개정 대상", "개정 제안")
 
 
+def props(row):
+    """저장된 행의 속성을 읽는다."""
+    raw = row.get("props") if isinstance(row, dict) else row["props"]
+    return json.loads(raw or "{}")
+
+
 def _cols(props):
     return {"title": props.get("제목") or "", "axis": props.get("축"), "status": props.get("상태") or props.get("검증"),
             "kind": props.get("종류"), "always_read": 1 if props.get("항상 읽기") == "__YES__" else 0,
@@ -59,25 +65,25 @@ def update(con, did, up, why="갱신"):
     r = con.execute("SELECT * FROM records WHERE page_id=?", (did,)).fetchone()
     if not r:
         return False
-    props = json.loads(r["props"] or "{}")
-    old = {k: props.get(k) for k in up}
-    props.update({k: v for k, v in up.items() if not k.startswith("_") and v is not None})
+    updated = props(r)
+    old = {k: updated.get(k) for k in up}
+    updated.update({k: v for k, v in up.items() if not k.startswith("_") and v is not None})
     for k, v in up.items():
         if v is None:
-            props.pop(k, None)  # None = 칸 지우기
-    c = _cols(props)
+            updated.pop(k, None)  # None = 칸 지우기
+    c = _cols(updated)
     # 가져오기에서 중복 키를 속성에만 남긴 행은 키를 직접 바꿀 때만 열을 갱신한다.
     record_key = c["record_key"] if "기록 키" in up else r["record_key"]
     source = c["source"] if "출처" in up else r["source"]
-    if props.get('검색 문장'):
+    if updated.get('검색 문장'):
         from .search_text import fresh
-        current = dict(r, title=c['title'], status=c['status'], props=props)
-        if not fresh(current, props):
-            props['검색 문장 상태'] = '갱신 필요'
+        current = dict(r, title=c['title'], status=c['status'], props=updated)
+        if not fresh(current, updated):
+            updated['검색 문장 상태'] = '갱신 필요'
     con.execute("""UPDATE records SET title=?,axis=?,status=?,kind=?,always_read=?,review=?,review_owner=?,review_date=?,
       record_key=?,source=?,props=?,updated_at=? WHERE page_id=?""",
                 (c["title"], c["axis"], c["status"], c["kind"], c["always_read"], c["review"], c["review_owner"],
-                 c["review_date"], record_key, source, json.dumps(props, ensure_ascii=False), now_iso(), did))
+                 c["review_date"], record_key, source, json.dumps(updated, ensure_ascii=False), now_iso(), did))
     changelog(con, "로컬 행 " + why, did, {"전": old, "후": up})
     return True
 

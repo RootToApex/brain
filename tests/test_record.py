@@ -59,9 +59,12 @@ def write_tr(tmp, name, lines, proj="-Users-x-proj"):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        temporary = tempfile.TemporaryDirectory(dir=tests.TEST_ROOT)
+        self.addCleanup(temporary.cleanup)
+        self.tmp = temporary.name
         self.c = mk_cfg(self.tmp)
         self.con = connect(self.c["db"])
+        self.addCleanup(self.con.close)
 
     def collect_all(self):
         n, e, _ = collect.collect(self.con, self.c, SINCE)
@@ -388,7 +391,8 @@ class TSend(Base):
             s, f = send.send_creates(self.con, self.c, [])
         st = dict(self.con.execute("SELECT req_key, status FROM queue").fetchall())
         self.assertEqual(st, {"k1": "완료", "k2": "결과 미확인"})
-        self.assertIn("aaaaaaaa-0000-0000-0000-000000000001", open(self.c["allowlist"]).read())
+        with open(self.c["allowlist"]) as allowlist:
+            self.assertIn("aaaaaaaa-0000-0000-0000-000000000001", allowlist.read())
         calls = []
 
         def lookup(c, ds, keys, cb):
@@ -434,9 +438,11 @@ class TGithub(unittest.TestCase):
         self.assertEqual((up["상태"], ev), ("열림", "재열림"))
 
     def test_gh_failure_is_not_done(self):
-        tmp = tempfile.mkdtemp()
-        c = mk_cfg(tmp)
+        temporary = tempfile.TemporaryDirectory(dir=tests.TEST_ROOT)
+        self.addCleanup(temporary.cleanup)
+        c = mk_cfg(temporary.name)
         con = connect(c["db"])
+        self.addCleanup(con.close)
         from brain.record import local
         local.create(con, "todo", {"제목": "x", "상태": "열림", "근거": "g", "GitHub 이슈·PR": "https://github.com/o/r/issues/5"})
 
@@ -447,9 +453,11 @@ class TGithub(unittest.TestCase):
         self.assertEqual(json.loads(con.execute("SELECT props FROM records").fetchone()[0])["상태"], "열림")  # 완료·부재로 처리 안 함
 
     def test_merged_pr_updates_local_todo(self):
-        tmp = tempfile.mkdtemp()
-        c = mk_cfg(tmp)
+        temporary = tempfile.TemporaryDirectory(dir=tests.TEST_ROOT)
+        self.addCleanup(temporary.cleanup)
+        c = mk_cfg(temporary.name)
         con = connect(c["db"])
+        self.addCleanup(con.close)
         from brain.record import local
         did, _ = local.create(con, "todo", {"제목": "x", "상태": "열림", "근거": "g", "끝남 기준": "PR #7 머지",
                                             "GitHub 이슈·PR": "https://github.com/o/r/pull/7"})

@@ -7,7 +7,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 
-from . import parse_ts, today
+from . import local, parse_ts, today
 from .db import counter
 
 REQUESTION_KEY = "requestion_v2"  # rows.requestion_check 가 올린다(옛 카운터 requestion 과 분리)
@@ -95,11 +95,14 @@ def summary_lines(con, c, short=False):
         n = con.execute("SELECT COUNT(*) FROM segments WHERE status!='성공'").fetchone()[0]
         L.append("전체 추출 꺼짐(설정) · 미처리 구간 %d · 정기 모델 검토 중지" % n)
     docs = sum(1 for r in con.execute("SELECT props FROM records")
-               for d in json.loads(r["props"] or "{}").get("문서 반영", []) if d.get("status") == "미반영")
+               for d in local.props(r).get("문서 반영", []) if d.get("status") == "미반영")
     if docs:
         L.append("문서 반영 대기 %d건 — 대상 문서를 확인한 뒤 반영 근거를 남긴다" % docs)
     from ..maintain import index_refresh_warning
-    warning = index_refresh_warning()
+    try:
+        warning = index_refresh_warning()
+    except (AttributeError, KeyError, TypeError):
+        warning = "⚠ 문서 갱신 상태를 읽지 못함"
     if warning:
         L.append(warning)
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}

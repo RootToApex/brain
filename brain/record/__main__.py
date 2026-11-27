@@ -3,14 +3,17 @@
   python3 -m brain.record worker [--no-sync] [--no-send] [--no-extract]
   python3 -m brain.record rec 결정|할일|지식 --title .. --content .. --evidence .. [--quote ..] [--axis ..] ...
   python3 -m brain.record recall <축> [작업어 ...] [--note] [--kind 할일] [--all]   # 로컬 원본: 결정 + 열린 할 일(+지식)
+  python3 -m brain.record history DEC-12 | context DEC-12 [--n 6] [--more]
   python3 -m brain.record done TSK-3 --evidence .. | drop TSK-3 --reason .. | supersede DEC-1 --by DEC-9 --reason ..
+  python3 -m brain.record wait TSK-3 --open --evidence .. | retract DEC-12 --reason ..
   python3 -m brain.record reextract 1-22 --reason .. | fill-note-content
-  python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion
+  python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion [--overwrite]
   python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12[,DEC-13] --reason ..
   python3 -m brain.record reclassify [--apply] | reorder-mark [--apply] | unblock 12,13 --reason ..
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
+  python3 -m brain.record search-text [--dry-run] | semantic-tick
 """
 import argparse
 import hashlib
@@ -18,9 +21,13 @@ import json
 import os
 import re
 import sys
+from contextlib import closing
 
-from . import cfg, now_iso, today
+from . import cfg, local, now_iso, today
 from .db import connect, meta_get, meta_set, tx
+
+KIND_ALIASES = {"결정": "결정", "할일": "할 일", "할 일": "할 일", "지식": "지식",
+                "번복": "번복", "철회": "철회", "미결": "미결 논의"}
 
 
 def rec_key(kind, axis, session, src_uuid, a, b, title, content):
@@ -40,7 +47,7 @@ def cmd_fill_todo(a, c):
         if not r or r["db"] != "todo" or r["status"] not in ACTIVE_STATUS["todo"] + ("보류(조건 부족)",):
             print("거부: --id 는 열린·기다림·기존 조건 부족 할 일에만 사용", file=sys.stderr)
             return 1
-        p = json.loads(r["props"] or "{}")
+        p = local.props(r)
         up = {}
         for name, value in (("다음 행동", a.next), ("끝남 기준", a.done)):
             if value:
@@ -84,7 +91,7 @@ def cmd_wait(a, c):
         for name, value in (("다음 행동", a.next), ("끝남 기준", a.done)):
             if value is not None:
                 up[name] = value
-        p = json.loads(r["props"] or "{}")
+        p = local.props(r)
         p.update(up)
         miss = missing_fields("todo", p)
         if miss:
@@ -92,6 +99,15 @@ def cmd_wait(a, c):
         local.update(con, r["page_id"], up, "기다림 해제(wait)" if a.open else "기다림 전환(wait)")
     print("수정: %s (상태 %s)" % (r["display_id"], up["상태"]))
     return 0
+
+
+def _old_transition(moved):
+    if not moved:
+        return ""
+    did, state = moved
+    if state is None:
+        return ", 옛 행 %s 전이 보류(검토)" % did
+    return ", 옛 행 %s → %s" % (did, state)
 
 
 def cmd_rec(a, c):
@@ -104,8 +120,7 @@ def cmd_rec(a, c):
     from .hooks import wake_worker
     from .rows import (_append_review, body_md, build_props, last_owner, location, make_valid,
                        rec_proposal, resolve_target, review, verify_owner_quote, write_local_row)
-    kind = {"할일": "할 일", "할 일": "할 일", "결정": "결정", "지식": "지식", "번복": "번복", "철회": "철회",
-            "미결": "미결 논의"}.get(a.kind)
+    kind = KIND_ALIASES.get(a.kind)
     if not kind:
         print("거부: 종류는 결정/할일/지식/번복/철회/미결", file=sys.stderr)
         return 2
@@ -142,7 +157,7 @@ def cmd_rec(a, c):
             from .history import is_current, similar
             from .rows import current_search_body
             existing = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")]
-            existing = [r for r in existing if is_current(con, r) and current_search_body(r, json.loads(r['props'] or '{}'))]
+            existing = [r for r in existing if is_current(con, r) and current_search_body(r, local.props(r))]
             suggestions = similar(existing, a.title + ' ' + a.content, axis, 3)
         except Exception:
             suggestion_error = True
@@ -245,7 +260,7 @@ def cmd_rec(a, c):
             pass  # 기록은 이미 commit됐다. 벡터 실패가 등록 성공을 바꾸지 않는다.
     print("등록: %s %s (%s, 상태 %s%s%s)" % (did["display_id"] if did else "-", key, st,
                                          (did["status"] if did else None) or props.get("상태") or props.get("검증"),
-                                         ", 옛 행 %s → %s" % moved if moved else "",
+                                         _old_transition(moved),
                                          ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
     if fail:
         print("주의: 유효로 넣지 못함(미확정) — %s" % fail, file=sys.stderr)
@@ -277,9 +292,13 @@ def cmd_recall(a, c):
     from .hooks import copy_time
     from .rows import ACTIVE_STATUS, CLOSED_STATUS as closed, RETRACT_MARK, shown_body
     from .status import skip_locked
-    want = {"결정": "decision", "할일": "todo", "할 일": "todo", "지식": "note"}.get(a.kind)
-    if a.kind and want is None:
+    want = KIND_ALIASES.get(a.kind)
+    if a.kind and want not in ("결정", "할 일", "지식"):
         print("거부: --kind %r. 결정, 할일, 지식 중 하나를 사용하세요." % a.kind, file=sys.stderr)
+        return 2
+    axes = list(dict.fromkeys([*c["axes"], "미정", "전역"]))
+    if a.axis not in axes:
+        print("거부: 모르는 축 %r. 사용 가능한 축: %s" % (a.axis, ", ".join(axes)), file=sys.stderr)
         return 2
     con = connect(c["db"])
     from .history import is_current, origin, previous, relations, walk
@@ -288,19 +307,19 @@ def cmd_recall(a, c):
     # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
     sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
     kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
-    if a.note or want == "note":
+    if a.note or want == "지식":
         kinds.append(("지식", "note", sts_of["note"]))
     if want:
-        kinds = [k for k in kinds if k[1] == want]
+        kinds = [k for k in kinds if k[0] == want]
     words = " ".join(a.words)
     axes = ("미정",) if a.axis == "미정" else (a.axis, "전역")
     out, counts = [], []
 
     def ranked(rows):
         if not words:
-            rows.sort(key=lambda r: ((json.loads(r["props"] or "{}").get("date:날짜:start") or r["created_at"] or "")), reverse=True)
+            rows.sort(key=lambda r: ((local.props(r).get("date:날짜:start") or r["created_at"] or "")), reverse=True)
             return [(None, r) for r in rows], []
-        texts = ["%s %s" % (r["title"], _recall_text(r, json.loads(r["props"] or "{}"))) for r in rows]
+        texts = ["%s %s" % (r["title"], _recall_text(r, local.props(r))) for r in rows]
         sc = {i: s for s, i in bm25_rank(words, [tokenize(t) for t in texts])}
         ph = " ".join(words.split())
         for i, t in enumerate(texts):  # 작업어가 글자 그대로 붙어 있으면 가산(예: '배포 뒤')
@@ -310,7 +329,7 @@ def cmd_recall(a, c):
         return [(sc[i], rows[i]) for i in hit], [rows[i] for i in range(len(rows)) if i not in sc]
 
     def line(label, score, r):
-        p = json.loads(r["props"] or "{}")
+        p = local.props(r)
         cond = (" · 다시 꺼낼 조건: %s" % p["다시 꺼낼 조건"]) if p.get("다시 꺼낼 조건") else ""
         displayed.add(r['display_id'])
         text = "- %s [%s·%s·%s] %s — %s%s | 원문 날짜: %s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
@@ -326,7 +345,7 @@ def cmd_recall(a, c):
 
     def live(rows):  # 재추출로 거둔 행은 --closed 일 때만
         rows = [r for r in rows if r["page_id"] not in retro and not event(r)]
-        return rows if getattr(a, "closed", False) else [r for r in rows if not json.loads(r["props"] or "{}").get(RETRACT_MARK)]
+        return rows if getattr(a, "closed", False) else [r for r in rows if not local.props(r).get(RETRACT_MARK)]
 
     total_hit = 0
     for label, db, sts in kinds:
@@ -409,7 +428,12 @@ def cmd_context(a, c):
         if a.n < 0:
             print('거부: --n은 0 이상')
             return 1
-        print(context(con, row, a.n, a.more))
+        try:
+            text = context(con, row, a.n, a.more)
+        except (AttributeError, TypeError):
+            print('원문 조회 실패: 대화 파일의 메시지 형식을 확인하세요.', file=sys.stderr)
+            return 1
+        print(text)
     finally:
         con.close()
     return 0
@@ -475,12 +499,20 @@ def cmd_fill_note_content(a, c):
 def _seg_ids(spec):
     out = []
     for part in spec.split(","):
-        if "-" in part:
-            x, y = part.split("-")
-            out += list(range(int(x), int(y) + 1))
-        elif part.strip():
-            out.append(int(part))
+        match = re.fullmatch(r"([0-9]+)(?:\s*-\s*([0-9]+))?", part.strip())
+        if not match:
+            raise ValueError(part)
+        start = int(match[1])
+        end = int(match[2]) if match[2] else start
+        if not 1 <= start <= end <= 2**63 - 1:
+            raise ValueError(part)
+        out.extend(range(start, end + 1))
     return out
+
+
+def _segment_format_error():
+    print("거부: 구간 형식 오류. 1-3,5처럼 양의 정수와 오름차순 범위를 쓰세요.", file=sys.stderr)
+    return 2
 
 
 def cmd_reextract(a, c):
@@ -496,6 +528,10 @@ def _reextract(a, c):
     if not c.get("llm_extract", False):
         print("전체 추출 꺼짐(설정) — 기존 구간·기록 유지")
         return 1
+    try:
+        ids = sorted(_seg_ids(a.segments))
+    except ValueError:
+        return _segment_format_error()
     from .claude import ClaudeError, logged_probe
     from .extract import extract_segment, retract_segments
     from .rows import merge_captures, plan_rows
@@ -510,7 +546,6 @@ def _reextract(a, c):
     try:
         con = connect(c["db"])
         since = meta_get(con, "since") or ""
-        ids = sorted(_seg_ids(a.segments))
         segs = {r["id"]: dict(r) for r in con.execute(
             "SELECT * FROM segments WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
         retro = any(_is_retro(s["units"], since) for s in segs.values())
@@ -570,7 +605,7 @@ def cmd_show(a, c):
     if not r:
         print("없음: %s" % a.id)
         return 1
-    p = json.loads(r["props"] or "{}")
+    p = local.props(r)
     print("%s [%s · %s · %s] %s" % (r["display_id"], r["db"], r["status"], r["axis"], r["title"]))
     for k, v in p.items():
         if v not in ("", None, [], "__NO__") and k not in ("제목",):
@@ -615,9 +650,9 @@ def cmd_confirm(a, c):
         print("유효로 못 올림: %s" % res["why"])
         return 1
     r = get(con, r["page_id"])
-    p = json.loads(r["props"] or "{}")
+    p = local.props(r)
     print("%s 유효 (결정자 %s%s · 남은 검토 사유: %s)" % (r["page_id"], a.decider,
-                                                 ", 옛 행 %s → %s" % res["moved"] if res.get("moved") else "",
+                                                 _old_transition(res.get("moved")),
                                                  p.get("검토 사유") or "없음"))
     return 0
 
@@ -652,11 +687,14 @@ def cmd_unblock(a, c):
     """재시도를 다 쓴 '차단' 구간을 원인 해결 뒤 다시 '대기'로(시도 횟수 0). 같은 세션 뒤 구간은 그 뒤 순서대로 풀린다."""
     from .db import changelog
     from .worker import BLOCKED
+    try:
+        ids = _seg_ids(a.ids)
+    except ValueError:
+        return _segment_format_error()
     if not (a.reason or "").strip():
         print("거부: --reason(무엇을 고쳤나) 이 비었다", file=sys.stderr)
         return 1
     con = connect(c["db"])
-    ids = _seg_ids(a.ids)
     n = 0
     with tx(con):
         for i in ids:
@@ -677,10 +715,25 @@ def cmd_reclassify(a, c):
     원본 jsonl 의 그 줄(messages.line = 바이트 위치)을 다시 읽어 판별하고, 파일·줄이 없으면 본문 앞머리로 본다.
     바뀐 메시지가 든 미처리 구간(대기·실패·추출 중)은 units·맥락의 역할도 고친다. 이미 성공한 구간에서 그 메시지로 생긴
     유효 결정은 목록만 낸다. 메시지마다 변경 이력. --apply 없으면 미리보기."""
+    from .worker import Locked, acquire
+    fd = None
+    if a.apply:
+        try:
+            fd = acquire(c)
+        except Locked:
+            print("작업자가 도는 중(잠금) — 나중에 다시")
+            return 1
+    try:
+        with closing(connect(c["db"])) as con:
+            return _reclassify(con, c, a.apply)
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _reclassify(con, c, apply):
     from collections import Counter
     from .collect import ParseError, parse_line, text_role
-    from .db import changelog
-    con = connect(c["db"])
     msgs = [dict(r) for r in con.execute("SELECT uuid, file, line, text, seg_id FROM messages WHERE role='user'")]
     fh, change = {}, {}
     for m in msgs:
@@ -720,20 +773,11 @@ def cmd_reclassify(a, c):
     print("이미 성공한 구간에서 그 메시지를 원문으로 한 유효 결정 %d건:" % len(valid))
     for v in valid:
         print("  - %s [%s] %s (메시지 %s → %s)" % (v["display_id"], v["status"], v["title"][:70], v["src_uuid"], change[v["src_uuid"]][0]))
-    if not a.apply:
+    if not apply:
         print("(미리보기 — --apply 로 적용)")
         return 0
-    from .worker import Locked, acquire
-    try:
-        fd = acquire(c)  # 작업자와 겹치지 않게(구간 units 를 고친다)
-    except Locked:
-        print("작업자가 도는 중(잠금) — 나중에 다시")
-        return 1
-    try:
-        _reclassify_apply(con, change, open_segs)
-        fixed = _fix_prompt_meta(con, c)
-    finally:
-        os.close(fd)
+    _reclassify_apply(con, change, open_segs)
+    fixed = _fix_prompt_meta(con, c)
     print("적용: 메시지 %d개 역할 변경 · 미처리 구간 %d개 units 갱신 · 훅 '마지막 오너 프롬프트' 고침 %d개" % (len(change), len(open_segs), fixed))
     return 0
 
@@ -872,17 +916,31 @@ def cmd_status(a, c):
     return 0
 
 
+def _has_refusals(counts):
+    return bool(counts.get("검사 거부") or counts.get("대상 거부"))
+
+
 def cmd_review(a, c):
     """주간 검토: 모델 판정(지식 초안 검증·놓친 결정 찾기, 사용량 예산 안) + 기계 부분(확인 필요·인용 불일치·안 묶인 훅 후보·실패 구간)."""
     from .. import DATA
     con = connect(c["db"])
     out = ["# 주간 검토 %s" % today(), ""]
+    code = 0
     if not getattr(a, "no_model", False):
         from . import review
         try:
             res = review.run(con, c)
         except Exception as e:
-            res = {"error": str(e)[:300]}
+            res = {"error": str(e)[:300] or type(e).__name__}
+        skip = res.get("skip", "")
+        if skip.startswith("작업자가 돌고 있음"):
+            code = 3
+        elif (res.get("error") or (skip and skip != "전체 추출 꺼짐(설정)")
+              or ("budget" in res and "notes" not in res)
+              or _has_refusals(res.get("publish_queue", {}))
+              or res.get("missed", {}).get("응답 누락")
+              or any(isinstance(v, dict) and v.get("fail") for v in res.values())):
+            code = 1
         out.append("## 모델 판정")
         out.append("- 예산: %s" % res.get("budget"))
         for k in ("skip", "error"):
@@ -915,10 +973,10 @@ def cmd_review(a, c):
         out.append("- 후보 %d · %s · %s" % (r["id"], r["src_uuid"], r["q"]))
     out.append("\n## 아직 메시지와 안 이어진 훅 후보(승인 신호·선택지 답)")
     for r in con.execute("SELECT id, path, session_id, ts, answer_text FROM captures WHERE answer_uuid IS NULL"):
-        out.append("- %d %s 세션 %s %s “%s”" % (r["id"], r["path"], (r["session_id"] or "")[:8], r["ts"][:16], (r["answer_text"] or "")[:40]))
+        out.append("- %d %s 세션 %s %s “%s”" % (r["id"], r["path"], (r["session_id"] or "")[:8], (r["ts"] or "")[:16], (r["answer_text"] or "")[:40]))
     out.append("\n## 실패 구간")
     for r in con.execute("SELECT id, file, reason, attempts FROM segments WHERE status='실패'"):
-        out.append("- 구간 %d (%d회) %s · %s" % (r["id"], r["attempts"], os.path.basename(r["file"]), r["reason"]))
+        out.append("- 구간 %d (%d회) %s · %s" % (r["id"], r["attempts"], os.path.basename(r["file"] or ""), r["reason"]))
     out.append("\n## 거부·실패 대기열")
     for r in con.execute("SELECT id, status, db, last_error FROM queue WHERE status IN ('검사 거부','대상 거부','실패','오너 편집')"):
         out.append("- %d %s %s · %s" % (r["id"], r["status"], r["db"], (r["last_error"] or "")[:160]))
@@ -928,7 +986,26 @@ def cmd_review(a, c):
     with open(p, "w", encoding="utf-8") as f:
         f.write("\n".join(out) + "\n")
     print(p)
-    return 0
+    return code
+
+
+def _worker_exit_code(c, result, started):
+    if result.get("skip"):
+        return 3
+    if (any(result.get(k) for k in ("parse_errors", "extract_failed", "send_failed", "record_vectors_error",
+                                   "conv_index_error"))
+            or _has_refusals(result.get("rows", {})) or _has_refusals(result.get("publish", {}))
+            or result.get("auth", "claude.ai") != "claude.ai"):
+        return 1
+    # 일부 단계는 반환값 대신 worker_state에 오류를 기록한다.
+    import sqlite3
+    from pathlib import Path
+    db_uri = Path(c["db"]).expanduser().absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(db_uri, uri=True)) as con:
+        error = con.execute("""SELECT 1 FROM worker_state WHERE stage<>'훅' AND err_kind IS NOT NULL
+                             AND last_err BETWEEN ? AND (SELECT v FROM meta WHERE k='last_run') LIMIT 1""",
+                            (started,)).fetchone()
+    return 1 if error else 0
 
 
 def main(argv=None):
@@ -957,7 +1034,7 @@ def main(argv=None):
     r.add_argument("--wait-date", nargs="?", const="", default=None, help="기다림 시작 날짜 YYYY-MM-DD")
     r.add_argument("--wait-until", nargs="?", const="", default=None, help="기다림 시작 조건 한 줄")
     r.add_argument("--evidence", default="")
-    r.add_argument("--quote", default="")
+    r.add_argument("--quote", default="", help="오너 원문 인용. 확정을 시도하려면 --session 또는 --message-uuid 로 원문을 지정")
     r.add_argument("--axis", default="미정")
     r.add_argument("--status", default=None, choices=["유효", "미확정"],
                    help="생략: --decider 오너 면 유효를 시도. 유효는 --session 또는 --message-uuid 로 오너 원문의 --quote 를 대조할 때만")
@@ -1063,7 +1140,9 @@ def main(argv=None):
         else:
             res = tick()
         print(json.dumps(res, ensure_ascii=False))
-        return 0
+        if res.get("reason") == "locked":
+            return 3
+        return 1 if res.get("error") else 0
     c = cfg()
     if a.cmd == 'search-text':
         import sqlite3
@@ -1087,9 +1166,10 @@ def main(argv=None):
             con.close()
     if a.cmd == "worker":
         from .worker import run
+        started = now_iso()
         res = run(c, no_sync=a.no_sync, extract=not a.no_extract, send=not a.no_send)
         print(json.dumps(res, ensure_ascii=False))
-        return 0
+        return _worker_exit_code(c, res, started)
     if a.cmd == "rec":
         a.message_uuid = getattr(a, "message_uuid", "") or None
         return cmd_rec(a, c)

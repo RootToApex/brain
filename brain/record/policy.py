@@ -48,13 +48,22 @@ def specs(c):
         out.append(pcfg(c))
     b = dict(BLOG_DEFAULT, **(c.get("blog") or {}))
     if b["enabled"]:
+        blogs = {}
         for g in b["globs"]:
             for f in sorted(_g.glob(os.path.expanduser(g))):
                 stem = os.path.splitext(os.path.basename(f))[0]
-                draft = "/초안/" in f
-                out.append(pcfg(c, {"key": "blog:" + stem, "path": f, "kind": "블로그 글", "axis": b["axis"],
-                                    "title": "블로그 %s: %s (사본)" % ("초안" if draft else "글", stem),
-                                    "record_key": "blog:" + stem, "draft": draft}))
+                blogs.setdefault(stem, {}).setdefault(os.path.realpath(f), f)
+        for stem, files in blogs.items():
+            paths = list(files.values())
+            path = paths[0]
+            draft = "/초안/" in path
+            key = "blog:" + stem
+            spec = pcfg(c, {"key": key, "path": path, "kind": "블로그 글", "axis": b["axis"],
+                            "title": "블로그 %s: %s (사본)" % ("초안" if draft else "글", stem),
+                            "record_key": key, "draft": draft})
+            if len(paths) > 1:
+                spec["collision"] = "블로그 사본 키 %s 충돌 · %s" % (key, " · ".join(paths))
+            out.append(spec)
     r = dict(REPORT_DEFAULT, **(c.get("report") or {}))
     if r["enabled"]:
         for f in r["files"]:
@@ -81,9 +90,12 @@ def review_due(con, key):
 
 
 def pending(con, c):
-    """원본 변경·게시 재개 대상 중 검사 거부나 검토 대기로 보류되지 않은 사본."""
+    """원본 변경·게시 재개 대상과 키 충돌로 게시를 보류한 블로그 사본."""
     out = []
     for sp in specs(c):
+        if sp.get("collision"):
+            out.append(sp)
+            continue
         try:
             sha = source(c, sp)[1]
         except OSError:
@@ -194,6 +206,8 @@ def run(con, c, ids, cost_box, force=False, spec=None):
     from .send import add_allowed, copy_upsert
     p = pcfg(c, spec)
     K = p["key"]
+    if p.get("collision"):
+        return {"error": p["collision"]}
     # 긴 본문을 그대로 옮겨 적어야 해서 중계 모델을 따로(haiku 가 8000자 조각 인자를 바꿔 호출 → 페이로드 불일치)
     c = dict(c, notion_model=p["model"])
     try:
@@ -295,8 +309,11 @@ def run(con, c, ids, cost_box, force=False, spec=None):
 def run_all(con, c, ids, cost_box):
     """바뀐 사본만 차례로. 사용량 예산을 넘으면 거기서 멈춘다(남은 것은 다음 회차)."""
     from .usage import gate
-    out = {}
-    for sp in pending(con, c):
+    work = pending(con, c)
+    out = {sp["key"]: {"error": sp["collision"]} for sp in work if sp.get("collision")}
+    for sp in work:
+        if sp.get("collision"):
+            continue
         okb, why = gate(c)
         if not okb:
             out["_budget"] = why

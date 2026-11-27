@@ -112,21 +112,24 @@ KINDS = ["결정", "번복", "철회", "할 일", "할 일 끝남", "지식", "�
 EXTRACT_VER = 2                                        # 추출 계약 판(일회성 진행 승인은 결정 아님). 요청 키에 들어간다
 
 
+def _merge_config(dst, updates):
+    for key, value in updates.items():
+        if isinstance(value, dict) and isinstance(dst.get(key), dict):
+            _merge_config(dst[key], value)
+        else:
+            dst[key] = value
+
+
 def cfg():
     c = json.loads(json.dumps(DEFAULTS))
     try:
-        c.update(load_config().get("record", {}))
+        _merge_config(c, load_config().get("record", {}))
     except (OSError, ValueError):
         pass
     over = os.environ.get("BRAIN_REC_CONFIG")
     if over and os.path.exists(over):
         with open(over, encoding="utf-8") as f:
-            o = json.load(f)
-        for k, v in o.items():
-            if isinstance(v, dict) and isinstance(c.get(k), dict):
-                c[k].update(v)
-            else:
-                c[k] = v
+            _merge_config(c, json.load(f))
     for k in ("db", "lock", "log", "projects_glob", "allowlist", "approval_signals"):
         c[k] = os.path.expanduser(c[k])
     c["config_git"]["dir"] = os.path.expanduser(c["config_git"]["dir"])

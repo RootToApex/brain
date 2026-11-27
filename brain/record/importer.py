@@ -1,6 +1,6 @@
 """노션 → 로컬 원본 가져오기(결정·할 일은 로컬이 원본).
 
-대상: 결정 DB 전체 · 할 일 DB 전체 · 지식 DB 중 종류 '조사'·'방법·운영법'. '[시험]' 행은 뺀다.
+대상: 결정 DB 전체 · 할 일 DB 전체 · 지식 DB 중 종류 '조사'·'방법·운영법'. '[시험]' 행과 표시 ID 숫자가 없는 행은 뺀다.
 읽기: 각 DB 기본 보기(필터 없음)를 view 모드로 끝까지(100행씩 next_cursor). rows/SQL 은 쓰지 않는다.
 변환: 표시 ID 는 노션 번호 그대로(DEC-n / TSK-n / KNW-n). 관계(URL)는 표시 ID 로. 노션이 붙인 자동 링크·이스케이프는 원래 글자로.
 본문: 옮기기로 만든 행의 본문은 '원본 위치 + 인용'이라 속성(근거·내용·근거 상세)에 이미 있다 → 받지 않는다.
@@ -87,11 +87,6 @@ def plan(data):
     idmap, keep, skipped = {}, {}, {"시험": 0, "지식 다른 종류": 0}
     for db, (rows, _) in data.items():
         pre = PREFIX[TARGET[db]]
-        for r in rows:
-            m = re.search(r"(\d+)", str(r.get("표시 ID") or ""))
-            if m:
-                idmap[_pid32(r.get("url"))] = "%s-%s" % (pre, m.group(1))
-    for db, (rows, _) in data.items():
         keep[db] = []
         for r in rows:
             if clean(r.get("제목") or "").startswith("[시험]"):
@@ -100,10 +95,12 @@ def plan(data):
             if db == "knowledge" and r.get("종류") not in NOTE_KINDS:
                 skipped["지식 다른 종류"] += 1
                 continue
+            m = re.search(r"(\d+)", str(r.get("표시 ID") or ""))
+            if not m:
+                skipped["표시 ID 숫자 없음"] = skipped.get("표시 ID 숫자 없음", 0) + 1
+                continue
+            idmap[_pid32(r.get("url"))] = "%s-%s" % (pre, m.group(1))
             keep[db].append(r)
-    # 가져오지 않는 행으로 가는 관계는 끊긴 것으로 센다(표시 ID 지도에서 뺌)
-    kept = {_pid32(r.get("url")) for rs in keep.values() for r in rs}
-    idmap = {k: v for k, v in idmap.items() if k in kept}
     return keep, skipped, idmap
 
 
