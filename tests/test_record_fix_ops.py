@@ -236,7 +236,8 @@ class TNight(Base):
                 mock.patch("brain.record.send.publish_verified", return_value={}) as publish, \
                 mock.patch("brain.record.backup.make", return_value=("backup", {"counts": {}})) as backup, \
                 mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as conv_build, \
-                mock.patch("brain.conv.embed_sync", return_value={"new": 0, "sec": 0}) as embed, \
+                mock.patch("brain.indexer.embed_documents", return_value={"new": 0, "pending": 0}), \
+                mock.patch("brain.record.semantic.drain_night", return_value={"new": 0, "pending": 0}) as embed, \
                 mock.patch("brain.record.vectors.sync_records", return_value={}) as vectors:
             for day in range(14):
                 for job in (gh, publish, backup, conv_build, embed, vectors):

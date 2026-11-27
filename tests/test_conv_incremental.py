@@ -18,7 +18,7 @@ class ConvIncrementalTests(unittest.TestCase):
         self.semantic = semantic
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.cfg = {'embed': {'model': 'fake', 'max_chars': 2000}, 'record': {'vectors': False}}
+        self.cfg = {'embed': {'model': 'fake', 'max_chars': 2000, 'keep_alive': '30m'}, 'record': {'vectors': False}}
         self.calls = []
         self.now = 1000.0
 
@@ -93,7 +93,7 @@ class ConvIncrementalTests(unittest.TestCase):
             self.assertEqual(self.semantic.tick(self.cfg, out_dir=self.tmp.name, messages=messages, now=self.now + 29)['new'], 0)
             r = self.semantic.tick(self.cfg, out_dir=self.tmp.name, messages=messages, now=self.now + 30)
         self.assertEqual(r['new'], 1)
-        self.assertEqual([v[:2] for v in seen], [(8, '60s'), (8, '60s'), (1, '60s')])
+        self.assertEqual([v[:2] for v in seen], [(8, '30m'), (8, '30m'), (1, '30m')])
         self.assertTrue(all(0 < v[2] <= 10 for v in seen))
         with self.semantic.writer_lock(self.tmp.name) as got:
             self.assertTrue(got)
@@ -140,7 +140,7 @@ class ConvIncrementalTests(unittest.TestCase):
         timeouts = []
         def request(texts, cfg, timeout):
             self.assertEqual(os.getpid(), pid)
-            self.assertEqual(cfg['embed']['keep_alive'], '60s')
+            self.assertEqual(cfg['embed']['keep_alive'], '30m')
             timeouts.append(timeout)
             stamp[0] += .25
             return self.fake(texts)

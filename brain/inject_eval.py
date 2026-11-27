@@ -285,7 +285,7 @@ def evaluate(questions, settings, rows, docs, cfg, store=None, embed_fn=None,
                 reused = key in cache
                 if not reused:
                     cache[key] = semantic_relevant(rows, setting_config(cfg, setting), q['q'], bm25, store,
-                                                  embed_fn, clock, post=post)
+                                                  embed_fn, clock, post=post, repair=False)
                     cache[key]['_ranks'] = {}
                     if q['id'] in probe_ids:
                         probes.append(probe_gold(q, rows, cfg, setting, cache[key], post=post, clock=clock))
@@ -297,7 +297,7 @@ def evaluate(questions, settings, rows, docs, cfg, store=None, embed_fn=None,
             continue
         # 운영 모드가 bm25여도 평가 대상은 의미 관문이다.
         eval_cfg = dict(cfg, record=dict(rc, inject_mode='semantic', inject_candidate='V', inject_threshold=0.40))
-        result = semantic_relevant(rows, eval_cfg, q['q'], bm25, store, embed_fn, clock)
+        result = semantic_relevant(rows, eval_cfg, q['q'], bm25, store, embed_fn, clock, repair=False)
         result.update(sec=clock() - start, min_score=rc.get('inject_min_score', 3.0), maximum=rc.get('inject_max', 5))
         bc_result = result
         if bc_settings and not result['fallback'] and rows:

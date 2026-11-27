@@ -353,7 +353,7 @@ def _wide_relevant(rows, cfg, prompt, bm25, store, embed_fn, deadline, clock, po
 
 
 def semantic_relevant(rows, cfg, prompt, bm25, store=None, embed_fn=None,
-                      clock=time.monotonic, deadline=None, *, post=None):
+                      clock=time.monotonic, deadline=None, *, post=None, repair=True):
     """최신 훅 자격 풀을 같은 프로세스에서 계산하고 단계마다 마감을 확인한다."""
     start = clock()
     rc = cfg.get('record', {})
@@ -375,7 +375,7 @@ def semantic_relevant(rows, cfg, prompt, bm25, store=None, embed_fn=None,
             if rc.get('inject_candidate', 'B') == 'W':
                 computed = _wide_relevant(rows, cfg, prompt, bm25, store, embed_fn, end, clock, post)
             else:
-                computed = _compute(rows, cfg, prompt, bm25, store, embed_fn, end, clock)
+                computed = _compute(rows, cfg, prompt, bm25, store, embed_fn, end, clock, repair=repair)
                 computed['stage'] = rc.get('inject_candidate', 'B')
                 if rc.get('inject_candidate', 'B') == 'BC':
                     computed = rerank_candidates(rows, cfg, prompt, bm25, computed, post=post, clock=clock, deadline=end)

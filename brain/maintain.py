@@ -847,7 +847,7 @@ def ensure_index(cfg):
         from .indexer import atomic_write, build
         rec = {"checked": datetime.datetime.now().isoformat(timespec="seconds")}
         try:
-            result = build(embed=True)
+            result = build(embed=True, daytime=True)
             rec["result"] = result
             rec["index"] = "skipped" if result.get("skipped") else "success"
             emb = result.get("embed", {})

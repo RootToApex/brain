@@ -7,9 +7,10 @@ import uuid
 import sqlite3
 from array import array
 from contextlib import contextmanager
+from itertools import chain
 
 from .. import conv, load_config
-from ..embed import _validate_vectors, load_store, save_store, text_hash
+from ..embed import _validate_vectors, save_store, text_hash
 
 
 @contextmanager
@@ -32,7 +33,10 @@ def publish_vectors(out_dir, state, cache, cfg):
     os.mkdir(directory)
     dim = len(next(iter(cache.values()))) if cache else 0
     model = cfg.get('embed', {}).get('model', 'bge-m3')
-    save_store(model, dim, list(cache), list(cache), array('f', (v for row in cache.values() for v in row)),
+    matrix = array('f')
+    for row in cache.values():
+        matrix.extend(row)
+    save_store(model, dim, list(cache), list(cache), matrix,
                os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
                input_version='conv-v1', model_id=cfg.get('embed', {}).get('model_id', model))
     state['vector_dir'] = directory
@@ -44,47 +48,92 @@ def _request(texts, cfg, timeout):
     return ollama_embed(texts, cfg, timeout=timeout)
 
 
+def pending_hashes(queued, wanted, have):
+    missing = set(wanted) - have
+    return list(dict.fromkeys(h for h in chain(queued, wanted) if h in missing))
+
+
+def update_pending(state, wanted, have, now):
+    wanted = list(wanted)
+    queued = set(state['pending'])
+    pending = pending_hashes(state['pending'], wanted, have)
+    since = state.get('pending_since', {})
+    state['pending'] = pending
+    state['pending_since'] = {h: since.get(h, state.get('queue_since', now)) if h in queued else now
+                              for h in pending}
+    state['queue_since'] = min(state['pending_since'].values(), default=now)
+
+
 def drain_pending(state, pieces, store, cfg, out_dir, embed_fn=None, clock=time.monotonic,
-                  deadline=None, max_batches=2):
-    """FIFO 고유 해시 최대 8×2. 공개가 성공해야 pending/cursor가 전진한다."""
+                  deadline=None, max_batches=2, *, checkpoint=False):
+    """FIFO 고유 해시를 8개씩 진행한다. 공개가 성공해야 pending/cursor가 전진한다."""
     started = clock()
     deadline = started + 10 if deadline is None else deadline
+    pending = state['pending']
+    if not pending or max_batches == 0:
+        return 0
+    by_id = {conv.piece_id(p): conv.piece_embed_text(p, cfg) for p in pieces}
+    wanted = {key: text_hash(t) for key, t in by_id.items()}
+    texts = {wanted[key]: value for key, value in by_id.items()}
     cache = {}
-    if store:
-        d = store['dim']
-        cache = {h: list(store['vecs'][i*d:(i+1)*d]) for i, h in enumerate(store['hashes'])}
-    texts = {conv.piece_hash(p, cfg): conv.piece_embed_text(p, cfg) for p in pieces}
-    pending = [h for h in state['pending'] if h in texts and h not in cache]
-    new = 0
-    dim = store['dim'] if store else cfg.get('embed', {}).get('dim')
-    for offset in range(0, min(max_batches * 8, len(pending)), 8):
+    dim = (store['dim'] or None) if store else cfg.get('embed', {}).get('dim')
+    count = len(pending) if max_batches is None else min(max_batches * 8, len(pending))
+    for offset in range(0, count, 8):
         remaining = deadline - clock()
         if remaining <= .05:
             break
         part = pending[offset:offset+8]
         batch = [texts[h] for h in part]
-        vectors = embed_fn(batch) if embed_fn else _request(batch, cfg, timeout=max(.001, remaining - .01))
-        if clock() > deadline:
-            raise TimeoutError('semantic-tick 회차 10초 초과')
+        try:
+            vectors = embed_fn(batch) if embed_fn else _request(batch, cfg, timeout=max(.001, remaining - .01))
+            if clock() > deadline:
+                raise TimeoutError('대화 임베딩 회차 초과')
+        except TimeoutError:
+            if checkpoint:
+                break
+            raise
         if len(vectors) != len(part):
             raise ValueError('임베딩 개수 불일치')
         dim = _validate_vectors(vectors, dim)
-        cache.update(zip(part, vectors))
-        new += len(part)
-    if new:
+        cache.update((h, array('f', vector)) for h, vector in zip(part, vectors))
+    if cache:
         # base 벡터를 매번 다시 쓰지 않고 base에 없는 해시만 delta에 둔다.
-        base = load_store(os.path.join(state['base_dir'], 'vectors.f32'), os.path.join(state['base_dir'], 'vectors_meta.json'),
-                          model=cfg.get('embed', {}).get('model', 'bge-m3'))
-        model = cfg.get('embed', {}).get('model', 'bge-m3')
-        if base and base.get('model_id', base['model']) != cfg.get('embed', {}).get('model_id', model):
-            base = None
-        have = set(base['hashes']) if base else set()
-        publish_vectors(out_dir, state, {h: cache[h] for h in texts if h in cache and h not in have}, cfg)
-        if clock() > deadline:
+        base = store['base_hashes'] if store else set()
+        rows = store['rows'] if store else {}
+        stale = {key: h for key, h in state.get('stale_hashes', {}).items() if wanted.get(key) not in cache}
+        wanted_hashes = dict.fromkeys(stale.get(key, h) for key, h in wanted.items())
+        delta = {h: cache[h] if h in cache else conv.vector_row(store, h)
+                 for h in wanted_hashes if h not in base and (h in cache or h in rows)}
+        publish_vectors(out_dir, state, delta, cfg)
+        if not checkpoint and clock() > deadline:
             raise TimeoutError('semantic-tick 저장 예산 초과')
+        state['stale_hashes'] = stale
     state['pending'] = [h for h in pending if h not in cache]
-    state['cursor'] += new
-    return new
+    state['pending_since'] = {h: state['pending_since'][h] for h in state['pending']}
+    state['queue_since'] = min(state['pending_since'].values(), default=state['queue_since'])
+    state['cursor'] += len(cache)
+    return len(cache)
+
+
+def drain_night(cfg, out_dir=None, *, deadline, clock=time.monotonic, embed_fn=None):
+    out_dir = os.path.expanduser(out_dir or cfg.get('record', {}).get('semantic_dir') or conv.CONV_DIR)
+    with writer_lock(out_dir) as got:
+        if not got:
+            return dict(new=0, skipped='locked')
+        state = conv.load_semantic_state(out_dir)
+        pieces, store = conv.semantic_snapshot(out_dir, state, cfg, segmented=True)
+        pending_before = state['pending']
+        wanted = {conv.piece_id(p): conv.piece_hash(p, cfg) for p in pieces}
+        have = set(store['hashes']) if store else set()
+        update_pending(state, wanted.values(), have, time.time())
+        stale_before = state.get('stale_hashes', {})
+        pending = set(state['pending'])
+        state['stale_hashes'] = {key: h for key, h in stale_before.items()
+                                 if wanted.get(key) in pending and h in have}
+        new = drain_pending(state, pieces, store, cfg, out_dir, embed_fn, clock, deadline, None, checkpoint=True)
+        if new or pending_before != state['pending'] or stale_before != state['stale_hashes'] or state['pending']:
+            conv.publish_semantic_state(out_dir, state)
+        return dict(new=new, pending=len(state['pending']))
 
 
 def _local_messages(cfg, state, now):
@@ -142,7 +191,6 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
          record_con=None):
     wall_started = time.monotonic()
     cfg = cfg or load_config()
-    cfg = dict(cfg, embed=dict(cfg.get('embed', {}), keep_alive='60s'))
     out_dir = os.path.expanduser(out_dir or cfg.get('record', {}).get('semantic_dir') or conv.CONV_DIR)
     now = time.time() if now is None else now
     local = messages is None
@@ -152,14 +200,15 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
         state = conv.load_semantic_state(out_dir)
         if state['last_tick'] is not None and now < max(state['last_tick'] + 30, state['retry_at']):
             return dict(new=0, pending=len(state['pending']), reason='interval', cursor=state['cursor'])
-        pieces, store = conv.semantic_snapshot(out_dir, state, cfg)
+        base_pieces = conv.load_base_pieces(state['base_dir'])
+        previous, store = conv.semantic_snapshot(out_dir, state, cfg, base_pieces=base_pieces, segmented=True)
         if messages is None:
             messages, removed, files = _local_messages(cfg, state, now)
             state['files'] = files
             removed -= {conv.message_key(m) for m in messages}
         else:
             present = {conv.message_key(m) for m in messages}
-            removed = {conv.message_key(p) for p in pieces} - present
+            removed = {conv.message_key(p) for p in previous} - present
         fingerprints = state['fingerprints']
         changed = set(removed)
         additions = []
@@ -180,19 +229,17 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
         state['delta'] = [p for p in state['delta'] if conv.message_key(p) not in changed] + additions
         state['replaced'] = sorted(set(state['replaced']) | changed)
         state['built_at'] = conv._iso(now) + 'Z'
-        pieces, store = conv.semantic_snapshot(out_dir, state, cfg)
+        pieces = conv.semantic_pieces(base_pieces, state)
         have = set(store['hashes']) if store else set()
-        wanted = list(dict.fromkeys(conv.piece_hash(p, cfg) for p in pieces))
-        pending = [h for h in state['pending'] if h in wanted and h not in have]
-        pending.extend(h for h in wanted if h not in have and h not in pending)
-        state['pending'] = pending
-        state['queue_since'] = state.get('queue_since', now) if pending else now
+        by_id = {conv.piece_id(p): conv.piece_hash(p, cfg) for p in pieces}
+        state['stale_hashes'] = conv.stale_piece_hashes(previous, by_id, store, state, cfg)
+        wanted = list(dict.fromkeys(by_id.values()))
+        update_pending(state, wanted, have, now)
+        pending = state['pending']
         state['last_tick'] = now
         # BM25/수정 tombstone을 모델 요청보다 먼저 공개한다.
         if len(state['delta']) >= 1024 or len(state['replaced']) >= 1024:
-            conv.compact(out_dir, cfg, locked=True, state=state)
-            state = conv.load_semantic_state(out_dir)
-            pieces, store = conv.semantic_snapshot(out_dir, state, cfg)
+            conv.compact(out_dir, cfg, locked=True, state=state, snapshot=(pieces, store))
         else:
             conv.publish_semantic_state(out_dir, state)
         result = dict(new=0, reused=len(wanted) - len(pending), need=len(pending), model_calls=0,
@@ -241,6 +288,7 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
                 state['retry_at'] = now + (60, 120, 240, 600)[min(state['failures']-1, 3)]
                 conv.publish_semantic_state(out_dir, state)
                 result.update(new=0, error=type(error).__name__, model_calls=len(calls))
-        result.update(pending=len(state['pending']), cursor=state['cursor'], retry_at=state['retry_at'])
+        result.update(pending=len(state['pending']), cursor=state['cursor'], retry_at=state['retry_at'],
+                      queue_age=max(0, now - state['queue_since']) if state['pending'] else 0)
         result['sec'] = time.monotonic() - wall_started
         return result

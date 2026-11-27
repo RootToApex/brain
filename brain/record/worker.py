@@ -299,6 +299,7 @@ def _run(c, no_sync, extract, send):
         from . import policy
         night = None if no_sync else _night_date(c, time.time())
         jobs = {"github": "GitHub", "backup": "백업", "conv": "대화 색인"}
+        jobs["embed_backlog"] = None
         if c.get("vectors", True) or c.get("semantic_tick", False):
             jobs["vectors"] = None
         if send:
@@ -311,9 +312,9 @@ def _run(c, no_sync, extract, send):
                     if _night_due(con, c, night, job, stage):
                         pending.add(job)
                 except Exception as e:
-                    if job != "conv":
+                    if job not in {"conv", "embed_backlog"}:
                         night_schedule_failed = True
-                    stage_err(con, stage or "기록 벡터", "야간 일정", e)
+                    stage_err(con, stage or ("임베딩 밀림" if job == "embed_backlog" else "기록 벡터"), "야간 일정", e)
         pol = False
         try:
             if not no_sync:
@@ -518,7 +519,7 @@ def _run(c, no_sync, extract, send):
                     _night_complete(con, pending, "vectors", night)
             except Exception as e:
                 stage_err(con, "기록 벡터", "야간 완료 표시", e)
-        if night and not night_schedule_failed and not (pending - {"conv"}):
+        if night and not night_schedule_failed and not (pending - {"conv", "embed_backlog"}):
             try:
                 if meta_get(con, "last_sync_night") != night:
                     with tx(con):
@@ -531,9 +532,6 @@ def _run(c, no_sync, extract, send):
                 from .. import conv
                 m = conv.build(days=c.get("conv_days"))
                 res["conv_index"] = {"pieces": m["pieces"], "messages": m["messages"]}
-                if c.get("conv_embed", True):  # 새 조각만 임베딩(해시 같으면 재사용)
-                    e = conv.embed_sync()
-                    res["conv_index"].update({"embed_new": e["new"], "embed_sec": round(e["sec"])})
                 stage_ok(con, "대화 색인", "조각 %s" % m["pieces"])
                 with tx(con):
                     meta_set(con, "last_conv_sync", now_iso())
@@ -543,6 +541,39 @@ def _run(c, no_sync, extract, send):
                 stage_err(con, "대화 색인", "색인", "%r" % (e,))
                 bump(con, today(), "conv_index_fail")
                 res["conv_index_error"] = str(e)[:200]
+        if night and c.get("conv_embed", True) and res.get("semantic_tick", {}).get("pending"):
+            pending.add("embed_backlog")
+        if "embed_backlog" in pending and time.time() < stop_at:
+            try:
+                from .. import load_config
+                from ..indexer import embed_documents
+                from .semantic import drain_night
+                lo, hi = c.get("night_hours") or NIGHT_HOURS
+                window_end = (datetime.datetime.fromisoformat(night)
+                              + datetime.timedelta(hours=hi + (24 if lo > hi else 0))).timestamp()
+                conf = dict(load_config(), record=c)
+                work = res["embed_backlog"] = {}
+                now = time.monotonic()
+                deadline = now + max(0, min(stop_at, window_end) - time.time())
+                do_conv = c.get("conv_embed", True)
+                try:
+                    work["docs"] = embed_documents(conf, all_pending=True,
+                                                   deadline=(now + deadline) / 2 if do_conv else deadline)
+                except Exception as e:
+                    work["docs"] = dict(error=type(e).__name__)
+                if do_conv:
+                    try:
+                        work["conv"] = drain_night(conf, deadline=deadline)
+                    except Exception as e:
+                        work["conv"] = dict(error=type(e).__name__)
+                if "conv" not in pending and all(r.get("pending") == 0 for r in work.values()):
+                    stage_ok(con, "임베딩 밀림", str(work))
+                    with tx(con):
+                        _night_complete(con, pending, "embed_backlog", night)
+                elif any(r.get("error") for r in work.values()):
+                    stage_err(con, "임베딩 밀림", "변환", str(work))
+            except Exception as e:
+                stage_err(con, "임베딩 밀림", "야간 완료 표시", e)
         # 로컬 md 사본(POLICY·블로그 글·보고서): 원본 해시가 바뀐 것만, 사용량 예산 안에서
         if send and pol:
             try:

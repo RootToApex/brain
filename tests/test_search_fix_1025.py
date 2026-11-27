@@ -506,3 +506,10 @@ class SearchFix(unittest.TestCase):
                     out = conv.ce_rerank("q", rs, cfg, post=self.post, blend=False)
                     expected = ["u", "a"] if source != "claude_app" and bonus > .5 else ["a", "u"]
                     self.assertEqual([r["uuid"] for r in out], expected)
+
+
+def load_tests(loader, suite, pattern):
+    # 지정 검사에 첫 묶음 회귀 시험을 포함한다. 전체 발견 시에는 파일을 직접 읽는다.
+    if pattern is None:
+        suite.addTests(loader.loadTestsFromName('tests.test_fix_search_a'))
+    return suite

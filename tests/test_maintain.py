@@ -407,7 +407,7 @@ class DailyIndex(unittest.TestCase):
         with mock.patch.object(indexer, "build", side_effect=build) as b:
             self.assertFalse(self.auto_closed(check, run)[0])
             M.ensure_index(self.cfg)  # run()의 중복 호출도 재생성하지 않는다
-            b.assert_called_once_with(embed=True)
+            b.assert_called_once_with(embed=True, daytime=True)
         run.assert_not_called()
 
     def test_embed_failure_persists_and_is_visible_until_recovery(self):

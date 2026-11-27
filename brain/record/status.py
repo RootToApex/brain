@@ -103,8 +103,11 @@ def summary_lines(con, c, short=False):
         warning = index_refresh_warning()
     except (AttributeError, KeyError, TypeError):
         warning = "⚠ 문서 갱신 상태를 읽지 못함"
-    if warning:
+    backlog_lines = _embedding_backlog_lines(c)
+    if warning and not (backlog_lines and backlog_lines[0].startswith("문서 임베딩 밀림 0개")
+                        and "야간 처리 대기" in warning):
         L.append(warning)
+    L += backlog_lines
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
         return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c) + missed_lines(con, c)
@@ -158,6 +161,43 @@ def summary_lines(con, c, short=False):
         L.append("소급 미확정 %d건 — 시작 주입·관련 결정 주입·확인 필요 대기열·자동 검토에서 제외(recall 보조 결과로만)" % len(retro))
     L += missed_lines(con, c)
     return L
+
+
+def _embedding_backlog_lines(c, now=None, *, document_dir=None, conversation_dir=None):
+    from .. import conv
+    from ..indexer import document_generation
+    lines = []
+    now = time.time() if now is None else now
+    try:
+        directory = document_dir or document_generation()
+        path = os.path.join(directory, 'vectors_meta.json')
+        with open(path, encoding='utf-8') as f:
+            docs = json.load(f)
+        pending = docs.get('pending_hashes', [])
+        since = docs.get('pending_since', {})
+        saved_at = os.path.getmtime(path)
+        oldest = min((since.get(h, saved_at) for h in pending), default=now)
+        lines.append(_embedding_backlog_line("문서", len(pending), now - oldest))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        lines.append("⚠ 문서 임베딩 밀림을 읽지 못함")
+    try:
+        directory = conversation_dir or os.path.expanduser(c.get('semantic_dir') or conv.CONV_DIR)
+        state = conv.load_semantic_state(directory)
+        if state.get('last_tick') is not None or state.get('built_at') or state['pending']:
+            pending = state['pending']
+            since = state.get('pending_since', {})
+            oldest = min((since.get(h, state.get('queue_since', now)) for h in pending), default=now)
+            lines.append(_embedding_backlog_line("대화", len(pending), now - oldest))
+    except (OSError, ValueError):
+        lines.append("⚠ 대화 임베딩 밀림을 읽지 못함")
+    return lines
+
+
+def _embedding_backlog_line(label, count, age):
+    warning = "⚠ " if count > 16 or (count and age >= 86400) else ""
+    return "%s%s 임베딩 밀림 %d개 · 최장 %d분" % (warning, label, count, max(0, int(age // 60)))
 
 
 def _retro_unconfirmed(con):

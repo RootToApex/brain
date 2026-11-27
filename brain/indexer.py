@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 import shutil
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 from . import DATA, expand, load_config, short
 from .text import chunk_lines, headings, parse_frontmatter, split_to_budget
@@ -82,26 +82,29 @@ def atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def build(cfg=None, embed=False, log=None):
+def build(cfg=None, embed=False, log=None, *, daytime=False):
     """잠겨 있으면(다른 index 가 실행 중) {"skipped": "locked"} 를 즉시 반환."""
     with index_lock() as got:
         if not got:
             return {"skipped": "locked"}
-        return _build(cfg, embed, log)
+        result = _build(cfg, embed, log)
+        if daytime and result.get('embed', {}).get('pending'):
+            result['embed'].update(skipped='밀린 문서 조각 %d개 · 야간 처리 대기' % result['embed']['pending'])
+        return result
 
 
 def _build(cfg=None, embed=False, log=None):
     cfg = cfg or load_config()
     t0 = time.time()
     records, chunks = [], []
+    unreadable = 0
     for path, axis in collect(cfg):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
             st = os.stat(path)
         except OSError:
-            if cfg.get('splitter_version', 1) == 2:
-                raise
+            unreadable += 1
             continue
         lines = text.split("\n")
         fm, _ = parse_frontmatter(text)
@@ -144,7 +147,11 @@ def _build(cfg=None, embed=False, log=None):
     chunks.extend(recs)
     os.makedirs(DATA, exist_ok=True)
     if cfg.get('splitter_version', 1) == 2:
-        return _publish_v2(records, chunks, recs, cfg, embed, log, t0)
+        result = _publish_v2(records, chunks, recs, cfg, embed, log, t0)
+        result['unreadable_files'] = unreadable
+        if unreadable and log:
+            log("읽을 수 없어 건너뛴 문서 %d개" % unreadable)
+        return result
     atomic_write(os.path.join(DATA, "index.json"),
                  json.dumps({"generated": time.time(), "records": records}, ensure_ascii=False))
     atomic_write(os.path.join(DATA, "chunks.jsonl"),
@@ -194,34 +201,55 @@ def publish_documents(pointer):
             shutil.rmtree(path)
 
 
-def embed_documents(cfg, log=None, all_pending=False):
+def embed_documents(cfg, log=None, all_pending=False, *, deadline=None):
     from .search import load_chunks
-    directory = document_generation()
-    chunks = load_chunks()
-    if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
-        raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
-    # 문서는 그대로 두고 벡터 manifest만 원자적으로 공개한다. 실패하면 직전 저장소가 유지된다.
-    return _embed_document_vectors(chunks, cfg, directory, log, all_pending)
+    # CLI는 이미 색인 잠금을 잡고, 야간 단계는 여기서 잡는다.
+    with (nullcontext(True) if deadline is None else index_lock()) as got:
+        if not got:
+            return dict(new=0, skipped='locked')
+        directory = document_generation()
+        if deadline is not None and not os.path.exists(os.path.join(directory, 'chunks.jsonl')):
+            return dict(new=0, pending=0)
+        chunks = load_chunks(directory)
+        if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
+            raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
+        # 문서는 그대로 두고 벡터 매니페스트만 원자적으로 공개한다.
+        return _embed_document_vectors(chunks, cfg, directory, log, all_pending, deadline=deadline)
 
 
-def _embed_document_vectors(chunks, cfg, directory, log, all_pending=False):
+def _embed_document_vectors(chunks, cfg, directory, log, all_pending=False, *, deadline=None, background=False):
     from .embed import sync
     options = {}
-    if not all_pending:
+    errors = []
+    background = background or deadline is not None
+    if not all_pending or deadline is not None:
         from .record.semantic import _request
-        deadline = time.monotonic() + 10
-        daytime = dict(cfg, embed=dict(cfg.get('embed', {}), keep_alive='60s'))
+        deadline = time.monotonic() + 10 if deadline is None else deadline
+
         def bounded_embed(texts):
             remaining = deadline - time.monotonic()
             if remaining <= .05:
-                raise TimeoutError('문서 v2 변환 회차 예산 소진')
-            return _request(texts, daytime, max(.001, remaining - .01))
-        options.update(embed_fn=bounded_embed, batch=8, max_new=16)
-    return sync([c for c in chunks if not c['path'].startswith('rec:')], cfg,
-                vec_path=os.path.join(directory, 'vectors.f32'),
-                meta_path=os.path.join(directory, 'vectors_meta.json'),
-                input_version='docs-v2', retain_previous=True,
-                manifest={'splitter_version': 2}, log=log, **options)
+                return None
+            try:
+                vectors = _request(texts, cfg, max(.001, remaining - .01))
+            except TimeoutError:
+                return None
+            except Exception as error:
+                if not background:
+                    raise
+                errors.append('%s: %s' % (type(error).__name__, error))
+                return None
+            return vectors if time.monotonic() <= deadline else None
+
+        options.update(embed_fn=bounded_embed, batch=8, max_new=None if all_pending else 16)
+    result = sync([c for c in chunks if not c['path'].startswith('rec:')], cfg,
+                  vec_path=os.path.join(directory, 'vectors.f32'),
+                  meta_path=os.path.join(directory, 'vectors_meta.json'),
+                  input_version='docs-v2', retain_previous=True,
+                  manifest={'splitter_version': 2}, log=log, keep_stale=True, **options)
+    if errors:
+        result['error'] = errors[0]
+    return result
 
 
 def _publish_v2(records, chunks, recs, cfg, embed, log, t0):
@@ -239,7 +267,9 @@ def _publish_v2(records, chunks, recs, cfg, embed, log, t0):
     res = dict(files=len(records), chunks=len(chunks), records=len(recs), sec=time.time() - t0)
     if embed:
         try:
-            res['embed'] = _embed_document_vectors(chunks, cfg, directory, log)
+            res['embed'] = _embed_document_vectors(chunks, cfg, directory, log, background=True)
+            if res['embed'].get('error'):
+                res['embed_error'] = res['embed']['error']
         except Exception as error:
             res['embed_error'] = '%s: %s' % (type(error).__name__, error)
     for c in chunks:

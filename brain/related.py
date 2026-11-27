@@ -4,7 +4,7 @@ import sqlite3
 import time
 from operator import mul
 
-from .embed import clean_body, embed_text, text_hash
+from .embed import clean_body, document_hash, document_hashes, text_hash
 from .text import tokenize
 
 _STORE_CACHE = {}
@@ -45,14 +45,18 @@ def _vectors(store, cfg):
     if '_related_vectors' in store:
         return store['_related_vectors']
     dim = store['dim']
-    data = memoryview(store['vecs'])
-    vectors = {h: dict(vector=data[i*dim:(i+1)*dim], model=model, model_id=model_id, dim=dim)
-               for i, h in enumerate(store['hashes'])}
+    if 'rows' in store:
+        rows = store['rows'].items()
+    else:
+        data = memoryview(store['vecs'])
+        rows = ((h, (data, i * dim)) for i, h in enumerate(store['hashes']))
+    vectors = {h: dict(vector=memoryview(data)[offset:offset + dim], model=model, model_id=model_id, dim=dim)
+               for h, (data, offset) in rows}
     store['_related_vectors'] = vectors
     return vectors
 
 
-def load_candidates(cfg=None):
+def load_candidates(cfg=None, *, document_sources=None):
     """원문 임의 경로를 열지 않는다. 기록은 매 호출 최신 읽기 전용 snapshot으로 확인한다."""
     from . import conv, search
     from .record import cfg as record_cfg
@@ -62,23 +66,35 @@ def load_candidates(cfg=None):
     cfg = cfg or load_config()
     out, errors = [], []
     try:
-        directory = document_generation(search.DATA)
-        signature = (directory, _stamp(os.path.join(directory, 'chunks.jsonl')))
-        if _DOCUMENT_CACHE.get('signature') == signature:
-            chunks = _DOCUMENT_CACHE['chunks']
+        sources = document_sources or {}
+        if 'chunks' in sources:
+            chunks = sources['chunks']
         else:
-            chunks = search.load_chunks()
-            _DOCUMENT_CACHE.update(signature=signature, chunks=chunks)
+            directory = document_generation(search.DATA)
+            signature = (directory, _stamp(os.path.join(directory, 'chunks.jsonl')))
+            if _DOCUMENT_CACHE.get('signature') == signature:
+                chunks = _DOCUMENT_CACHE['chunks']
+            else:
+                chunks = search.load_chunks()
+                _DOCUMENT_CACHE.update(signature=signature, chunks=chunks)
         generation = next((c.get('document_generation') for c in chunks if c.get('document_generation')), None)
-        from .embed import VEC_PATH, META_PATH
-        st = _cached_store(os.path.join(generation, 'vectors.f32') if generation else VEC_PATH,
-                           os.path.join(generation, 'vectors_meta.json') if generation else META_PATH, cfg)
+        if 'store' in sources and sources.get('generation') == generation:
+            st = sources['store']
+        else:
+            from .embed import VEC_PATH, META_PATH
+            st = _cached_store(os.path.join(generation, 'vectors.f32') if generation else VEC_PATH,
+                               os.path.join(generation, 'vectors_meta.json') if generation else META_PATH, cfg)
         vectors = _vectors(st, cfg)
+        lookup = document_hashes(st) if vectors else None
+        hashes = sources.get('hashes', {})
         for c in chunks:
             if c['path'].startswith('rec:'):
                 continue
+            h = hashes.get(id(c))
+            if h is None and lookup:
+                h = document_hash(c, cfg, lookup)
             out.append(dict(c, source='docs', key=os.path.abspath(os.path.expanduser(c['path'])),
-                            **vectors.get(text_hash(embed_text(c, cfg)), {})))
+                            **vectors.get(h, {})))
         if not vectors:
             errors.append('docs:vector_unavailable')
     except (OSError, ValueError, SystemExit) as error:
@@ -105,14 +121,15 @@ def load_candidates(cfg=None):
     except (OSError, ValueError, sqlite3.Error) as error:
         errors.append('record:' + type(error).__name__)
     try:
-        corpus = conv.Corpus(rc.get('semantic_dir'), with_bm25=False)
+        corpus = conv.Corpus(rc.get('semantic_dir'), with_bm25=False, segmented=True)
         st = conv._load_store(corpus)
         vectors = _vectors(st, cfg)
+        stale = getattr(corpus, 'semantic_state', {}).get('stale_hashes', {})
         for p in corpus.pieces:
             if conv._skip(p):
                 continue
             row = dict(p, source='conv', origin=p.get('source', 'claude_code'), key=p['uuid'], path=p['file'],
-                       heading=p.get('title', ''), **vectors.get(conv.piece_hash(p, cfg), {}))
+                       heading=p.get('title', ''), **vectors.get(conv.piece_store_hash(p, cfg, stale, vectors), {}))
             out.append(row)
         if corpus.pieces and not vectors:
             errors.append('conv:vector_unavailable')
@@ -136,17 +153,47 @@ def resolve_seed(seed, candidates):
     return rows
 
 
-def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_sec=.2, return_reason=False):
+def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_sec=.2, return_reason=False,
+                   *, contents=None):
     """문서 전체 조각과 후보의 최대 코사인. 전체 쌍 행렬을 만들지 않는다."""
     from .search import bm25_rank
     identity = {(r['source'], r['key']) for r in seeds}
-    copies = {text_hash(clean_body(r['text']).strip()) for r in seeds}
-    pool = [r for r in candidates if (r['source'], r['key']) not in identity
-            and r.get('active', True) and not r.get('skip')
-            and text_hash(clean_body(r['text']).strip()) not in copies]
     seed_vectors = [s for s in seeds if s.get('vector') is not None]
+    if seed_vectors:
+        # 출발점마다 복사본을 거른 뒤 타이머를 시작한다. annotate는 이 준비 시간도 공용 예산에서 차감한다.
+        copies = {text_hash(clean_body(r['text']).strip()) for r in seeds}
+        pool = [r for r in candidates if (r['source'], r['key']) not in identity
+                and r.get('active', True) and not r.get('skip')
+                and text_hash(clean_body(r['text']).strip()) not in copies]
+        started = time.monotonic()
+    else:
+        if contents is None:
+            contents = {}
+
+        def content(row):
+            key = id(row)
+            if key not in contents:
+                contents[key] = text_hash(clean_body(row['text']).strip())
+            return contents[key]
+
+        started = time.monotonic()
+
+        def check_budget():
+            if time.monotonic() - started > budget_sec:
+                raise TimeoutError
+
+        copies = {content(r) for r in seeds}
+        pool = []
+        try:
+            for i, row in enumerate(candidates):
+                if i % block_size == 0:
+                    check_budget()
+                if ((row['source'], row['key']) not in identity and row.get('active', True)
+                        and not row.get('skip') and content(row) not in copies):
+                    pool.append(row)
+        except TimeoutError:
+            return ([], 'display_budget') if return_reason else []
     scores = []
-    started = time.monotonic()
     reason = None
     def signature(row):
         return row.get('model'), row.get('model_id', row.get('model')), row.get('dim')
@@ -181,23 +228,33 @@ def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_
             for i, score in zip(indices, values):
                 if score >= threshold:
                     scores.append((float(score), i, 'vec'))
-    if not seed_vectors:
+    if not reason and (not seed_vectors or missing):
+        indices = missing if seed_vectors else range(len(pool))
+        reason = 'candidate_vector_unavailable' if seed_vectors else 'seed_vector_unavailable'
         query = ' '.join(s.get('heading', '') + ' ' + s['text'] for s in seeds)
-        scores = [(score, i, 'bm25') for score, i in bm25_rank(query, [tokenize(r.get('heading', '') + ' ' + r['text']) for r in pool])]
-        reason = 'seed_vector_unavailable'
-    elif missing and not reason:
-        reason = 'candidate_vector_unavailable'
-        query = ' '.join(s.get('heading', '') + ' ' + s['text'] for s in seeds)
-        scores.extend((score, missing[i], 'bm25') for score, i in bm25_rank(query, [tokenize(pool[i]['text']) for i in missing]))
+        if seed_vectors:
+            ranked = bm25_rank(query, [tokenize(pool[i]['text']) for i in indices])
+        else:
+            try:
+                tokens = []
+                for i in indices:
+                    check_budget()
+                    r = pool[i]
+                    tokens.append(tokenize(r.get('heading', '') + ' ' + r['text']))
+                ranked = bm25_rank(query, tokens, check_budget=check_budget)
+                check_budget()
+            except TimeoutError:
+                return ([], 'display_budget') if return_reason else []
+        scores.extend((score, indices[i], 'bm25') for score, i in ranked)
     scores.sort(key=lambda item: (item[2] != 'vec', -item[0], pool[item[1]]['source'], pool[item[1]]['key'], pool[item[1]].get('start', 0)))
     out, seen, seen_text = [], set(), set()
     for score, i, via in scores:
         row = pool[i]
         key = (row['source'], row['key'])
-        content = text_hash(clean_body(row['text']).strip())
-        if key in seen or content in seen_text:
+        h = text_hash(clean_body(row['text']).strip()) if seed_vectors else content(row)
+        if key in seen or h in seen_text:
             continue
-        seen.add(key); seen_text.add(content)
+        seen.add(key); seen_text.add(h)
         out.append(dict({key: value for key, value in row.items() if key != 'vector'}, score=score, via=via, reason=reason))
         if len(out) >= k:
             break
@@ -211,7 +268,7 @@ def related(seed, k=6, cfg=None, candidates=None, **kw):
     result = rank_neighbors(resolve_seed(seed, candidates), candidates, k=k, **kw)
     if kw.get('return_reason'):
         rows, reason = result
-        return rows, ';'.join(errors) or reason
+        return rows, reason if reason == 'display_budget' else ';'.join(errors) or reason
     return result
 
 
@@ -219,15 +276,18 @@ def annotate(results, cfg=None, candidates=None):
     if not results:
         return []
     errors = []
+    contents = {}
     if candidates is None:
-        candidates, errors = load_candidates(cfg)
+        sources = getattr(results, 'document_sources', None)
+        candidates, errors = load_candidates(cfg, document_sources=sources) if sources else load_candidates(cfg)
     out = []
     started = time.monotonic()
     for result in results:
         try:
             neighbors, reason = related(result, 3, candidates=candidates, return_reason=True,
-                                        budget_sec=max(0, .2-(time.monotonic()-started)))
-            reason = ';'.join(errors) or reason
+                                        budget_sec=max(0, .2-(time.monotonic()-started)), contents=contents)
+            if reason != 'display_budget':
+                reason = ';'.join(errors) or reason
         except ValueError:
             neighbors, reason = [], 'seed_unavailable'
         out.append(dict(result, related=neighbors, reason=reason))
@@ -242,4 +302,5 @@ def fmt_related(rows, reason=None):
             return '대화 %s %s-%s/%s' % (r['key'], r.get('start', 0), r.get('end', 0), r.get('origin', 'claude_code'))
         return '문서 %s:%s' % (r['path'], r.get('start', 1))
     text = ' · '.join('%s %.3f(%s)' % (label(r), r['score'], r['via']) for r in rows)
-    return '  관련: ' + (text or ('사용 불가(bm25 폴백)' if reason else '없음'))
+    return '  관련: ' + (text or ('시간 초과' if reason == 'display_budget'
+                               else '사용 불가(bm25 폴백)' if reason else '없음'))

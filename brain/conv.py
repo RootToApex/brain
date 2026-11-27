@@ -154,7 +154,7 @@ def _atomic(path, text):
 
 
 class Corpus:
-    def __init__(self, out_dir=None, *, with_bm25=True):
+    def __init__(self, out_dir=None, *, with_bm25=True, segmented=False):
         out_dir = out_dir or CONV_DIR
         self.dir = out_dir
         if os.path.exists(os.path.join(out_dir, 'semantic.json')):
@@ -165,16 +165,19 @@ class Corpus:
                     base = json.load(f).get('base_dir', out_dir)
                 with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
                     self.pieces = [json.loads(line) for line in f if line.strip()]
-                self.post, self.dl = piece_index(self.pieces) if with_bm25 else ({}, [])
+                self.post, self.dl = semantic_index(base, self.pieces, self.pieces) if with_bm25 else ({}, [])
                 self.avg = sum(self.dl)/len(self.dl) if self.dl else 1.0
                 self.meta = dict(built_at=None, semantic_error='delta_unavailable')
                 from .embed import load_store
                 self._store = load_store(os.path.join(base, 'vectors.f32'), os.path.join(base, 'vectors_meta.json')) or False
                 return
             self.semantic_state = state
-            self.pieces, self._store = semantic_snapshot(out_dir, state)
+            base = state.get('base_dir') or out_dir
+            base_pieces = load_base_pieces(base)
+            self.pieces, self._store = semantic_snapshot(out_dir, state, base_pieces=base_pieces,
+                                                         segmented=segmented)
             self.meta = dict(built_at=state.get('built_at'), pieces=len(self.pieces))
-            self.post, self.dl = piece_index(self.pieces) if with_bm25 else ({}, [])
+            self.post, self.dl = semantic_index(base, base_pieces, self.pieces) if with_bm25 else ({}, [])
             self.avg = sum(self.dl) / len(self.dl) if self.dl else 1.0
             return
         p = os.path.join(out_dir, "meta.json")
@@ -184,11 +187,7 @@ class Corpus:
             self.meta = json.load(f)
         with open(os.path.join(out_dir, "pieces.jsonl"), encoding="utf-8") as f:
             self.pieces = [json.loads(x) for x in f if x.strip()]
-        ix = dict(post={}, dl=[])
-        if with_bm25:
-            with open(os.path.join(out_dir, "bm25.pkl"), "rb") as f:
-                ix = pickle.load(f)
-        self.post, self.dl = ix["post"], ix["dl"]
+        self.post, self.dl = semantic_index(out_dir, self.pieces, self.pieces) if with_bm25 else ({}, [])
         self.avg = (sum(self.dl) / len(self.dl)) if self.dl else 1.0
 
     def bm25(self, query, topn=200, k1=1.5, b=0.75):
@@ -266,6 +265,50 @@ def piece_index(pieces):
     return post, dl
 
 
+def semantic_index(base, base_pieces, pieces):
+    path = os.path.join(base, 'bm25.pkl')
+    try:
+        if os.stat(path).st_mtime_ns < os.stat(os.path.join(base, 'pieces.jsonl')).st_mtime_ns:
+            return piece_index(pieces)
+        with open(path, 'rb') as f:
+            saved = pickle.load(f)
+        post, dl = saved['post'], saved['dl']
+        if not isinstance(post, dict) or not isinstance(dl, list) or len(dl) != len(base_pieces):
+            return piece_index(pieces)
+        base_count = len(base_pieces)
+        if len(pieces) >= base_count and all(a is b for a, b in zip(pieces, base_pieces)):
+            extra, lengths = piece_index(pieces[base_count:])
+            for term, entries in extra.items():
+                post.setdefault(term, []).extend((base_count + i, n) for i, n in entries)
+            return post, dl + lengths
+        positions = {id(p): i for i, p in enumerate(pieces)}
+        remap = [positions.get(id(p)) for p in base_pieces]
+        base_positions = {i for i in remap if i is not None}
+        lengths = [0] * len(pieces)
+        for old, new in enumerate(remap):
+            if new is not None:
+                lengths[new] = dl[old]
+        delta = [i for i in range(len(pieces)) if i not in base_positions]
+        extra, extra_lengths = piece_index([pieces[i] for i in delta])
+        for i, length in zip(delta, extra_lengths):
+            lengths[i] = length
+        result = {}
+        for term, entries in post.items():
+            kept = [(remap[i], n) for i, n in entries if remap[i] is not None]
+            if kept:
+                result[term] = kept
+        for term, entries in extra.items():
+            result.setdefault(term, []).extend((delta[i], n) for i, n in entries)
+        # 보통 남은 base 뒤에 delta가 붙는다. 중복 좌표가 순서를 바꾼 경우도 점수 동률 순서를 보존한다.
+        ordered = [i for i in remap if i is not None] + delta
+        if ordered != list(range(len(pieces))):
+            for entries in result.values():
+                entries.sort()
+        return result, lengths
+    except (OSError, EOFError, pickle.PickleError, TypeError, ValueError, KeyError, IndexError, AttributeError):
+        return piece_index(pieces)
+
+
 def load_semantic_state(out_dir):
     pointer = os.path.join(out_dir, 'semantic.json')
     try:
@@ -318,18 +361,25 @@ def _prune_semantic(out_dir, state, name):
                 shutil.rmtree(path)
 
 
-def semantic_snapshot(out_dir, state, cfg=None):
-    from .embed import load_store
-    base = state.get('base_dir') or out_dir
+def load_base_pieces(base):
     try:
         with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
-            pieces = [json.loads(line) for line in f if line.strip()]
+            return [json.loads(line) for line in f if line.strip()]
     except FileNotFoundError:
-        pieces = []
+        return []
+
+
+def semantic_pieces(base_pieces, state):
     replaced = set(state['replaced'])
-    pieces = [p for p in pieces if message_key(p) not in replaced] + state['delta']
-    pieces = list({(message_key(p), p['start'], p['end']): p for p in pieces}.values())
-    stores = []
+    pieces = [p for p in base_pieces if message_key(p) not in replaced] + state['delta']
+    return list({(message_key(p), p['start'], p['end']): p for p in pieces}.values())
+
+
+def semantic_snapshot(out_dir, state, cfg=None, *, base_pieces=None, segmented=False):
+    from .embed import load_store
+    base = state.get('base_dir') or out_dir
+    pieces = semantic_pieces(load_base_pieces(base) if base_pieces is None else base_pieces, state)
+    stores = {}
     for directory in (base, state.get('vector_dir')):
         if directory:
             expected = (cfg or {}).get('embed', {})
@@ -338,21 +388,76 @@ def semantic_snapshot(out_dir, state, cfg=None):
             if st and expected.get('model_id', expected.get('model')) not in (None, st.get('model_id', st['model'])):
                 st = None
             if st:
-                stores.append(st)
+                stores[directory] = st
     if not stores:
         return pieces, None
-    model, dim = stores[-1]['model'], stores[-1]['dim']
-    model_id = stores[-1].get('model_id', model)
+    last = next(reversed(stores.values()))
+    model, dim = last['model'], last['dim']
+    model_id = last.get('model_id', model)
     rows = {}
-    for st in stores:
+    for st in stores.values():
         if (st['model'], st['dim'], st.get('model_id', st['model'])) == (model, dim, model_id):
             for i, h in enumerate(st['hashes']):
-                rows[h] = st['vecs'][i * dim:(i + 1) * dim]
-    return pieces, dict(model=model, model_id=model_id, dim=dim, hashes=list(rows),
-                        ids=list(rows), vecs=array('f', (v for row in rows.values() for v in row)))
+                rows[h] = st['vecs'], i * dim
+    result = dict(model=model, model_id=model_id, dim=dim, hashes=list(rows), ids=list(rows), rows=rows)
+    if segmented:
+        base_store = stores.get(base)
+        # writer는 호환되지 않는 base 행도 이전과 같이 delta 중복 제거에서만 고려한다.
+        result['base_hashes'] = set(base_store['hashes']) if base_store else set()
+    else:
+        result['vecs'] = (last['vecs'] if len(stores) == 1 and len(rows) == len(last['hashes'])
+                          else vector_matrix(result, result['hashes']))
+        del result['rows']
+    return pieces, result
 
 
-def compact(out_dir=None, cfg=None, locked=False, state=None):
+def vector_row(store, h):
+    data, offset = store['rows'][h]
+    return data[offset:offset + store['dim']]
+
+
+def vector_matrix(store, hashes):
+    matrix = array('f')
+    for h in hashes:
+        matrix.extend(vector_row(store, h))
+    return matrix
+
+
+def piece_id(p):
+    return '%s:%d-%d' % (message_key(p), p['start'], p['end'])
+
+
+def stale_piece_hashes(previous, wanted, store, state, cfg):
+    if not store:
+        return {}
+    have = store['rows']
+    stale = state.get('stale_hashes', {})
+    missing = {key for key, h in wanted.items() if h not in have}
+    if not missing:
+        return {}
+    positions = {key.rpartition('-')[0] for key in missing}
+    by_id, by_start = {}, {}
+    for p in previous:
+        key = piece_id(p)
+        start = key.rpartition('-')[0]
+        if start in positions:
+            h = piece_hash(p, cfg)
+            by_id[key] = h if h in have else stale.get(key)
+            by_start[start] = None if start in by_start else by_id[key]
+    result = {}
+    for key in missing:
+        h = by_id.get(key) or by_start.get(key.rpartition('-')[0])
+        if h in have:
+            result[key] = h
+    return result
+
+
+def piece_store_hash(p, cfg, stale, have):
+    h = piece_hash(p, cfg)
+    return stale.get(piece_id(p), h) if stale and h not in have else h
+
+
+def compact(out_dir=None, cfg=None, locked=False, state=None, *, snapshot=None):
     """모델 호출 없이 base+delta를 완성 세대에 복사한 뒤 포인터를 교체한다."""
     from .record.semantic import writer_lock
     out_dir = out_dir or CONV_DIR
@@ -361,7 +466,7 @@ def compact(out_dir=None, cfg=None, locked=False, state=None):
             return compact(out_dir, cfg, locked=True) if got else False
     from .embed import save_store
     state = load_semantic_state(out_dir) if state is None else state
-    pieces, store = semantic_snapshot(out_dir, state, cfg)
+    pieces, store = semantic_snapshot(out_dir, state, cfg, segmented=True) if snapshot is None else snapshot
     directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
     os.mkdir(directory)
     _atomic(os.path.join(directory, 'pieces.jsonl'), ''.join(json.dumps(p, ensure_ascii=False) + '\n' for p in pieces))
@@ -371,12 +476,13 @@ def compact(out_dir=None, cfg=None, locked=False, state=None):
     _atomic(os.path.join(directory, 'meta.json'), json.dumps(dict(built_at=state.get('built_at'), pieces=len(pieces))))
     if store:
         wanted = {piece_hash(p, cfg) for p in pieces}
-        rows = [(h, store['vecs'][i * store['dim']:(i + 1) * store['dim']])
-                for i, h in enumerate(store['hashes']) if h in wanted]
-        save_store(store['model'], store['dim'], [h for h, _ in rows], [h for h, _ in rows],
-                   array('f', (v for _, row in rows for v in row)),
+        wanted.update(state.get('stale_hashes', {}).values())
+        hashes = [h for h in store['hashes'] if h in wanted]
+        save_store(store['model'], store['dim'], hashes, hashes, vector_matrix(store, hashes),
                    os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
                    input_version='conv-v1', model_id=store.get('model_id'))
+        if snapshot is not None:
+            store['base_hashes'] = set(hashes)
     state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None)
     publish_semantic_state(out_dir, state)
     return True
@@ -389,20 +495,22 @@ def _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir):
         if not got:
             raise RuntimeError('대화 writer 실행 중')
         state = load_semantic_state(out_dir)
-        _, store = semantic_snapshot(out_dir, state)
+        previous, store = semantic_snapshot(out_dir, state, segmented=True)
         directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
         meta = build(days, directory, files, now, size, ctx_chars, export_dir)
         corpus = Corpus(directory)
+        from .record.semantic import update_pending
+        wanted = {piece_id(p): piece_hash(p) for p in corpus.pieces}
+        state['stale_hashes'] = stale_piece_hashes(previous, wanted, store, state, None)
         if store:
-            wanted = {piece_hash(p) for p in corpus.pieces}
-            rows = [(h, store['vecs'][i*store['dim']:(i+1)*store['dim']]) for i, h in enumerate(store['hashes']) if h in wanted]
-            save_store(store['model'], store['dim'], [h for h, _ in rows], [h for h, _ in rows],
-                       array('f', (v for _, row in rows for v in row)),
+            retained = set(wanted.values()) | set(state['stale_hashes'].values())
+            hashes = [h for h in store['hashes'] if h in retained]
+            save_store(store['model'], store['dim'], hashes, hashes, vector_matrix(store, hashes),
                        os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
                        input_version='conv-v1', model_id=store.get('model_id'))
         have = set(store['hashes']) if store else set()
+        update_pending(state, wanted.values(), have, time.time() if now is None else now)
         state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None, files={},
-                     pending=list(dict.fromkeys(piece_hash(p) for p in corpus.pieces if piece_hash(p) not in have)),
                      built_at=meta['built_at'])
         publish_semantic_state(out_dir, state)
         return meta
@@ -443,7 +551,8 @@ def _embed_semantic(out_dir, cfg, log, embed_fn):
         chunks = [dict(path=message_key(p), start=p['start'], end=p['end'], text=piece_embed_text(p, cfg)) for p in pieces]
         result = sync(chunks, cfg, embed_fn=embed_fn, vec_path=vp, meta_path=mp, log=log,
                       text_fn=lambda c: c['text'], input_version='conv-v1')
-        state.update(vector_dir=directory, pending=[], cursor=state['cursor']+result['new'])
+        state.update(vector_dir=directory, pending=[], pending_since={}, stale_hashes={},
+                     cursor=state['cursor']+result['new'])
         publish_semantic_state(out_dir, state)
         return result
 
@@ -485,7 +594,9 @@ def _piece_rows(corpus, store, cfg):
     """조각 → (조각 번호, 임베딩 해시) — 질문마다 2만여 번 sha1 을 다시 하지 않게 코퍼스에 한 번만."""
     key = (id(store), (cfg or {}).get("embed", {}).get("max_chars", PIECE_CHARS))
     if getattr(corpus, "_hs_key", None) != key:
-        corpus._hs = [(i, piece_hash(pc, cfg)) for i, pc in enumerate(corpus.pieces)]
+        stale = getattr(corpus, 'semantic_state', {}).get('stale_hashes', {})
+        have = set(store['hashes']) if stale else ()
+        corpus._hs = [(i, piece_store_hash(pc, cfg, stale, have)) for i, pc in enumerate(corpus.pieces)]
         corpus._hs_key = key
     return corpus._hs
 

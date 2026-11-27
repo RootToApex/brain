@@ -179,7 +179,8 @@ def save_store(model, dim, ids, hashes, vecs, vec_path=None, meta_path=None,
 
 
 def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=16, log=None, text_fn=None,
-         retain_previous=False, input_version=None, manifest=None, max_new=None, reuse_existing=True):
+         retain_previous=False, input_version=None, manifest=None, max_new=None, reuse_existing=True,
+         keep_stale=False, now=None):
     """청크 전체에 대해 벡터를 맞춘다(해시 같으면 재사용). embed_fn(texts)->vectors 주입 가능.
     text_fn(chunk)->임베딩 입력 — 대화 조각처럼 문서가 아닌 입력용(기본 embed_text)."""
     cfg = cfg or load_config()
@@ -210,14 +211,21 @@ def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=1
             seen.add(h)
             need.append((h, t))
     new = 0
+    # 이미 대기 중인 해시를 앞으로 가져오고 새 해시는 수집 순서대로 그 뒤에 붙인다.
+    if keep_stale and old:
+        waiting = dict(need)
+        need = [(h, waiting.pop(h)) for h in old.get('pending_hashes', []) if h in waiting]
+        need.extend(waiting.items())
     pending = need[max_new:] if max_new is not None else []
     if max_new is not None:
         need = need[:max_new]
-        manifest = dict(manifest or {}, pending_hashes=[h for h, _ in pending])
     dim = (old["dim"] or None) if old else _opt(cfg, "dim", None)
     for i in range(0, len(need), batch):
         part = need[i:i + batch]
         vs = embed_fn([t for _, t in part])
+        if keep_stale and vs is None:
+            pending = need[i:] + pending
+            break
         if len(vs) != len(part):
             raise ValueError("임베딩 개수 불일치")
         dim = _validate_vectors(vs, dim)
@@ -228,7 +236,19 @@ def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=1
             log("  %d/%d  %.0fs" % (min(i + batch, len(need)), len(need), time.time() - t0))
     dim = len(next(iter(cache.values()))) if cache else 0
     vecs = array("f")
-    ready = [(key, h) for key, h in zip(ids, hashes) if h in cache]
+    previous_hash = dict(zip(old['ids'], old['hashes'])) if keep_stale and old else {}
+    ready = [(key, h if h in cache else previous_hash.get(key)) for key, h in zip(ids, hashes)]
+    ready = [(key, h) for key, h in ready if h in cache]
+    if keep_stale:
+        now = t0 if now is None else now
+        previous_since = (old or {}).get('pending_since', {})
+        previous_pending = set((old or {}).get('pending_hashes', ()))
+        previous_time = min(now, os.path.getmtime(meta_path or META_PATH)) if previous_pending else now
+        manifest = dict(manifest or {}, pending_since={
+            h: previous_since.get(h, previous_time if h in previous_pending else now) for h, _ in pending
+        })
+    if keep_stale or max_new is not None:
+        manifest = dict(manifest or {}, pending_hashes=[h for h, _ in pending])
     ids, hashes = [key for key, _ in ready], [h for _, h in ready]
     for h in hashes:
         vecs.extend(cache[h])
@@ -240,6 +260,17 @@ def sync(chunks, cfg=None, embed_fn=None, vec_path=None, meta_path=None, batch=1
         save_store(model, dim, ids, hashes, vecs, vec_path, meta_path)
     return {"chunks": len(chunks), "new": new, "reused": len(ready) - new, "dim": dim,
             "sec": time.time() - t0, "pending": len(pending)}
+
+
+def document_hashes(store):
+    return (set(store['hashes']), dict(zip(store.get('ids', ()), store['hashes'])),
+            set(store.get('pending_hashes', ())))
+
+
+def document_hash(chunk, cfg, lookup):
+    h = text_hash(embed_text(chunk, cfg))
+    hashes, by_id, pending = lookup
+    return by_id.get(chunk_id(chunk), h) if h in pending and h not in hashes else h
 
 
 def vec_rank(qv, store, hashes_wanted, topn=100):

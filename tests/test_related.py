@@ -90,15 +90,42 @@ class RelatedTests(unittest.TestCase):
         self.assertEqual(annotated[0]['related'], [])
         self.assertEqual(annotated[0]['reason'], 'seed_vector_unavailable')
 
-    def test_expired_budget_keeps_vectors_without_full_bm25(self):
-        # 한 블록을 계산한 직후 예산 소진: 이미 찾은 뜻 비교 결과를 버리지 않는다.
-        clock = iter([0, 0, 1, 1, 1, 1, 1, 1])
-        with patch.object(self.mod.time, 'monotonic', side_effect=lambda: next(clock, 1)), \
-             patch('brain.search.bm25_rank', side_effect=AssertionError('예산 소진 뒤 전체 BM25 금지')):
-            rs, reason = self.mod.related('DEC-4', candidates=self.rows, block_size=1, return_reason=True)
-        self.assertTrue(rs)
-        self.assertTrue(all(r['via'] == 'vec' for r in rs))
-        self.assertEqual(reason, 'display_budget')
+    def test_vector_ranking_stops_at_the_original_block_boundary(self):
+        rows = [self.row('docs', 'first', '앞쪽 후보', [.625, 0]),
+                self.row('conv', 'tie-z', '같은 점수 뒤', [.875, 0]),
+                self.row('conv', 'tie-a', '같은 점수 앞', [.875, 0]),
+                self.row('docs', 'top', '마지막 최상위 후보', [1, 0])]
+        cases = [
+            ([0] * 10, [('top', 1, 'vec'), ('tie-a', .875, 'vec'), ('tie-z', .875, 'vec')], None),
+            ([0, 0, 1], [('first', .625, 'vec')], 'display_budget'),
+            ([0, 1], [], 'display_budget'),
+        ]
+        for seed in (self.rows[0], self.rows[-1]):
+            for ticks, expected, expected_reason in cases:
+                with self.subTest(seed=seed['key'], ticks=ticks), \
+                     patch.object(self.mod.time, 'monotonic', side_effect=iter(ticks + [1] * 10)), \
+                     patch('brain.search.bm25_rank', side_effect=AssertionError('벡터가 모두 있으면 BM25 불필요')):
+                    found, reason = self.mod.related(seed['key'], k=3, candidates=[seed, *rows], block_size=1,
+                                                     budget_sec=.000001, return_reason=True)
+                    self.assertEqual([(r['key'], r['score'], r['via']) for r in found], expected)
+                    self.assertEqual(reason, expected_reason)
+                    self.assertTrue(all(r['reason'] == expected_reason for r in found))
+
+    def test_annotation_filters_each_vector_seed_and_shares_display_budget(self):
+        seeds = [self.rows[0], self.rows[-1]]
+        # 첫 출발점은 후보 준비 뒤 한 블록을 계산한다. 두 번째는 남은 0.075초를 넘긴다.
+        ticks = iter([0, 0, .05, .06, .125, .15, .23])
+        samples = []
+        with patch.object(self.mod, 'text_hash', wraps=self.mod.text_hash) as hashes:
+            def now():
+                samples.append(hashes.call_count)
+                return next(ticks)
+            with patch.object(self.mod.time, 'monotonic', side_effect=now):
+                found = self.mod.annotate(seeds, candidates=self.rows)
+        self.assertEqual(len(found[0]['related']), 3)
+        self.assertEqual((found[1]['related'], found[1]['reason']), ([], 'display_budget'))
+        # 각 벡터 타이머는 해당 출발점의 후보 해시 다섯 개를 계산한 뒤 시작한다.
+        self.assertEqual(samples, [0, 0, 5, 5, 8, 13, 13])
 
     def test_large_vector_pool_uses_blocks_without_python_dot_products(self):
         import time
@@ -187,10 +214,16 @@ class RelatedTests(unittest.TestCase):
         self.rows[1]['text'] = '출발 본문 낱말'
         self.rows[2]['model_id'] = 'other-model'
         self.rows[2]['text'] = '출발 본문 다른 모델'
-        rs, reason = self.mod.related('DEC-4', candidates=self.rows, return_reason=True)
+        with patch.object(self.mod.time, 'monotonic', return_value=0):
+            rs, reason = self.mod.related('DEC-4', candidates=self.rows, budget_sec=.000001,
+                                          return_reason=True)
         self.assertEqual(reason, 'candidate_vector_unavailable')
         self.assertEqual(rs[0]['via'], 'vec')
         self.assertEqual({r['via'] for r in rs}, {'vec', 'bm25'})
+        with patch.object(self.mod.time, 'monotonic', side_effect=iter([0, 0, 1] + [2] * 10)), \
+             patch('brain.search.bm25_rank', side_effect=AssertionError('예산 소진 뒤 후보 BM25 금지')):
+            rs, reason = self.mod.related('DEC-4', candidates=self.rows, block_size=1, return_reason=True)
+        self.assertEqual((rs, reason), ([], 'display_budget'))
 
     def test_vectors_still_work_without_numpy(self):
         with patch.dict('sys.modules', {'numpy': None}):

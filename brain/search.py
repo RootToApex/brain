@@ -12,30 +12,38 @@ from .text import record_query, tokenize
 K1, B = 1.5, 0.75
 
 
-def load_chunks():
+def load_chunks(directory=None):
     from .indexer import document_generation
-    p = os.path.join(document_generation(DATA), "chunks.jsonl")
+    p = os.path.join(directory or document_generation(DATA), "chunks.jsonl")
     if not os.path.exists(p):
         raise SystemExit("data/chunks.jsonl 없음 — 먼저 `brain index`")
     with open(p, encoding="utf-8") as f:
         return [json.loads(l) for l in f if l.strip()]
 
 
-def bm25_rank(query, docs_tokens):
+def bm25_rank(query, docs_tokens, *, check_budget=None):
     """docs_tokens: list[list[str]] → [(점수, idx)] 내림차순(0점 제외)."""
     q = list(dict.fromkeys(tokenize(query)))
     n = len(docs_tokens)
     if not n or not q:
         return []
-    tfs = [Counter(t) for t in docs_tokens]
+    tfs = []
+    for i, tokens in enumerate(docs_tokens):
+        if check_budget and i % 64 == 0:
+            check_budget()
+        tfs.append(Counter(tokens))
     avg = sum(len(t) for t in docs_tokens) / n or 1
     df = Counter()
-    for tf in tfs:
+    for i, tf in enumerate(tfs):
+        if check_budget and i % 64 == 0:
+            check_budget()
         for w in q:
             if w in tf:
                 df[w] += 1
     res = []
     for i, tf in enumerate(tfs):
+        if check_budget and i % 64 == 0:
+            check_budget()
         dl = len(docs_tokens[i])
         s = 0.0
         for w in q:
@@ -50,15 +58,19 @@ def bm25_rank(query, docs_tokens):
     return res
 
 
-def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False):
+def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False, *, document_sources=None):
     """[(코사인, pool_idx)] 또는 None(임베딩 없음/쿼리 임베딩 실패)."""
-    from .embed import embed_text, load_store, query_vector, text_hash, vec_rank
+    from .embed import document_hash, document_hashes, load_store, query_vector, text_hash, vec_rank
     from .record.vectors import load_record_store, matching_rows, options, project_row, record_input
     injected = store is not None
     generation = next((c.get('document_generation') for c in pool if c.get('document_generation')), None)
-    store = store or (load_store(os.path.join(generation, 'vectors.f32'), os.path.join(generation, 'vectors_meta.json'),
-                                model=cfg.get('embed', {}).get('model', 'bge-m3')) if generation else
-                      load_store(model=cfg.get("embed", {}).get("model", "bge-m3")))
+    if any(not c["path"].startswith("rec:") for c in pool):
+        model = cfg.get("embed", {}).get("model", "bge-m3")
+        if not store:
+            store = (load_store(os.path.join(generation, 'vectors.f32'), os.path.join(generation, 'vectors_meta.json'),
+                                model=model) if generation else load_store(model=model))
+        if document_sources is not None:
+            document_sources.update(store=store, generation=generation)
     records = []
     if not include_closed and options(cfg)["vectors"]:
         for i, c in enumerate(pool):
@@ -84,8 +96,13 @@ def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False):
     topn = cfg.get("embed", {}).get("topn", 100)
     rows = {r["pool_idx"]: r for r in records}
     # 기존 주입 store 시험에도 현재 입력 해시를 노출하되 범용 저장소의 rec: 점수는 채택하지 않는다.
-    hs = [(i, text_hash(record_input(rows[i])) if i in rows else text_hash(embed_text(c, cfg)))
-          for i, c in enumerate(pool) if not c["path"].startswith("rec:") or i in rows]
+    lookup = document_hashes(store) if store else None
+    document_rows = {id(c): document_hash(c, cfg, lookup) for c in pool
+                     if lookup and not c["path"].startswith("rec:")}
+    if document_sources is not None:
+        document_sources['hashes'] = document_rows
+    hs = [(i, text_hash(record_input(rows[i])) if i in rows else document_rows[id(c)])
+          for i, c in enumerate(pool) if i in rows or id(c) in document_rows]
     ranked = [(s, i) for s, i in vec_rank(qv, store, hs, topn)
               if not pool[i]["path"].startswith("rec:")] if store else []
     if record_store:
@@ -99,13 +116,20 @@ def axis_ok(axis, want):
     return not want or axis == want or axis.startswith(want + ":")
 
 
+class SearchResults(list):
+    """기본 관련 보기가 같은 요청의 문서 조각과 벡터를 재사용할 수 있게 한다."""
+    __slots__ = ('document_sources',)
+
+
 def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
            mode="hybrid", store=None, qvec=None, weights=None, include_closed=False):
     """mode: bm25 | vec | hybrid. 임베딩이 없거나 실패하면 bm25 로 폴백.
     운영 기록 읽기 실패는 예외로 전달한다. chunks/store/qvec 는 테스트용 주입."""
     cfg = cfg or load_config()
+    document_sources = None
     if chunks is None:
         chunks = load_chunks()
+        document_sources = dict(chunks=chunks)
         if axis_ok("기록", axis):
             from .indexer import record_chunks
             latest = record_chunks(cfg, strict=True)
@@ -144,7 +168,10 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
     semantic_ids = set()
     if mode in ("vec", "hybrid"):
         try:
-            vr = _vec_ranked(query, pool, cfg, store, qvec, include_closed)
+            if document_sources is None:
+                vr = _vec_ranked(query, pool, cfg, store, qvec, include_closed)
+            else:
+                vr = _vec_ranked(query, pool, cfg, store, qvec, include_closed, document_sources=document_sources)
         except Exception:
             vr = None
         if vr:
@@ -171,7 +198,8 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
             g[2] += 1
             if pool[i]["mtime"] > pool[g[1]]["mtime"]:
                 g[1] = i
-    out, cnt = [], Counter()
+    out, cnt = SearchResults(), Counter()
+    out.document_sources = document_sources
     for key in order:
         s_, i, extra = groups[key]
         c = pool[i]
