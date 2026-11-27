@@ -447,7 +447,8 @@ class SearchFix(unittest.TestCase):
             seen.extend(hashes)
             return [(1.0, i) for i, h in hashes if h in memory["hashes"]]
 
-        with mock.patch.object(embed, "vec_rank", side_effect=vector):
+        with mock.patch.object(embed, "vec_rank", side_effect=vector), \
+                mock.patch("brain.record.vectors.load_record_store", return_value=None):
             result = self.run_search("점검분만", mode="vec", chunks=[c], store=store, qvec=[1.0])
         self.assertTrue(result)
         self.assertEqual(result[0]["via"], "bm25")

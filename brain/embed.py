@@ -1,14 +1,16 @@
 """로컬 임베딩(ollama bge-m3, 1024차원) — 표준 라이브러리만. numpy 가 있으면 검색에만 가속용으로 쓴다.
 
-저장: data/vectors.f32 (L2 정규화 float32 행렬, 행 순서 = vectors_meta.json 의 hashes)
-      data/vectors_meta.json {model, dim, ids[], hashes[]}
+문서 v2 저장: data/documents-<세대>/vectors.f32.<토큰>과 vectors_meta.json.
+행렬은 float32이며 행 순서는 매니페스트의 hashes를 따른다. 이전 data/ 저장소도 읽는다.
 증분: 임베딩 대상 텍스트의 sha1 이 같으면 재계산하지 않는다.
 검색 쪽은 절대 예외를 던지지 않는다(실패하면 None/빈 결과 → 호출부가 BM25 로 폴백).
 """
 import hashlib
+import glob
 import json
 import math
 import os
+import stat
 import time
 import urllib.request
 import uuid
@@ -27,6 +29,8 @@ def _opt(cfg, key, default):
 
 
 def chunk_id(c):
+    if 'vector_id' in c:
+        return c['vector_id']
     key = "%s:%d-%d" % (c["path"], c["start"], c["end"])
     if 'start_char' in c:
         key += '@%d-%d' % (c['start_char'], c['end_char'])
@@ -96,76 +100,119 @@ def _validate_vectors(vectors, dim=None):
 
 
 def load_store(vec_path=None, meta_path=None, model=None, input_version=None, model_id=None):
-    """→ {model, dim, ids, hashes, vecs(array f)} 또는 None(없음·깨짐). 락 없이 읽어도 안전:
-    meta 가 가리키는 벡터 파일(토큰 이름)만 읽고 길이가 안 맞으면 None."""
+    """벡터 파일이 사라지면 매니페스트부터 한 번 다시 읽는다. 읽지 못하면 None을 반환한다."""
     vec_path, meta_path = vec_path or VEC_PATH, meta_path or META_PATH
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            m = json.load(f)
-        if model is not None and m.get("model") != model:
+    for _ in range(2):
+        try:
+            return _load_store(vec_path, meta_path, model, input_version, model_id)
+        except FileNotFoundError:
+            continue
+        except Exception:
             return None
-        if input_version is not None and m.get("input_version") != input_version:
-            return None
-        if model_id is not None and m.get("model_id") != model_id:
-            return None
-        if not isinstance(m["ids"], list) or not isinstance(m["hashes"], list):
-            return None
-        if m.get("file") and os.path.basename(m["file"]) != m["file"]:
-            return None
-        if not isinstance(m["dim"], int) or m["dim"] < 0 or (m["ids"] and not m["dim"]):
-            return None
-        if m.get("schema") is not None:
-            required = {"schema", "input_version", "model_id", "generation", "file", "byte_length", "checksum"}
-            if not required <= m.keys() or m["schema"] != 1:
-                return None
-        a = array("f")
-        with open(m.get("file") and os.path.join(os.path.dirname(vec_path), m["file"]) or vec_path, "rb") as f:
-            raw = f.read()
-            a.frombytes(raw)
-        if m.get("schema") is not None:
-            if len(raw) != m["byte_length"] or hashlib.sha256(raw).hexdigest() != m["checksum"]:
-                return None
-        if len(a) != len(m["hashes"]) * m["dim"] or len(m["ids"]) != len(m["hashes"]):
-            return None
-        if 'row_norms' in m and len(m['row_norms']) != len(m['ids']):
-            return None
-        m["vecs"] = a
-        return m
-    except Exception:
+    return None
+
+
+def _load_store(vec_path, meta_path, model, input_version, model_id):
+    with open(meta_path, encoding="utf-8") as f:
+        m = json.load(f)
+    if model is not None and m.get("model") != model:
         return None
+    if input_version is not None and m.get("input_version") != input_version:
+        return None
+    if model_id is not None and m.get("model_id") != model_id:
+        return None
+    if not isinstance(m["ids"], list) or not isinstance(m["hashes"], list):
+        return None
+    if m.get("file") and os.path.basename(m["file"]) != m["file"]:
+        return None
+    if not isinstance(m["dim"], int) or m["dim"] < 0 or (m["ids"] and not m["dim"]):
+        return None
+    if m.get("schema") is not None:
+        required = {"schema", "input_version", "model_id", "generation", "file", "byte_length", "checksum"}
+        if not required <= m.keys() or m["schema"] != 1:
+            return None
+    a = array("f")
+    with open(m.get("file") and os.path.join(os.path.dirname(vec_path), m["file"]) or vec_path, "rb") as f:
+        raw = f.read()
+        a.frombytes(raw)
+    if m.get("schema") is not None:
+        if len(raw) != m["byte_length"] or hashlib.sha256(raw).hexdigest() != m["checksum"]:
+            return None
+    if len(a) != len(m["hashes"]) * m["dim"] or len(m["ids"]) != len(m["hashes"]):
+        return None
+    if 'row_norms' in m and len(m['row_norms']) != len(m['ids']):
+        return None
+    m["vecs"] = a
+    return m
+
+
+def private_makedirs(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    if stat.S_IMODE(os.stat(path).st_mode) != 0o700:
+        os.chmod(path, 0o700)
+
+
+def private_open(path, flags):
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def restrict_files(paths):
+    for path in paths:
+        try:
+            mode = os.stat(path, follow_symlinks=False).st_mode
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(mode) and stat.S_IMODE(mode) != 0o600:
+            os.chmod(path, 0o600)
+
+
+def restrict_store_files(vec_path, meta_path):
+    restrict_files([vec_path, meta_path, meta_path + '.previous', *glob.glob(vec_path + '.*')])
 
 
 def save_store(model, dim, ids, hashes, vecs, vec_path=None, meta_path=None,
                retain_previous=False, input_version=None, model_id=None, manifest=None):
     """벡터는 새 이름(vectors.f32.<토큰>)으로 쓰고, meta 를 os.replace 로 마지막에 교체(= 커밋)."""
-    import glob
     vec_path, meta_path = vec_path or VEC_PATH, meta_path or META_PATH
-    os.makedirs(os.path.dirname(vec_path), exist_ok=True)
+    private_makedirs(os.path.dirname(vec_path))
     if len(ids) != len(hashes) or len(vecs) != len(ids) * dim or (ids and dim <= 0):
         raise ValueError("저장소 행/차원 불일치")
+    norms = []
     if dim:
-        _validate_vectors((vecs[i:i + dim] for i in range(0, len(vecs), dim)), dim)
+        for i in range(0, len(vecs), dim):
+            row = vecs[i:i + dim]
+            # float32의 제곱은 float64 범위 안에 있고 모두 음이 아니다.
+            squared = sum(map(mul, row, row))
+            if not math.isfinite(squared) or not squared:
+                raise ValueError("임베딩 유한수/0벡터 오류")
+            norms.append(math.sqrt(squared))
+    restrict_store_files(vec_path, meta_path)
     previous = load_store(vec_path, meta_path) if retain_previous else None
     token = uuid.uuid4().hex
     fname = os.path.basename(vec_path) + "." + token
-    with open(os.path.join(os.path.dirname(vec_path), fname), "wb") as f:
+    with open(os.path.join(os.path.dirname(vec_path), fname), "wb", opener=private_open) as f:
         vecs.tofile(f)
     m = dict(manifest or {})
     m.update({"model": model, "dim": dim, "ids": ids, "hashes": hashes, "file": fname})
     # 값 검사는 쓰기에서 끝낸다. 비정규화 입력도 검색 때 행 전체를 정규화하지 않는다.
-    m['row_norms'] = [math.sqrt(sum(map(mul, row, row)))
-                      for row in (vecs[i:i + dim] for i in range(0, len(vecs), dim))] if dim else []
+    m['row_norms'] = norms
     if input_version is not None:
         m.update(schema=1, input_version=input_version, model_id=model_id or model,
                  generation=token, byte_length=len(vecs) * vecs.itemsize,
                  checksum=hashlib.sha256(vecs.tobytes()).hexdigest())
     tm = "%s.tmp.%s" % (meta_path, token)
-    with open(tm, "w", encoding="utf-8") as f:
+    with open(tm, "w", encoding="utf-8", opener=private_open) as f:
         json.dump(m, f)
     if previous:
         pm = dict(previous)
         pm.pop("vecs")
-        with open(tm + ".previous", "w", encoding="utf-8") as f:
+        with open(tm + ".previous", "w", encoding="utf-8", opener=private_open) as f:
             json.dump(pm, f)
         os.replace(tm + ".previous", meta_path + ".previous")
     os.replace(tm, meta_path)
@@ -274,7 +321,7 @@ def document_hash(chunk, cfg, lookup):
 
 
 def vec_rank(qv, store, hashes_wanted, topn=100):
-    """hashes_wanted: list[(pool_idx, hash)] → [(코사인, pool_idx)] 내림차순. 벡터 없는 청크는 제외."""
+    """정규화된 쿼리와 저장 행의 내적을 내림차순으로 반환한다. 벡터 없는 청크는 제외한다."""
     d = store["dim"]
     if len(qv) != d:
         return []

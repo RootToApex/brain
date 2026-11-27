@@ -10,6 +10,7 @@ import time
 from itertools import product
 
 from . import load_config
+from .conv import parse_rerank
 from .record.hooks import relevant_pool
 from .record.inject_vec import (candidate_order, select_result, semantic_relevant, rerank_candidates,
                                 W_DEFAULTS, W_GATE_KEYS, wide_options, gate_result, wide_document,
@@ -352,10 +353,7 @@ def probe_gold(q, rows, cfg, setting, result, *, post=None, clock=time.monotonic
     try:
         out = post(dict(query=query, documents=documents, top_n=len(documents))) if post else \
               _ce_scores(query, documents, cfg, min(1.0, cfg.get('record', {}).get('inject_deadline_sec', 1.0)))
-        scores = {int(x['index']): float(x['relevance_score']) for x in out['results']}
-        if (len(out['results']) != len(order) or set(scores) != set(range(len(order))) or
-                not all(math.isfinite(s) for s in scores.values())):
-            raise ValueError('ce_response')
+        scores = parse_rerank(out, len(order))
         ranked = sorted(scores, key=lambda i: (-scores[i], order[i]))
         probe.update(status='forced_gold_comparison', ce_query=query,
                      comparison_ids=[rows[i]['display_id'] for i in order],

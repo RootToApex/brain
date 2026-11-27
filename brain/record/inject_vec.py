@@ -142,6 +142,7 @@ def rerank_candidates(rows, cfg, prompt, bm25, computed, *, post=None,
                       clock=time.monotonic, deadline=None):
     """코사인 결과를 보존하고 남은 마감 안에서만 CE를 시도한다."""
     from .rows import current_search_body
+    from ..conv import parse_rerank
     rc = cfg.get('record', {})
     threshold = rc.get('inject_threshold', 0.55)
     topn = rc.get('inject_ce_topn', 20)
@@ -161,10 +162,7 @@ def rerank_candidates(rows, cfg, prompt, bm25, computed, *, post=None,
         remaining = _remaining(end, clock, 'ce_deadline')
         out = post(body) if post else _ce_scores(prompt, documents, cfg, remaining)
         _remaining(end, clock, 'ce_deadline')
-        scores = {int(x['index']): float(x['relevance_score']) for x in out['results']}
-        if (len(out['results']) != len(order) or set(scores) != set(range(len(order)))
-                or not all(math.isfinite(v) for v in scores.values())):
-            raise ValueError('ce_response')
+        scores = parse_rerank(out, len(order))
         scores = {order[i]: score for i, score in scores.items()}
         indices = select_candidates(bm25, cosines, 'BC', threshold, ce_scores=scores,
                                     ce_threshold=rc.get('inject_ce_threshold', -2), ce_topn=topn)
@@ -177,6 +175,7 @@ def rerank_candidates(rows, cfg, prompt, bm25, computed, *, post=None,
 
 
 def _cosine(qvec, store, index):
+    """정규화된 쿼리와 저장 행의 내적을 저장 행의 노름으로 나눈다."""
     dim = store['dim']
     vec = store['vecs'][index * dim:(index + 1) * dim]
     norms = store.get('row_norms')
@@ -300,9 +299,10 @@ def _projected_cosines(rows, cfg, prompt, store, embed_fn, deadline, clock):
 
 
 def _wide_relevant(rows, cfg, prompt, bm25, store, embed_fn, deadline, clock, post):
-    """기존 B 0.55를 확보하고, 넓은 합집합 전체를 CE 판정에 보낸다."""
+    """설정의 B 기준선을 확보하고 넓은 합집합 전체를 CE 판정에 보낸다."""
+    from ..conv import parse_rerank
     rc = cfg.get('record', {})
-    baseline_cfg = dict(cfg, record=dict(rc, inject_candidate='B', inject_threshold=0.55))
+    baseline_cfg = dict(cfg, record=dict(rc, inject_candidate='B'))
     cached_query = []
     def embed(texts):
         if texts == [prompt] and cached_query:
@@ -336,10 +336,7 @@ def _wide_relevant(rows, cfg, prompt, bm25, store, embed_fn, deadline, clock, po
         out = post(dict(query=query, documents=documents, top_n=len(documents))) if post else \
               _ce_scores(query, documents, cfg, remaining)
         _remaining(deadline, clock, 'ce_deadline')
-        scores = {int(x['index']): float(x['relevance_score']) for x in out['results']}
-        if (len(out['results']) != len(order) or set(scores) != set(range(len(order))) or
-                not all(math.isfinite(v) for v in scores.values())):
-            raise ValueError('ce_response')
+        scores = parse_rerank(out, len(order))
         scores = {order[i]: score for i, score in scores.items()}
         selected, reason = select_w(scores, opt)
         result.update(indices=selected, ce_scores=scores, stage='W', abstain_reason=reason)
@@ -347,7 +344,7 @@ def _wide_relevant(rows, cfg, prompt, bm25, store, embed_fn, deadline, clock, po
     except Exception as exc:
         result.update(indices=baseline['indices'], lexical_indices=baseline['lexical_indices'],
                       stage='B', ce_fallback=True, ce_reason=type(exc).__name__ + ':' + str(exc),
-                      abstain_reason='B_0.55_fallback')
+                      abstain_reason='B_%s_fallback' % rc.get('inject_threshold', 0.55))
     result['ce_sec'] = clock() - ce_start if ce_start is not None else 0.0
     return result
 

@@ -5,6 +5,7 @@ _WORD = re.compile(r"[0-9A-Za-z_]+|[가-힣]+")
 _HANGUL = re.compile(r"^[가-힣]+$")
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
+_FM_FIELD = re.compile(r"^\s*(name|description|type)\s*:\s*(.*)$")
 
 
 def record_query(query):
@@ -53,13 +54,24 @@ def parse_frontmatter(text):
         return {}, 0
     fm = {}
     for ln in lines[1:end]:
-        m = re.match(r"^\s*(name|description|type)\s*:\s*(.*)$", ln)
+        m = _FM_FIELD.match(ln)
         if m and m.group(1) not in fm:
             v = m.group(2).strip()
             if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
                 v = v[1:-1]
             fm[m.group(1)] = v
     return fm, end + 1
+
+
+def _description_start(lines, fm_end):
+    offset = len(lines[0]) + 1
+    for line in lines[1:fm_end - 1]:
+        field = _FM_FIELD.match(line)
+        if field and field.group(1) == 'description':
+            value = field.group(2).strip()
+            quoted = len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'"
+            return offset + field.start(2) + quoted
+        offset += len(line) + 1
 
 
 def headings(lines):
@@ -107,7 +119,7 @@ def chunk_lines(lines, max_lines=80, preamble_title=""):
 def split_to_budget(chunk, cfg=None, overlap=None):
     """문서만 재분할한다. offset은 문자 단위이며 표시 좌표는 원문 줄이다."""
     import os
-    from .embed import clean_body
+    from .embed import chunk_id, clean_body
     cfg = cfg or {}
     limit = cfg.get('embed', {}).get('max_chars', 2000)
     prefix = chunk['heading'] + '\n' + os.path.basename(chunk['path']) + '\n'
@@ -123,14 +135,17 @@ def split_to_budget(chunk, cfg=None, overlap=None):
         raise ValueError('겹침은 음수일 수 없음')
     raw = chunk['text']
     fm, fm_end = parse_frontmatter(raw)
+    description = fm.get('description', '')
+    coordinate_shift = 0
     if fm_end:
-        raw_body = '\n'.join(raw.split('\n')[fm_end:])
-        start = sum(len(s) + 1 for s in raw.split('\n')[:fm_end])
+        lines = raw.split('\n')
+        raw_body = '\n'.join(lines[fm_end:])
+        start = sum(len(s) + 1 for s in lines[:fm_end])
         start += len(raw_body) - len(raw_body.lstrip())
         positions = list(range(start, start + len(raw_body.strip())))
-        description = fm.get('description', '')
         if description:
-            ds = raw.find(description)
+            ds = _description_start(lines, fm_end)
+            coordinate_shift = ds - raw.find(description)
             positions = list(range(ds, ds + len(description))) + [max(0, start - 1)] + positions
     else:
         positions = list(range(len(raw)))
@@ -150,6 +165,14 @@ def split_to_budget(chunk, cfg=None, overlap=None):
                         body_start_char=a, body_end_char=b,
                         start=chunk['start'] + raw.count('\n', 0, min(coords)),
                         end=chunk['start'] + raw.count('\n', 0, max(coords))))
+        if coordinate_shift and a < len(description):
+            # 이전 좌표로 저장된 대기 조각도 기존 벡터를 찾을 수 있게 한다.
+            old_start = min(coords) - coordinate_shift
+            old_end = max(coords) - (coordinate_shift if b <= len(description) else 0)
+            out[-1]['vector_id'] = chunk_id(dict(chunk, start_char=origin + old_start,
+                                                end_char=origin + old_end + 1,
+                                                start=chunk['start'] + raw.count('\n', 0, old_start),
+                                                end=chunk['start'] + raw.count('\n', 0, old_end)))
         if b == len(body):
             break
         a = b - overlap

@@ -838,23 +838,24 @@ class WideInjectTests(SemanticFixture, unittest.TestCase):
         self.assertNotIn(298, order)
         self.assertEqual(len(set(order)), len(order))
 
-    def test_w_ce_failure_and_deadline_return_exact_b_055(self):
+    def test_w_ce_failure_and_deadline_return_configured_b(self):
         rows = self.prepare(2)
-        self.cfg['record']['inject_threshold'] = .99
         query = lambda ts: [[.6, .8] for _ in ts]
         def off(body): raise OSError('fixture_ce_off')
         now = [0.0]
         def late(body):
             now[0] = 1.01
             return {'results': [{'index': i, 'relevance_score': -10} for i in range(2)]}
-        for post in (off, lambda b: {'results': []}, late):
-            now[0] = 0.0
-            result = semantic_relevant(rows, self.cfg, '질문', [(1, 1), (1, 0)],
-                                       embed_fn=query, clock=lambda: now[0], post=post)
-            self.assertEqual(result['indices'], [0, 1])
-            self.assertEqual(result['stage'], 'B')
-            self.assertTrue(result['ce_fallback'])
-            self.assertTrue(result['ce_reason'])
+        for threshold, expected in ((.55, [0, 1]), (.99, [])):
+            self.cfg['record']['inject_threshold'] = threshold
+            for post in (off, lambda b: {'results': []}, late):
+                now[0] = 0.0
+                result = semantic_relevant(rows, self.cfg, '질문', [(1, 1), (1, 0)],
+                                           embed_fn=query, clock=lambda: now[0], post=post)
+                self.assertEqual(result['indices'], expected)
+                self.assertEqual(result['stage'], 'B')
+                self.assertTrue(result['ce_fallback'])
+                self.assertTrue(result['ce_reason'])
 
     def test_w_projection_failure_keeps_b_and_document_scope_is_current(self):
         rows = self.prepare()
@@ -1066,12 +1067,16 @@ class InjectEvalTests(SemanticFixture, unittest.TestCase):
             self.assertEqual(rc, 1); self.assertEqual(len(calls), 94)
         self.assertFalse((directory / 'record_vectors').exists())
 
-    def test_tuning_copy_and_grid_are_exact_registered_inputs(self):
-        from brain.inject_eval import GRID
+    def test_tuning_copy_is_exact_registered_input(self):
         root = Path(__file__).resolve().parent.parent
-        self.assertEqual((root / 'tests/t4_inject_tune40.json').read_bytes(),
-                         (root / 'data/t4/evalset/tune40.json').read_bytes())
-        self.assertEqual(json.loads((root / 'tests/inject_grid.json').read_text()), GRID)
+        original = root / 'data/t4/evalset/tune40.json'
+        if not original.is_file() or not Path(__file__).with_name('t4_inject_tune40.json').is_file():
+            self.skipTest('비교할 파일이나 등록 원본 data/t4/evalset/tune40.json이 없는 사본')
+        self.assertEqual(Path(__file__).with_name('t4_inject_tune40.json').read_bytes(), original.read_bytes())
+
+    def test_grid_is_exact_registered_input(self):
+        from brain.inject_eval import GRID
+        self.assertEqual(json.loads(Path(__file__).with_name('inject_grid.json').read_text()), GRID)
 
 
 class InjectPoolCacheTests(SemanticFixture, unittest.TestCase):

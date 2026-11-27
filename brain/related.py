@@ -155,7 +155,7 @@ def resolve_seed(seed, candidates):
 
 def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_sec=.2, return_reason=False,
                    *, contents=None):
-    """문서 전체 조각과 후보의 최대 코사인. 전체 쌍 행렬을 만들지 않는다."""
+    """정규화된 출발 조각과 후보 저장 행의 최대 내적을 사용한다. 전체 쌍 행렬은 만들지 않는다."""
     from .search import bm25_rank
     identity = {(r['source'], r['key']) for r in seeds}
     seed_vectors = [s for s in seeds if s.get('vector') is not None]

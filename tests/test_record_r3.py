@@ -10,7 +10,7 @@ from unittest import mock
 import tests
 from tests.test_record import Base, line, mkdec, write_tr
 
-from brain import load_config, maintain, record
+from brain import maintain, record
 from brain.record import __main__ as cli
 from brain.record import collect, importer, local, policy, review, rows, semantic, status, worker
 from brain.record.db import meta_get, meta_set, stage_err
@@ -45,9 +45,10 @@ class TRecordR3(Base):
                         self.assertIn('1-3,5', err)
         self.assertEqual(cli._seg_ids('1-3, 5'), [1, 2, 3, 5])
 
-    def test_15_deep_merge_and_effective_repository_settings(self):
-        conf = load_config()
-        with mock.patch.dict(os.environ, {'BRAIN_REC_CONFIG': ''}):
+    def test_15_deep_merge_and_effective_settings(self):
+        conf = {'record': {'inject_mode': 'semantic', 'search_text': {'model': 'fixture'}}}
+        with mock.patch.dict(os.environ, {'BRAIN_REC_CONFIG': ''}), \
+                mock.patch.object(record, 'load_config', return_value=conf):
             before = json.loads(json.dumps(record.DEFAULTS))
             before.update(conf.get('record', {}))
             for key in ('db', 'lock', 'log', 'projects_glob', 'allowlist', 'approval_signals'):

@@ -10,13 +10,13 @@ from contextlib import contextmanager
 from itertools import chain
 
 from .. import conv, load_config
-from ..embed import _validate_vectors, save_store, text_hash
+from ..embed import _validate_vectors, private_open, save_store, text_hash
 
 
 @contextmanager
 def writer_lock(out_dir):
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, 'semantic.lock'), 'a') as f:
+    conv.restrict_conversation_files(out_dir)
+    with open(os.path.join(out_dir, 'semantic.lock'), 'a', opener=private_open) as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -30,7 +30,7 @@ def writer_lock(out_dir):
 
 def publish_vectors(out_dir, state, cache, cfg):
     directory = os.path.join(out_dir, 'vectors-' + uuid.uuid4().hex)
-    os.mkdir(directory)
+    os.mkdir(directory, 0o700)
     dim = len(next(iter(cache.values()))) if cache else 0
     model = cfg.get('embed', {}).get('model', 'bge-m3')
     matrix = array('f')
@@ -136,8 +136,8 @@ def drain_night(cfg, out_dir=None, *, deadline, clock=time.monotonic, embed_fn=N
         return dict(new=new, pending=len(state['pending']))
 
 
-def _local_messages(cfg, state, now):
-    """파일 fingerprint가 바뀐 원문만 읽는다. 과거 timestamp도 거르지 않는다."""
+def _local_messages(cfg, state, now, previous_pieces):
+    """바뀐 파일과 색인된 위치를 잃은 UUID의 남은 사본을 읽는다."""
     from . import cfg as record_cfg
     from .collect import collect
     from .db import connect
@@ -160,7 +160,9 @@ def _local_messages(cfg, state, now):
     previous = state.get('files', {})
     current, messages, removed = {}, [], set()
     changed_app = []
-    for path in files + app_files:
+    paths = files + app_files
+    live = set(paths)
+    for path in paths:
         st = os.stat(path)
         fingerprint = '%d:%d' % (st.st_mtime_ns, st.st_size)
         old = previous.get(path)
@@ -180,10 +182,22 @@ def _local_messages(cfg, state, now):
     if changed_app:
         messages.extend(iter_export_messages(app, paths=changed_app))
     for path, old in previous.items():
-        if path not in files + app_files:
+        if path not in live:
             removed.update(old['keys'])
     for m in messages:
         current[m['file']]['keys'].append(conv.message_key(m))
+    removed.difference_update(conv.message_key(m) for m in messages)
+    if removed:
+        locations = {conv.message_key(p): p['file'] for p in previous_pieces if conv.message_key(p) in removed}
+        for path, inventory in current.items():
+            shared = removed.intersection(inventory['keys'])
+            # 색인된 위치를 잃은 UUID만 살아 있는 사본에서 가져온다.
+            relocate = {key for key in shared if key not in current.get(locations.get(key), {}).get('keys', ())}
+            if relocate:
+                survivors = (iter_export_messages(app, paths=[path]) if path in app_files
+                             else conv.iter_messages([path]))
+                messages.extend(m for m in survivors if conv.message_key(m) in relocate)
+            removed.difference_update(shared)
     return messages, removed, current
 
 
@@ -203,9 +217,8 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
         base_pieces = conv.load_base_pieces(state['base_dir'])
         previous, store = conv.semantic_snapshot(out_dir, state, cfg, base_pieces=base_pieces, segmented=True)
         if messages is None:
-            messages, removed, files = _local_messages(cfg, state, now)
+            messages, removed, files = _local_messages(cfg, state, now, previous)
             state['files'] = files
-            removed -= {conv.message_key(m) for m in messages}
         else:
             present = {conv.message_key(m) for m in messages}
             removed = {conv.message_key(p) for p in previous} - present

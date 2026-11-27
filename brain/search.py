@@ -62,7 +62,6 @@ def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False, *, document
     """[(코사인, pool_idx)] 또는 None(임베딩 없음/쿼리 임베딩 실패)."""
     from .embed import document_hash, document_hashes, load_store, query_vector, text_hash, vec_rank
     from .record.vectors import load_record_store, matching_rows, options, project_row, record_input
-    injected = store is not None
     generation = next((c.get('document_generation') for c in pool if c.get('document_generation')), None)
     if any(not c["path"].startswith("rec:") for c in pool):
         model = cfg.get("embed", {}).get("model", "bge-m3")
@@ -87,7 +86,7 @@ def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False, *, document
             if row:
                 row["pool_idx"] = i
                 records.append(row)
-    record_store = load_record_store(cfg) if records and (not injected or "vector_dir" in cfg.get("record", {})) else None
+    record_store = load_record_store(cfg) if records else None
     if not store and not record_store:
         return None
     qv = qvec or query_vector(query, cfg)

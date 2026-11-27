@@ -1,13 +1,14 @@
 """대화 원문 검색: 대화 jsonl 을 메시지 단위로 찾는다.
 
   ① 키워드 기준선: ripgrep(rg_search) · BM25 단독(search mode=bm25)
-  ② (B) brain 확장: BM25 + bge-m3 + RRF(search mode=hybrid). 임베딩은 embed_sync 로 따로 돌린다(오래 걸림).
+  ② (B) brain 확장: BM25 + bge-m3 + RRF(search mode=hybrid). 낮 tick과 야간 정리가 임베딩 대기분을 처리한다.
 
 메시지 추출은 기록 체계 수집기(brain.record.collect.parse_line)를 그대로 쓴다 — 도구 결과·작업 알림·시스템 주입은 빠지고,
 서브에이전트 대화와 임시 폴더(claude -p) 대화는 수집기와 같은 규칙으로 뺀다. 같은 메시지 UUID 가 재개 세션에 복사돼 있어도 한 번만.
 결과는 원문 위치(세션·메시지 UUID·파일:줄)와 색인 시각을 함께 돌려준다.
 
-색인: data/conv/{meta.json, pieces.jsonl, bm25.pkl}(+ 임베딩 vectors.f32.* / vectors_meta.json)
+색인: data/conv/semantic.json이 base 조각, delta, 벡터 세대를 가리킨다.
+이전 형식인 data/conv/{meta.json, pieces.jsonl, bm25.pkl}도 읽는다.
 """
 import glob
 import json
@@ -25,6 +26,7 @@ from collections import Counter
 from itertools import chain
 
 from . import DATA, load_config
+from .embed import private_makedirs, private_open, restrict_files, restrict_store_files
 from .text import tokenize
 
 CONV_DIR = os.path.join(DATA, "conv")
@@ -133,13 +135,13 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_cha
         dl.append(sum(tf.values()))
         for w, n in tf.items():
             post.setdefault(w, []).append((i, n))
-    os.makedirs(out_dir, exist_ok=True)
+    restrict_conversation_files(out_dir)
     meta = {"built_at": _iso(time.time()) + "Z", "days": days, "since": since_iso, "files": len(files),
             "messages": n_msgs, "claude_app_messages": n_app, "pieces": len(pieces), "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr,
             "sec": round(time.time() - t0, 1)}
     _atomic(os.path.join(out_dir, "pieces.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pieces))
     tmp = os.path.join(out_dir, "bm25.pkl.tmp.%d" % os.getpid())
-    with open(tmp, "wb") as f:
+    with open(tmp, "wb", opener=private_open) as f:
         pickle.dump({"post": post, "dl": dl}, f, protocol=pickle.HIGHEST_PROTOCOL)
     os.replace(tmp, os.path.join(out_dir, "bm25.pkl"))
     _atomic(os.path.join(out_dir, "meta.json"), json.dumps(meta, ensure_ascii=False, indent=1))
@@ -148,38 +150,69 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_cha
 
 def _atomic(path, text):
     tmp = "%s.tmp.%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=private_open) as f:
         f.write(text)
     os.replace(tmp, path)
+
+
+def restrict_conversation_files(directory):
+    if os.path.dirname(directory) == DATA:
+        private_makedirs(DATA)
+    private_makedirs(directory)
+    restrict_files(os.path.join(directory, name) for name in ('pieces.jsonl', 'bm25.pkl', 'meta.json'))
+    restrict_store_files(os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'))
 
 
 class Corpus:
     def __init__(self, out_dir=None, *, with_bm25=True, segmented=False):
         out_dir = out_dir or CONV_DIR
         self.dir = out_dir
-        if os.path.exists(os.path.join(out_dir, 'semantic.json')):
-            try:
-                state = load_semantic_state(out_dir)
-            except (OSError, ValueError):
-                with open(os.path.join(out_dir, 'semantic.json'), encoding='utf-8') as f:
-                    base = json.load(f).get('base_dir', out_dir)
-                with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
-                    self.pieces = [json.loads(line) for line in f if line.strip()]
-                self.post, self.dl = semantic_index(base, self.pieces, self.pieces) if with_bm25 else ({}, [])
-                self.avg = sum(self.dl)/len(self.dl) if self.dl else 1.0
-                self.meta = dict(built_at=None, semantic_error='delta_unavailable')
-                from .embed import load_store
-                self._store = load_store(os.path.join(base, 'vectors.f32'), os.path.join(base, 'vectors_meta.json')) or False
+        pointer = os.path.join(out_dir, 'semantic.json')
+        if os.path.exists(pointer):
+            for _ in range(2):
+                with open(pointer, encoding='utf-8') as f:
+                    published = json.load(f)
+                try:
+                    state = _read_semantic_delta(out_dir, published)
+                except FileNotFoundError:
+                    continue
+                except (_CorruptDelta, json.JSONDecodeError, UnicodeDecodeError):
+                    state = None
+                base = (published if state is None else state).get('base_dir') or out_dir
+                if state is None:
+                    from .embed import load_store
+                    try:
+                        with open(os.path.join(base, 'pieces.jsonl'), encoding='utf-8') as f:
+                            base_pieces = [json.loads(line) for line in f if line.strip()]
+                    except FileNotFoundError:
+                        continue
+                    pieces = base_pieces
+                    store = load_store(os.path.join(base, 'vectors.f32'),
+                                       os.path.join(base, 'vectors_meta.json')) or False
+                else:
+                    base_pieces = load_base_pieces(base)
+                    pieces, store = semantic_snapshot(out_dir, state, base_pieces=base_pieces, segmented=segmented)
+                post, dl = semantic_index(base, base_pieces, pieces) if with_bm25 else ({}, [])
+                # base와 벡터 로더도 삭제 경합에서 빈 값을 돌려줄 수 있다.
+                with open(pointer, encoding='utf-8') as f:
+                    current = json.load(f)
+                if current != published:
+                    try:
+                        with open(pointer + '.previous', encoding='utf-8') as f:
+                            if json.load(f) != published:
+                                continue
+                    except FileNotFoundError:
+                        continue
+                if state is None:
+                    self.meta = dict(built_at=None, semantic_error='delta_unavailable')
+                else:
+                    self.semantic_state = state
+                    self.meta = dict(built_at=state.get('built_at'), pieces=len(pieces))
+                self.pieces, self._store = pieces, store
+                self.post, self.dl = post, dl
+                self.avg = sum(dl) / len(dl) if dl else 1.0
                 return
-            self.semantic_state = state
-            base = state.get('base_dir') or out_dir
-            base_pieces = load_base_pieces(base)
-            self.pieces, self._store = semantic_snapshot(out_dir, state, base_pieces=base_pieces,
-                                                         segmented=segmented)
-            self.meta = dict(built_at=state.get('built_at'), pieces=len(self.pieces))
-            self.post, self.dl = semantic_index(base, base_pieces, self.pieces) if with_bm25 else ({}, [])
-            self.avg = sum(self.dl) / len(self.dl) if self.dl else 1.0
-            return
+            raise RuntimeError('대화 세대를 읽지 못함. 다시 검색하세요.')
         p = os.path.join(out_dir, "meta.json")
         if not os.path.exists(p):
             raise SystemExit("대화 색인 없음 — 먼저 `brain conv-index`")
@@ -317,19 +350,30 @@ def load_semantic_state(out_dir):
     except FileNotFoundError:
         return dict(base_dir=out_dir, delta=[], replaced=[], fingerprints={}, files={}, pending=[],
                     cursor=0, failures=0, retry_at=0, last_tick=None, vector_dir=None)
-    with open(os.path.join(out_dir, p['file']), 'rb') as f:
+    return _read_semantic_delta(out_dir, p)
+
+
+class _CorruptDelta(ValueError):
+    pass
+
+
+def _read_semantic_delta(out_dir, pointer):
+    name = pointer.get('file')
+    if not isinstance(name, str) or name in ('', '.', '..') or os.path.basename(name) != name:
+        raise ValueError('대화 세대 파일 이름 오류')
+    with open(os.path.join(out_dir, name), 'rb') as f:
         raw = f.read()
-    if hashlib.sha256(raw).hexdigest() != p['checksum']:
-        raise ValueError('대화 세대 checksum 불일치')
+    if hashlib.sha256(raw).hexdigest() != pointer['checksum']:
+        raise _CorruptDelta('대화 세대 checksum 불일치')
     return json.loads(raw)
 
 
 def publish_semantic_state(out_dir, state):
     """완성된 delta와 queue를 한 포인터로 공개한다. base는 매 회차 다시 쓰지 않는다."""
-    os.makedirs(out_dir, exist_ok=True)
+    restrict_conversation_files(out_dir)
     name = 'delta-' + uuid.uuid4().hex + '.json'
     raw = json.dumps(state, ensure_ascii=False).encode('utf-8')
-    with open(os.path.join(out_dir, name), 'wb') as f:
+    with open(os.path.join(out_dir, name), 'wb', opener=private_open) as f:
         f.write(raw)
     pointer = os.path.join(out_dir, 'semantic.json')
     if os.path.exists(pointer):
@@ -346,19 +390,23 @@ def _prune_semantic(out_dir, state, name):
     try:
         with open(os.path.join(out_dir, 'semantic.json.previous'), encoding='utf-8') as f:
             previous = json.load(f)
+        states.append(_read_semantic_delta(out_dir, previous))
         names.add(previous['file'])
-        with open(os.path.join(out_dir, previous['file']), encoding='utf-8') as f:
-            states.append(json.load(f))
-    except FileNotFoundError:
+    except (FileNotFoundError, ValueError):
         pass
     directories = {s.get(key) for s in states for key in ('base_dir', 'vector_dir')}
     for path in glob.glob(os.path.join(out_dir, 'delta-*.json')):
-        if os.path.basename(path) not in names:
+        if os.path.basename(path) in names:
+            restrict_files([path])
+        else:
             os.remove(path)
     for pattern in ('base-*', 'vectors-*'):
         for path in glob.glob(os.path.join(out_dir, pattern)):
-            if os.path.isdir(path) and path not in directories:
-                shutil.rmtree(path)
+            if os.path.isdir(path):
+                if path in directories:
+                    restrict_conversation_files(path)
+                else:
+                    shutil.rmtree(path)
 
 
 def load_base_pieces(base):
@@ -468,10 +516,10 @@ def compact(out_dir=None, cfg=None, locked=False, state=None, *, snapshot=None):
     state = load_semantic_state(out_dir) if state is None else state
     pieces, store = semantic_snapshot(out_dir, state, cfg, segmented=True) if snapshot is None else snapshot
     directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
-    os.mkdir(directory)
+    os.mkdir(directory, 0o700)
     _atomic(os.path.join(directory, 'pieces.jsonl'), ''.join(json.dumps(p, ensure_ascii=False) + '\n' for p in pieces))
     post, dl = piece_index(pieces)
-    with open(os.path.join(directory, 'bm25.pkl'), 'wb') as f:
+    with open(os.path.join(directory, 'bm25.pkl'), 'wb', opener=private_open) as f:
         pickle.dump(dict(post=post, dl=dl), f, protocol=pickle.HIGHEST_PROTOCOL)
     _atomic(os.path.join(directory, 'meta.json'), json.dumps(dict(built_at=state.get('built_at'), pieces=len(pieces))))
     if store:
@@ -543,7 +591,7 @@ def _embed_semantic(out_dir, cfg, log, embed_fn):
         state = load_semantic_state(out_dir)
         pieces, store = semantic_snapshot(out_dir, state, cfg)
         directory = os.path.join(out_dir, 'vectors-' + uuid.uuid4().hex)
-        os.mkdir(directory)
+        os.mkdir(directory, 0o700)
         vp, mp = os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json')
         if store:
             save_store(store['model'], store['dim'], store['ids'], store['hashes'], store['vecs'], vp, mp,
@@ -647,8 +695,8 @@ def _ranked(query, mode, corpus, cfg, qvec=None, store=None, weights=None, inclu
 
 
 # ---------- 당일 보완: 색인 뒤에 바뀐 대화는 검색할 때 증분 BM25 로(임베딩 없이) ----------
-# 야간(01~06시)에만 색인을 다시 만들어서 그날 한 대화는 색인에 없다. 검색 때 색인 시각 이후 바뀐 jsonl 의 새 메시지만
-# 그 자리에서 BM25 로 찾아(df 는 색인 + 새 조각) 결과에 섞는다. 운영 색인(CONV_DIR)에만 — 시험용 색인은 건드리지 않는다.
+# 낮 tick 이후 아직 색인되지 않은 메시지만 BM25로 찾아(df는 색인 + 새 조각) 결과에 섞는다.
+# 원문 자동 탐색은 운영 색인(CONV_DIR)에서만 한다.
 
 FRESH_WEIGHT = 1.0
 
@@ -746,6 +794,7 @@ CE_DEFAULTS = {"url": "http://127.0.0.1:8091", "model": "~/.cache/brain/models/b
                "threads": 6, "autostart": True, "idle_sleep_sec": 1800, "top": 40, "max_chars": 1000,
                "blend_k": 10, "owner_bonus": 1.0, "timeout_sec": 30, "start_wait_sec": 30}
 CE_LOG = os.path.expanduser("~/.local/state/brain/reranker.log")
+_CE_PROCESSES = set()
 
 
 def ce_cfg(cfg=None):
@@ -776,7 +825,7 @@ def ce_server_cmd(rc):
             "--sleep-idle-seconds", str(rc["idle_sleep_sec"])]
 
 
-def ce_server_start(cfg=None, wait=True):
+def ce_server_start(cfg=None, wait=True, *, started=None):
     """llama-server 를 떼어 띄운다(이미 살아 있으면 그대로). → 준비됐나."""
     rc = ce_cfg(cfg)
     if ce_alive(rc):
@@ -786,9 +835,13 @@ def ce_server_start(cfg=None, wait=True):
     os.makedirs(os.path.dirname(CE_LOG), exist_ok=True)
     try:
         with open(CE_LOG, "ab") as log:
-            subprocess.Popen(ce_server_cmd(rc), stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+            process = subprocess.Popen(ce_server_cmd(rc), stdout=log, stderr=log,
+                                       stdin=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return False
+    _CE_PROCESSES.add(process)
+    if started is not None:
+        started.append(process)
     if not wait:
         return True
     t0 = time.time()
@@ -799,12 +852,36 @@ def ce_server_start(cfg=None, wait=True):
     return False
 
 
-def ce_server_stop():
-    """띄운 재정렬 서버를 내린다(모델 파일 이름으로 찾음 — ollama 의 llama-server 는 안 건드림). → 내렸나."""
-    return subprocess.run(["pkill", "-f", "llama-server .*bge-reranker"], capture_output=True).returncode == 0
+def ce_server_stop(*, processes=None):
+    """현재 프로세스가 시작한 재정렬 서버에만 종료 신호를 보낸다."""
+    stopped = False
+    for process in tuple(_CE_PROCESSES if processes is None else processes):
+        if process not in _CE_PROCESSES:
+            continue
+        if process.poll() is None:
+            process.terminate()
+            stopped = True
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                continue
+        _CE_PROCESSES.discard(process)
+    return stopped
 
 
-def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, blend=True, autostart=None):
+def parse_rerank(response, count, *, strict=True, error='ce_response'):
+    """응답 순서와 기존 경로별 응답 검사 조건을 보존한다."""
+    results = response['results']
+    scores = {int(item['index']): float(item['relevance_score']) for item in results}
+    if (strict and len(results) != count) or set(scores) != set(range(count)):
+        raise ValueError(error)
+    if strict and not all(math.isfinite(value) for value in scores.values()):
+        raise ValueError(error)
+    return scores
+
+
+def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, blend=True, autostart=None,
+              *, started=None):
     """results 앞 top 개를 (질문, 메시지 원문 앞 max_chars 자) 교차 점수로 다시 줄 세운다. 나머지는 뒤에 그대로.
     blend=True 면 앞 단계 순위와 교차 순위를 RRF(k=blend_k)로 섞는다. 실패하면 results 그대로."""
     if len(results) < 2:
@@ -816,15 +893,14 @@ def ce_rerank(query, results, cfg=None, top=None, max_chars=None, post=None, ble
     docs = [re.sub(r"\s+", " ", r["text"])[:max_chars] for r in head]
     try:
         if post is None:
-            if not ce_alive(rc) and not ((rc["autostart"] if autostart is None else autostart) and ce_server_start(cfg)):
+            if not ce_alive(rc) and not ((rc["autostart"] if autostart is None else autostart)
+                                        and ce_server_start(cfg, started=started)):
                 return results
 
             def post(body):
                 return _http_json(rc["url"] + "/v1/rerank", body, timeout=rc["timeout_sec"])
         out = post({"query": query, "documents": docs, "top_n": len(docs)})
-        sc = {int(x["index"]): float(x["relevance_score"]) for x in out["results"]}
-        if set(sc) != set(range(len(docs))):
-            return results
+        sc = parse_rerank(out, len(docs), strict=False)
     except Exception:
         return results
     adj = {i: sc[i] + (rc["owner_bonus"] if head[i].get("role") == "user"
@@ -856,12 +932,12 @@ def deep_search(query, k=5, corpus=None, cfg=None, ce=False, keep_server=False, 
     n = max(k, top) if ce else k
     rs = search(query, n, mode="hybrid", corpus=corpus, cfg=cfg, fresh=fresh)
     if ce:
-        started = not ce_alive(ce_cfg(cfg))
+        started = []
         try:
-            rs = ce_rerank(query, rs, cfg, top=top, autostart=True)
+            rs = ce_rerank(query, rs, cfg, top=top, autostart=True, started=started)
         finally:
             if started and not keep_server:
-                ce_server_stop()
+                ce_server_stop(processes=started)
     return rs[:k]
 
 

@@ -501,7 +501,7 @@ class TFreshAndCe(unittest.TestCase):
                 mock.patch.object(conv, "ce_rerank", return_value=rs) as ce, mock.patch.object(conv, "ce_server_stop") as stop:
             conv.deep_search("q", 2, corpus=object(), cfg={}, ce=True)
         ce.assert_called_once()
-        stop.assert_called_once()  # 우리가 띄웠으니 검색 뒤 내린다
+        stop.assert_not_called()  # 재정렬 모의 호출은 서버를 띄우지 않는다.
         with mock.patch.object(conv, "search", return_value=rs), mock.patch.object(conv, "ce_alive", return_value=True), \
                 mock.patch.object(conv, "ce_rerank", return_value=rs), mock.patch.object(conv, "ce_server_stop") as stop:
             conv.deep_search("q", 2, corpus=object(), cfg={}, ce=True)

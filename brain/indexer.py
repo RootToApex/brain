@@ -80,8 +80,9 @@ def collect(cfg):
 def index_lock():
     """data/.index.lock 배타 잠금(비차단). 이미 잠겨 있으면 False 를 내주고 즉시 반환."""
     import fcntl
-    os.makedirs(DATA, exist_ok=True)
-    f = open(os.path.join(DATA, ".index.lock"), "w")
+    from .embed import private_makedirs, private_open
+    private_makedirs(DATA)
+    f = open(os.path.join(DATA, ".index.lock"), "w", opener=private_open)
     try:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -97,8 +98,9 @@ def index_lock():
 
 
 def atomic_write(path, text):
+    from .embed import private_open
     tmp = "%s.tmp.%d" % (path, os.getpid())
-    with open(tmp, "w", encoding="utf-8") as f:
+    with open(tmp, "w", encoding="utf-8", opener=private_open) as f:
         f.write(text)
     os.replace(tmp, path)
 
@@ -166,7 +168,7 @@ def _build(cfg=None, embed=False, log=None):
                 chunks.append(c)
     recs = record_chunks(cfg)
     chunks.extend(recs)
-    os.makedirs(DATA, exist_ok=True)
+    _restrict_document_files(DATA)
     if cfg.get('splitter_version', 1) == 2:
         result = _publish_v2(records, chunks, recs, cfg, embed, log, t0)
         result['unreadable_files'] = unreadable
@@ -207,6 +209,13 @@ def document_generation(data=None):
         return data
 
 
+def _restrict_document_files(directory):
+    from .embed import private_makedirs, restrict_files, restrict_store_files
+    private_makedirs(directory)
+    restrict_files(os.path.join(directory, name) for name in ('chunks.jsonl', 'index.json', 'INDEX.md'))
+    restrict_store_files(os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'))
+
+
 def publish_documents(pointer):
     old = os.path.join(DATA, 'documents.json')
     if os.path.exists(old):
@@ -218,8 +227,11 @@ def publish_documents(pointer):
         with open(old + '.previous', encoding='utf-8') as f:
             keep.add(json.load(f)['generation'])
     for path in glob.glob(os.path.join(DATA, 'documents-*')):
-        if os.path.isdir(path) and os.path.basename(path) not in keep:
-            shutil.rmtree(path)
+        if os.path.isdir(path):
+            if os.path.basename(path) in keep:
+                _restrict_document_files(path)
+            else:
+                shutil.rmtree(path)
 
 
 def embed_documents(cfg, log=None, all_pending=False, *, deadline=None):
@@ -231,6 +243,7 @@ def embed_documents(cfg, log=None, all_pending=False, *, deadline=None):
         directory = document_generation()
         if deadline is not None and not os.path.exists(os.path.join(directory, 'chunks.jsonl')):
             return dict(new=0, pending=0)
+        _restrict_document_files(directory)
         chunks = load_chunks(directory)
         if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
             raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
@@ -277,8 +290,10 @@ def _publish_v2(records, chunks, recs, cfg, embed, log, t0):
     from .embed import load_store
     generation = 'documents-' + uuid.uuid4().hex
     directory = os.path.join(DATA, generation)
-    os.mkdir(directory)
+    os.mkdir(directory, 0o700)
     previous = document_generation()
+    if os.path.isdir(previous):
+        _restrict_document_files(previous)
     mp = os.path.join(directory, 'vectors_meta.json')
     old = load_store(os.path.join(previous, 'vectors.f32'), os.path.join(previous, 'vectors_meta.json'))
     if old:

@@ -252,7 +252,7 @@ class SearchTextTests(SemanticFixture, unittest.TestCase):
             self.assertTrue(wide_document(row, dict(opt, ce_document='search_text', ce_axis_label='short'), axis_hints=hints).startswith(expected))
         with self.assertRaises(ValueError):
             validate_setting({'candidate': 'W', 'ce_axis_label': 'unknown'})
-        grid = json.loads(Path('tests/inject_grid_w_search_text_v3.json').read_text())
+        grid = json.loads(Path(__file__).with_name('inject_grid_w_search_text_v3.json').read_text())
         settings = grid_settings(grid)
         self.assertEqual({s['ce_axis_label'] for s in settings}, {'none', 'short', 'full'})
         self.assertEqual({s['ce_document'] for s in settings}, {'context', 'search_text'})

@@ -5,6 +5,7 @@ import time
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from brain.text import tokenize, trigrams, jaccard, chunk_lines, parse_frontmatter  # noqa: E402
@@ -12,6 +13,8 @@ from brain.search import bm25_rank  # noqa: E402
 from brain.audit import parse_transcript, render, resolve_target, canonical_files  # noqa: E402
 from brain.llm import extract_json  # noqa: E402
 from brain.embed import rrf, sync, load_store, chunk_id, embed_text, text_hash  # noqa: E402
+
+SEARCH_CFG = dict(recency_days=30, recency_boost=0, embed=dict(topn=100, weights=[1, 1]))
 
 
 class T(unittest.TestCase):
@@ -300,24 +303,24 @@ class EmbedTests(unittest.TestCase):
             self.assertEqual(len(st["vecs"]), 9)
 
     def test_fallback_to_bm25(self):
-        from brain import load_config
+        from brain import embed
         from brain.search import search
-        cfg = load_config()
         ch = self._chunks()
-        # 임베딩 저장소 없음 / 쿼리 임베딩 실패 / 예외 → 모두 BM25
-        for kw in ({"store": None, "qvec": None},):
-            r = search("기타 줄", 5, chunks=ch, cfg=cfg, mode="hybrid", **kw)
-            self.assertTrue(r and all(x["via"] == "bm25" for x in r))
-            self.assertEqual(r[0]["path"], "/x/b.md")
-        bad = dict(cfg, embed={"url": "http://127.0.0.1:9", "query_timeout_sec": 1})
-        r = search("기타 줄", 5, chunks=ch, cfg=bad, mode="vec")
-        self.assertEqual(r[0]["via"], "bm25")
+        for scenario, target, kwargs in (
+                ("저장소 없음", "brain.embed.load_store", dict(return_value=None)),
+                ("쿼리 임베딩 실패", "brain.embed.ollama_embed", dict(side_effect=OSError)),
+                ("벡터 경로 예외", "brain.search._vec_ranked", dict(side_effect=ValueError))):
+            with self.subTest(scenario=scenario), patch(target, **kwargs) as failing:
+                store = {"dim": 2} if target == "brain.embed.ollama_embed" else None
+                r = search("기타 줄", 5, chunks=ch, cfg=SEARCH_CFG, mode="hybrid", store=store)
+                failing.assert_called_once()
+                self.assertTrue(r and all(x["via"] == "bm25" for x in r))
+                self.assertEqual(r[0]["path"], "/x/b.md")
 
     def test_hybrid_uses_vectors(self):
         from array import array
-        from brain import load_config
         from brain.search import search
-        cfg = load_config()
+        cfg = SEARCH_CFG
         ch = self._chunks()
         # 'c' 청크가 BM25 로는 0점이지만 벡터가 가깝다 → hybrid 에서 올라온다
         vecs = {0: [1.0, 0, 0], 1: [0, 1.0, 0], 2: [0, 0, 1.0]}
@@ -335,12 +338,11 @@ class EmbedTests(unittest.TestCase):
 
 class SafetyTests(unittest.TestCase):
     def test_dedupe_copies(self):
-        from brain import load_config
         from brain.search import search
         body = "---\nname: x\ndescription: \"옛 양식 사용 금지\"\nmetadata:\n  modified: %s\n---\n본문 옛 양식 종료"
         ch = [{"path": "/a/%d/m.md" % i, "axis": "g", "start": 1, "end": 6, "heading": "m",
                "mtime": 100 + i, "text": body % i} for i in range(3)]
-        r = search("양식", 5, chunks=ch, cfg=load_config(), mode="bm25")
+        r = search("양식", 5, chunks=ch, cfg=SEARCH_CFG, mode="bm25")
         self.assertEqual(len(r), 1)
         self.assertEqual(r[0]["dups"], 2)
         self.assertEqual(r[0]["path"], "/a/2/m.md")  # 최신 1개
@@ -371,29 +373,25 @@ class SafetyTests(unittest.TestCase):
                 ix.DATA = old
 
     def test_atomic_store_reader_never_sees_partial(self):
-        import threading
         from array import array
+        from brain import embed
         with tempfile.TemporaryDirectory() as d:
             vp, mp = os.path.join(d, "v.f32"), os.path.join(d, "m.json")
-            from brain.embed import save_store
             ids = ["a", "b"]
-            save_store("t", 2, ids, ["h1", "h2"], array("f", [1, 0, 0, 1]), vp, mp)
-            stop, bad = [], []
+            embed.save_store("t", 2, ids, ["h1", "h2"], array("f", [1, 0, 0, 1]), vp, mp)
+            stale = os.path.join(d, load_store(vp, mp)["file"])
+            real_open = open
 
-            def reader():
-                while not stop:
-                    st = load_store(vp, mp)
-                    if st is not None and (len(st["vecs"]) != 4 or st["hashes"] not in (["h1", "h2"], ["h3", "h4"])):
-                        bad.append(st)
-            th = threading.Thread(target=reader)
-            th.start()
-            for i in range(60):
-                h = ["h1", "h2"] if i % 2 else ["h3", "h4"]
-                save_store("t", 2, ids, h, array("f", [1, 0, 0, 1]), vp, mp)
-            stop.append(1)
-            th.join()
-            self.assertEqual(bad, [])
-            self.assertTrue(load_store(vp, mp))
+            def racing_open(path, *args, **kwargs):
+                if path == stale and args == ("rb",):
+                    embed.save_store("t", 2, ids, ["h3", "h4"], array("f", [0, 1, 1, 0]), vp, mp)
+                return real_open(path, *args, **kwargs)
+
+            with patch.object(embed, 'open', side_effect=racing_open, create=True):
+                store = load_store(vp, mp)
+            self.assertIsNotNone(store)
+            self.assertEqual(store["hashes"], ["h3", "h4"])
+            self.assertEqual(store["vecs"].tolist(), [0, 1, 1, 0])
             self.assertEqual(len([f for f in os.listdir(d) if f.startswith("v.f32")]), 1)  # 옛 파일 정리
 
     def test_atomic_write_no_tmp_left(self):

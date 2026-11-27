@@ -8,7 +8,8 @@ import time
 from array import array
 
 from .. import load_config
-from ..embed import _validate_vectors, load_store, ollama_embed, save_store, sync, text_hash
+from ..embed import (_validate_vectors, load_store, ollama_embed, private_makedirs, private_open,
+                     restrict_store_files, save_store, sync, text_hash)
 from . import cfg as record_cfg
 from .rows import current_search_body, is_active, search_sentence
 from .usage import retro_unconfirmed_ids
@@ -181,12 +182,13 @@ def repair_rows(rows, cfg, embed_fn=None, *, deadline=None, clock=time.monotonic
         return left
     remaining()
     vp, mp = store_paths(cfg)
-    os.makedirs(os.path.dirname(vp), exist_ok=True)
-    with open(os.path.join(os.path.dirname(vp), 'writer.lock'), 'a') as lock:
+    private_makedirs(os.path.dirname(vp))
+    with open(os.path.join(os.path.dirname(vp), 'writer.lock'), 'a', opener=private_open) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        restrict_store_files(vp, mp)
         old = load_record_store(cfg)
         model = cfg.get('embed', {}).get('model', 'bge-m3')
         model_id = cfg.get('embed', {}).get('model_id', model)
@@ -255,12 +257,13 @@ def sync_records(con, cfg=None, embed_fn=None, log=None, max_new=None, batch=16)
     if con.in_transaction:
         raise RuntimeError("기록 commit 뒤에만 벡터 갱신 가능")
     vp, mp = store_paths(cfg)
-    os.makedirs(os.path.dirname(vp), exist_ok=True)
-    with open(os.path.join(os.path.dirname(vp), "writer.lock"), "a") as lock:
+    private_makedirs(os.path.dirname(vp))
+    with open(os.path.join(os.path.dirname(vp), "writer.lock"), "a", opener=private_open) as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if max_new is not None else 0))
         except BlockingIOError:
             return dict(new=0, pending=1, skipped='locked')
+        restrict_store_files(vp, mp)
         # 짧은 읽기 snapshot에서 cursor와 현재 행을 함께 읽고 모델 호출 전에 해제한다.
         con.execute("BEGIN")
         try:

@@ -56,8 +56,12 @@ class ConvNoLanguageModelTests(SemanticFixture, unittest.TestCase):
     def test_brain_search_conv_default_and_ce(self):
         with redirect_stdout(io.StringIO()):
             main(['search', '--source', 'conv', '--json', '현재 기록'])
+        def launch(_cfg, *, started):
+            started.append(process)
+            return True
+        process = Mock()
         with patch.object(conv, 'ce_alive', return_value=False), \
-                patch.object(conv, 'ce_server_start', return_value=True) as start, \
+                patch.object(conv, 'ce_server_start', side_effect=launch) as start, \
                 patch.object(conv, 'ce_server_stop') as stop, \
                 patch.object(conv, '_http_json', return_value={'results': [
                     {'index': 0, 'relevance_score': 1}, {'index': 1, 'relevance_score': 0}]}) as http, \
@@ -66,7 +70,7 @@ class ConvNoLanguageModelTests(SemanticFixture, unittest.TestCase):
         start.assert_called_once()
         http.assert_called_once()
         self.assertTrue(http.call_args.args[0].endswith('/v1/rerank'))
-        stop.assert_called_once()
+        stop.assert_called_once_with(processes=[process])
 
     def test_brain_search_docs_and_related(self):
         chunks = [dict(path='/fixture/doc.md', heading='현재 기록', text='현재 기록 본문',
