@@ -1,3 +1,8 @@
-#!/bin/sh
-cd /Users/dev/Developer/projects/brain || exit 1
-PYTHONPATH=/Users/dev/Developer/projects/brain exec /usr/bin/python3 -m brain.record "$@"
+#!/usr/bin/python3
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from brain.record.__main__ import main
+
+sys.exit(main())
