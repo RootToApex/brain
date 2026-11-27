@@ -62,10 +62,10 @@ MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited
 
 def connect(path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    con = sqlite3.connect(path, timeout=10, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
+    # 5초 제한인 훅이 잠금 뒤 처리할 시간을 남긴다.
+    con = sqlite3.connect(path, timeout=2, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA busy_timeout=5000")
     con.executescript(SCHEMA)
     for t, col, typ in MIGRATE:
         have = {r[1] for r in con.execute("PRAGMA table_info(%s)" % t)}

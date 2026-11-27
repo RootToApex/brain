@@ -709,5 +709,10 @@ class TFlags(unittest.TestCase):
         self.assertNotIn("ANTHROPIC_AUTH_TOKEN", env)
 
 
+def load_tests(loader, suite, pattern):
+    suite.addTests(loader.loadTestsFromName("tests.test_fix_core_b"))
+    return suite
+
+
 if __name__ == "__main__":
     unittest.main()

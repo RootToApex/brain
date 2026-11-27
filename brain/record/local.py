@@ -33,12 +33,6 @@ def next_id(con, db):
     return "%s-%d" % (pre, n + 1)
 
 
-def norm_id(db, x):
-    """'D-12' · 'DEC-12' · '12' → 'DEC-12'."""
-    m = re.search(r"(\d+)", str(x or ""))
-    return "%s-%s" % (PREFIX[db], m.group(1)) if m else None
-
-
 def create(con, db, props, body="", display_id=None, notion_page_id=None, created_at=None):
     """→ (표시 ID, 새로 만들었나). 같은 기록 키가 있으면 그 행(중복 요청)."""
     db = DB_LOCAL[db]
@@ -72,15 +66,18 @@ def update(con, did, up, why="갱신"):
         if v is None:
             props.pop(k, None)  # None = 칸 지우기
     c = _cols(props)
+    # 가져오기에서 중복 키를 속성에만 남긴 행은 키를 직접 바꿀 때만 열을 갱신한다.
+    record_key = c["record_key"] if "기록 키" in up else r["record_key"]
+    source = c["source"] if "출처" in up else r["source"]
     if props.get('검색 문장'):
         from .search_text import fresh
         current = dict(r, title=c['title'], status=c['status'], props=props)
         if not fresh(current, props):
             props['검색 문장 상태'] = '갱신 필요'
     con.execute("""UPDATE records SET title=?,axis=?,status=?,kind=?,always_read=?,review=?,review_owner=?,review_date=?,
-      props=?,updated_at=? WHERE page_id=?""", (c["title"], c["axis"], c["status"], c["kind"], c["always_read"], c["review"],
-                                               c["review_owner"], c["review_date"], json.dumps(props, ensure_ascii=False),
-                                               now_iso(), did))
+      record_key=?,source=?,props=?,updated_at=? WHERE page_id=?""",
+                (c["title"], c["axis"], c["status"], c["kind"], c["always_read"], c["review"], c["review_owner"],
+                 c["review_date"], record_key, source, json.dumps(props, ensure_ascii=False), now_iso(), did))
     changelog(con, "로컬 행 " + why, did, {"전": old, "후": up})
     return True
 

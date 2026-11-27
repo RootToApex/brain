@@ -97,13 +97,13 @@ def cmd_wait(a, c):
 def cmd_rec(a, c):
     """즉시 기록. 행은 '미확정'으로 만들고, 유효는 rows.make_valid(정산·confirm·주간 검토와 같은 함수)로만 올린다:
     결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지, 없으면 --session 의 최근 오너 메시지들 —
-    messages 표·세션 jsonl 의 UUID 있는 메시지만 — 프롬프트 훅 본문은 근처 메시지 힌트로만). --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
+    messages 표·세션 jsonl 의 UUID 있는 메시지만 — 프롬프트 훅 본문은 근처 메시지 힌트로만). 둘 다 없으면 미확정으로 기록한다.
+    --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
     인용이 대조되지 않으면 원문 위치(메시지 UUID)를 자동으로 채우지 않는다 — 세션 마지막 오너 메시지는 '세션 근처 메시지'로만 남긴다."""
     from .check import check_payload
     from .hooks import wake_worker
-    from .rows import (_append_review, body_md, build_props, ds_of, enqueue, last_owner, location, make_valid,
-                       rec_proposal, resolve_target, review, verify_owner_quote)
-    from .send import allow_ids
+    from .rows import (_append_review, body_md, build_props, last_owner, location, make_valid,
+                       rec_proposal, resolve_target, review, verify_owner_quote, write_local_row)
     kind = {"할일": "할 일", "할 일": "할 일", "결정": "결정", "지식": "지식", "번복": "번복", "철회": "철회",
             "미결": "미결 논의"}.get(a.kind)
     if not kind:
@@ -147,18 +147,25 @@ def cmd_rec(a, c):
         except Exception:
             suggestion_error = True
     quote = (a.quote or "").strip()
-    ver = verify_owner_quote(con, c, quote, a.session or None, a.message_uuid) if quote else {"ok": False, "why": "인용 없음"}
-    src_uuid, sa, sb, ts = a.message_uuid, 0, 0, None
+    session = (a.session or "").strip()
+    src_uuid, sa, sb, ts = (a.message_uuid or "").strip() or None, 0, 0, None
+    ver = verify_owner_quote(con, c, quote, session or None, src_uuid)
+    want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
+    fail = None
+    if want and not (session or src_uuid):
+        fail = "오너 원문 대조 실패: %s" % ver["why"]
+    elif want and a.decider != "오너":
+        fail = "결정자가 오너가 아님(%s)" % a.decider
     if ver["ok"]:
-        src_uuid, sa, sb, ts = ver["uuid"] or a.message_uuid, ver["start"], ver["end"], ver["ts"]
+        src_uuid, sa, sb, ts = ver["uuid"] or src_uuid, ver["start"], ver["end"], ver["ts"]
         quote = ver["quote"]
     near = None
     if not src_uuid:  # 원문 위치는 비워 둔다 — 세션의 마지막 오너 메시지는 '근처'로만(정산 행의 '중복 의심' 표시용)
-        nu, nts = last_owner(con, c, a.session)
+        nu, nts = last_owner(con, c, session)
         if nu:
             near = {"uuid": nu, "ts": nts}
             ts = ts or nts
-    session = a.session or (ver.get("session") if ver["ok"] else "") or ""
+    session = session or (ver.get("session") if ver["ok"] else "") or ""
     if not session and src_uuid:
         r = con.execute("SELECT session_id FROM messages WHERE uuid=?", (src_uuid,)).fetchone()
         session = r["session_id"] if r else ""
@@ -167,10 +174,6 @@ def cmd_rec(a, c):
     if proposal_uuid and not proposal:
         print("거부: 같은 세션의 오너 답 이전 허브 제안 UUID를 못 찾음", file=sys.stderr)
         return 1
-    want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
-    fail = None
-    if want and a.decider != "오너":
-        fail = "결정자가 오너가 아님(%s)" % a.decider
     confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
     key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
     if supersedes:
@@ -217,8 +220,7 @@ def cmd_rec(a, c):
                      cand["certainty"], cand["axis"], json.dumps(data, ensure_ascii=False), json.dumps(["rec"]),
                      cand["session_id"], cand["ts"], "행됨", now_iso(), cand["proposal_uuid"], cand["proposal_quote"]))
         cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
-        st = enqueue(con, c, key, "create", db, ds_of(c, db), props, content, cid, location(con, src_uuid, sa, sb),
-                     allow_ids(con, c))
+        st = write_local_row(con, key, "create", db, props, content, cid)
         if st == "기록" and props.get("_want_valid"):
             mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (key,)).fetchone()["page_id"]
             res = make_valid(con, c, mine, quote, "오너", a.evidence)
@@ -259,9 +261,6 @@ def cmd_rec(a, c):
     if not a.no_wake:
         wake_worker(c)
     return 0 if st in ("기록", "대기", "중복 요청") else 1
-
-
-RECALL_TODO = ("열림", "진행", "막힘", "검증 대기")
 
 
 def _recall_text(r, p):
@@ -852,7 +851,6 @@ def cmd_import(a, c):
                 "dangling": st["dangling"][:50], "dangling_n": len(st["dangling"]), "dup_keys": st["dup_keys"],
                 "model_calls": len(cb), "cost": round(sum(cb), 3)})
     from .. import DATA
-    import os
     os.makedirs(os.path.join(DATA, "record"), exist_ok=True)
     p = os.path.join(DATA, "record", "import-%s.json" % now_iso()[:19].replace(":", ""))
     with open(p, "w", encoding="utf-8") as f:
@@ -962,7 +960,7 @@ def main(argv=None):
     r.add_argument("--quote", default="")
     r.add_argument("--axis", default="미정")
     r.add_argument("--status", default=None, choices=["유효", "미확정"],
-                   help="생략: --decider 오너 면 유효를 시도. 유효는 --quote 가 오너 원문에 실제로 있을 때만(--status 유효 도 같은 대조)")
+                   help="생략: --decider 오너 면 유효를 시도. 유효는 --session 또는 --message-uuid 로 오너 원문의 --quote 를 대조할 때만")
     r.add_argument("--decider", default="없음", choices=["오너", "허브", "없음"])
     for k in ("reason", "scope", "alternatives", "next", "done", "related", "withdraw-reason", "ktype", "remaining",
               "session", "message-uuid"):
@@ -1093,7 +1091,6 @@ def main(argv=None):
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if a.cmd == "rec":
-        a.withdraw_reason = getattr(a, "withdraw_reason", "")
         a.message_uuid = getattr(a, "message_uuid", "") or None
         return cmd_rec(a, c)
     if a.cmd == "recall":

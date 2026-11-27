@@ -18,10 +18,6 @@ RETRACT_MARK = "재추출 철회"                         # 재추출로 거둔 
 REVIEW_NEXT = "원문 구간과 대조해 유효·폐기·대상 판정"
 
 
-def ds_of(c, db):
-    return c["notion"]["%s_ds" % db]
-
-
 def _date(ts):
     return (ts or now_iso())[:10]
 
@@ -243,26 +239,39 @@ ACTIVE_STATUS = {"decision": ("유효", "일부 대체", "미확정"), "todo": O
 CLOSED_STATUS = {"decision": ("대체됨", "철회됨"), "todo": ("끝남", "미실행 종결", "중복", "대체됨", "보류(조건 부족)"), "note": ("반려",)}
 
 
+def _waiting_dates(con, day):
+    from .check import missing_fields
+    ready, incomplete = [], 0
+    for r in con.execute("SELECT * FROM records WHERE db='todo' AND status='기다림'"):
+        p = json.loads(r["props"] or "{}")
+        date = (p.get("시작 날짜") or "").strip()
+        if date and date <= day and is_active(dict(r), p):
+            if missing_fields("todo", p):
+                incomplete += 1
+            else:
+                ready.append(r["page_id"])
+    return ready, incomplete
+
+
 def waiting_lines(con):
     """KST 날짜 도래 전환과 당일 알림·조건형 기다림 목록. 모델 판단 없이 날짜만 비교한다."""
     from . import local
     day = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=9))).date().isoformat()
-    with tx(con):
-        for r in list(con.execute("SELECT * FROM records WHERE db='todo' AND status='기다림'")):
-            p = json.loads(r["props"] or "{}")
-            date = (p.get("시작 날짜") or "").strip()
-            if date and date <= day and is_active(dict(r), p):
-                from .check import missing_fields
-                if missing_fields("todo", p):
-                    continue
-                local.update(con, r["page_id"], {"상태": "열림"}, "기다림 날짜 도래")
-                changelog(con, "기다림 날짜 도래", r["page_id"], {"날짜": day})
+    ready, incomplete = _waiting_dates(con, day)
+    if ready:
+        with tx(con):
+            ready, incomplete = _waiting_dates(con, day)
+            for did in ready:
+                local.update(con, did, {"상태": "열림"}, "기다림 날짜 도래")
+                changelog(con, "기다림 날짜 도래", did, {"날짜": day})
     lines = []
     for r in con.execute("""SELECT DISTINCT r.display_id, r.title FROM changelog c
                           JOIN records r ON r.page_id=c.page_id
                           WHERE c.kind='기다림 날짜 도래' AND json_extract(c.detail,'$.날짜')=?
                           ORDER BY r.display_id""", (day,)):
         lines.append("때가 된 일: %s·%s" % (r["display_id"], re.sub(r"\s+", " ", r["title"] or "")))
+    if incomplete:
+        lines.append("날짜 지났으나 조건 부족 %d건" % incomplete)
     conditions = []
     for r in con.execute("SELECT * FROM records WHERE db='todo' AND status='기다림' ORDER BY display_id"):
         p = json.loads(r["props"] or "{}")
@@ -378,7 +387,9 @@ def find_target(con, related):
         hit = [r for r in rows if (r.get("notion_page_id") or "").replace("-", "").endswith(pm.group(1))]
         if len(hit) == 1:
             return hit[0]
-    m = re.search(r"(?:DEC|D)-*\s*(\d+)", related) or re.fullmatch(r"\s*(\d+)\s*", related)
+    # 한글 조사와 붙은 표시 ID는 허용하고 영문 식별자에 들어간 D는 제외한다.
+    m = re.search(r"(?<![A-Za-z0-9_])(?:DEC|D)-\s*(\d+)(?![A-Za-z0-9_])", related)
+    m = m or re.fullmatch(r"\s*(\d+)\s*", related)
     if m:
         hit = [r for r in rows if r["display_id"] == "DEC-%s" % m.group(1)]
         if len(hit) == 1:
@@ -428,12 +439,13 @@ def similar(con, db, text, thr=0.6, title=None, c=None):
     return best[1] if best[0] >= thr else None
 
 
-LOCAL_DBS = ("decision", "todo", "knowledge")
-
-
 def enqueue(con, c, key, op, db, target, props, content, cand_id, location_s, allowed_ids, source_text=None):
-    """필수 칸 검사 → 로컬 원본 표(결정·할 일·지식 초안). 반환 상태: 기록 / 중복 요청 / 조건 부족 / 검사 거부.
-    (이름은 노션 대기열 시절 그대로 — 호출부를 바꾸지 않으려고. 노션 발행은 send.publish_verified 만.)"""
+    """기존 설정 이력·GitHub 갱신·주간 검토 호출을 로컬 기록 함수로 연결한다."""
+    return write_local_row(con, key, op, db, props, content, cand_id, target=target)
+
+
+def write_local_row(con, key, op, db, props, content, cand_id, *, target=None):
+    """필수 칸 검사 뒤 로컬 원본 표에 기록한다."""
     from .check import missing_fields
     from . import local
     props = dict(props)
@@ -607,6 +619,8 @@ def apply_transition(con, kind, data, mine_did, target, why="번복", manual=Fal
     manual(허브가 손으로 고른 supersede)은 명백한 역전만 막는다.
     → 옛 행 새 상태 또는 None(보류 — 새 행에 검토만)."""
     from . import local
+    if mine_did == target["page_id"]:
+        return None
     order = time_order(con, target, mine_did)
     if order == "역전" or (order == "불명확" and not manual):
         rp = {}
@@ -638,6 +652,8 @@ def apply_transition(con, kind, data, mine_did, target, why="번복", manual=Fal
 def supersede(con, old_did, new_did, reason, partial_remaining=None):
     """옛 결정을 이미 있는 새 결정이 대체한다(번복 경로와 같은 상태 전이). 호출부 트랜잭션 안에서. → (ok, 메시지)."""
     from . import local
+    if old_did == new_did:
+        return False, "%s 는 자기 자신을 대체할 수 없다" % old_did
     old, new = local.get(con, old_did), local.get(con, new_did)
     if not old or old["db"] != "decision" or not new or new["db"] != "decision":
         return False, "결정 행 아님: %s / %s" % (old_did, new_did)
@@ -664,6 +680,10 @@ def retract_decision(con, did, reason):
         return False, "결정 행 아님: %s" % did
     if r["status"] in ("대체됨", "철회됨"):
         return False, "%s 는 이미 %s" % (did, r["status"])
+    replaced = json.loads(r["props"] or "{}").get("대체한 결정")
+    if replaced and r["status"] != "미확정":
+        return False, ("%s 는 %s 를 대체했다 — 철회 전에 먼저 옛 결정의 원문과 상태를 확인하고 "
+                       "허브에서 어떤 규칙을 유지할지 정해야 한다") % (did, ", ".join(replaced))
     if not (reason or "").strip():
         return False, "사유가 비었다"
     local.update(con, r["page_id"], {"상태": "철회됨", "철회 근거": reason}, "철회(retract)")
@@ -676,7 +696,10 @@ def close_todo(con, did, state, text, why):
     r = local.get(con, did)
     if not r or r["db"] != "todo":
         return False, "할 일 행 아님: %s" % did
-    if r["status"] not in OPEN_TODO:
+    if r["status"] == "기다림" and state == "끝남":
+        return False, "%s 는 기다림 — 끝내려면 먼저 연다" % did
+    allowed = ACTIVE_STATUS["todo"] if state == "미실행 종결" else OPEN_TODO
+    if r["status"] not in allowed:
         return False, "%s 는 이미 %s" % (did, r["status"])
     if not (text or "").strip():
         return False, "근거·사유가 비었다"
@@ -755,7 +778,7 @@ def link_dup(con, a_did, b_did):
 
 
 def plan_rows(con, c, allowed_ids):
-    """대기 후보 → 로컬 원본 행. 반환 dict(건수)."""
+    """대기 후보 → 로컬 원본 행. 반환 dict(건수). allowed_ids 는 작업자 호출 호환용."""
     from .db import meta_get
     stats = {"기록": 0, "묶음": 0, "재질문": 0, "검사 거부": 0, "중복 요청": 0, "같은 행 있음": 0}
     since = meta_get(con, "since") or ""
@@ -764,7 +787,6 @@ def plan_rows(con, c, allowed_ids):
         cand["_retro"] = bool(since and cand.get("ts") and cand["ts"] < since)  # 소급(기준 시각 앞 원문) — 전역 정책
         data = json.loads(cand["data"] or "{}")
         paths = json.loads(cand["paths"] or "[]")
-        loc = location(con, cand["src_uuid"], cand["src_start"], cand["src_end"])
         with tx(con):
             if cand["kind"] == "허브 질문":
                 hit = requestion_check(con, cand)
@@ -806,7 +828,7 @@ def plan_rows(con, c, allowed_ids):
             if near_row:
                 review(props, "중복 의심: %s" % near_row["display_id"])
             # 내용 기반 흡수(같은 제목·내용이면 '같은 행 있음')를 없앤다 — 축·세션·적용 범위가 달라도 같은 문구면
-            # 사라졌다. 건너뛰는 것은 같은 요청 키의 재처리(enqueue 가 '중복 요청')뿐, 나머지는 두 행 + '중복 의심' 연결.
+            # 사라졌다. 건너뛰는 것은 같은 요청 키의 재처리('중복 요청')뿐, 나머지는 두 행 + '중복 의심' 연결.
             sim = similar(con, db, "%s %s" % (data.get("title", ""), data.get("content", "")), title=data.get("title"), c=c)
             if sim and (sim["record_key"] == cand["req_key"] or (near_row and sim["page_id"] == near_row["page_id"])):
                 sim = None
@@ -814,9 +836,7 @@ def plan_rows(con, c, allowed_ids):
                 review(props, "중복 의심: %s" % sim["display_id"])
             target = resolve_target(con, cand["kind"], data, props)
             content = body_md(con, cand, paths)
-            src = con.execute("SELECT text FROM messages WHERE uuid=?", (cand["src_uuid"],)).fetchone() if cand["src_uuid"] else None
-            st = enqueue(con, c, cand["req_key"], "create", db, ds_of(c, db), props, content, cand["id"], loc, allowed_ids,
-                         (src["text"] if src else "") + "\n" + (cand.get("proposal_quote") or ""))
+            st = write_local_row(con, cand["req_key"], "create", db, props, content, cand["id"])
             if st == "기록" and (near_row or sim):
                 mine = con.execute("SELECT page_id FROM records WHERE record_key=?", (cand["req_key"],)).fetchone()
                 for other in (near_row, sim):
@@ -950,6 +970,8 @@ def owner_messages(con, c, session=None, uuid=None, n=None):
 def verify_owner_quote(con, c, quote, session=None, uuid=None):
     """인용이 오너 원문 메시지에 실제로 있나. → dict(ok, uuid, start, end, session, ts, why).
     4글자 미만 인용('해')은 메시지 전체가 그 말일 때만 맞다고 본다."""
+    if not (session or uuid):
+        return {"ok": False, "why": "--session 또는 --message-uuid 가 필요"}
     q = _ws(quote)
     if not q:
         return {"ok": False, "why": "인용 없음"}
