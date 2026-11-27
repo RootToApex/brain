@@ -4,15 +4,19 @@
 """
 from collections import Counter
 import json
+from pathlib import Path
 import re
 
-from .claude import ClaudeError, run_notion, run_notion_multi
+from .claude import CWD, ClaudeError, run_notion, run_notion_multi
 
 T_CREATE = "mcp__claude_ai_Notion__notion-create-pages"
 T_UPDATE = "mcp__claude_ai_Notion__notion-update-page"
 T_QUERY = "mcp__claude_ai_Notion__notion-query-data-sources"
 T_FETCH = "mcp__claude_ai_Notion__notion-fetch"
 INPUT_REJECTED = "입력 검증 거부"
+TARGET_MISSING = "노션 대상 없음"
+REQUEST_REJECTED = "노션 요청 거부"
+_WRITE_UNKNOWN = "노션 쓰기 결과 미확인"
 
 
 class NotionError(Exception):
@@ -23,6 +27,47 @@ class NotionError(Exception):
 
 def _same(a, b):
     return json.dumps(a, sort_keys=True, ensure_ascii=False) == json.dumps(b, sort_keys=True, ensure_ascii=False)
+
+
+def _api_rejection(result):
+    """노션 API 오류의 바깥 상태 코드만 쓴다."""
+    try:
+        error = json.loads(result.strip().removeprefix("Error:").lstrip())
+    except ValueError:
+        return None
+    if not isinstance(error, dict) or not (error.get("name") == "APIResponseError" or error.get("object") == "error"):
+        return None
+    status, code = error.get("status"), error.get("code")
+    if type(status) is not int or not 400 <= status < 500 or not isinstance(code, str) or not code:
+        return None
+    message = error.get("message")
+    if isinstance(error.get("body"), str):
+        try:
+            body = json.loads(error["body"])
+        except ValueError:
+            body = None
+        if isinstance(body, dict):
+            message = body.get("message", message)
+    detail = "%d %s" % (status, code)
+    if isinstance(message, str) and message:
+        detail += " · " + message.partition(" Value must be one of the following:")[0]
+    return status, code, detail
+
+
+def legacy_rejection(error):
+    """이전 last_error 에 남은 노션 API 거부. 잘린 본문은 바깥 오류 헤더로 판정한다."""
+    prefix = _WRITE_UNKNOWN + ": "
+    if not error or not error.startswith(prefix):
+        return None
+    raw = error[len(prefix):].strip().removeprefix("Error:").lstrip()
+    parsed = _api_rejection(raw)
+    if parsed:
+        return parsed[2]
+    # 기존 저장 길이 때문에 body 문자열이 잘리면, 완전한 바깥 헤더만 따로 읽는다.
+    header = re.match(r'^(\{.*?),\s*"body"\s*:\s*"\{\s*\\"object\\"\s*:\s*\\"error\\"', raw)
+    if header and _api_rejection(header.group(1) + "}"):
+        return raw
+    return None
 
 
 def _write_result(r, tool, args, calls):
@@ -37,11 +82,19 @@ def _write_result(r, tool, args, calls):
     if not _same(call["input"], args):
         raise NotionError("페이로드 불일치", "모델이 인자를 바꿔 호출함", uncertain=True, calls=calls)
     result = call["result"] or ""
-    if call["is_error"] and re.match(r"^(?:Error:\s*)?InputValidationError\b", result.strip()):
-        raise NotionError(INPUT_REJECTED, result[:300], calls=calls)
+    if call["is_error"]:
+        if re.match(r"^(?:Error:\s*)?InputValidationError\b", result.strip()):
+            raise NotionError(INPUT_REJECTED, result[:300], calls=calls)
+        rejection = _api_rejection(result)
+        if rejection:
+            status, code, detail = rejection
+            if status == 400 and code == "validation_error":
+                raise NotionError(INPUT_REJECTED, detail, calls=calls)
+            kind = {400: REQUEST_REJECTED, 404: TARGET_MISSING}.get(status, "노션 API 거부")
+            raise NotionError(kind, detail, calls=calls)
     if (call["is_error"] or not result.strip() or "InputValidationError" in result[:200]
             or "exceeds maximum allowed tokens" in result[:300]):
-        raise NotionError("노션 쓰기 결과 미확인", result[:300] or "도구 응답 없음", uncertain=True, calls=calls)
+        raise NotionError(_WRITE_UNKNOWN, result[:300] or "도구 응답 없음", uncertain=True, calls=calls)
     if tool == T_UPDATE and _PERSIST.search(result[:2000]):
         raise NotionError("응답 본문 없음", "수정 결과가 외부 파일로 빠짐", uncertain=True, calls=calls)
     return calls
@@ -90,7 +143,20 @@ def unpersist(text):
     m = _PERSIST.search((text or "")[:2000])
     if not m:
         return text
-    path = m.group(1).rstrip(".,)")
+    path = Path(m.group(1).rstrip(".,)"))
+    # claude -p 는 고정 CWD 를 프로젝트명으로 써 세션별 tool-results 에 저장한다.
+    home = Path.home()
+    project = re.sub(r"[^a-zA-Z0-9-]", "-", CWD)
+    try:
+        root = home / ".claude" / "projects" / project
+        parts = path.relative_to(root).parts
+        if len(parts) < 3 or parts[1] != "tool-results":
+            raise ValueError
+        path = path.resolve(strict=True)
+        root = home.resolve() / ".claude" / "projects" / project
+        path.relative_to(root / parts[0] / "tool-results")
+    except (OSError, RuntimeError, ValueError):
+        raise NotionError("응답 본문 없음", "허용된 도구 결과 파일을 확인할 수 없음") from None
     try:
         with open(path, encoding="utf-8") as f:
             raw = f.read()

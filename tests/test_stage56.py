@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -49,10 +50,15 @@ class TLocal(Base):
         self.assertEqual(out[1]["result"], "B")
 
     def test_unpersist_reads_saved_tool_result(self):
-        f = os.path.join(self.tmp, "toolu_x.json")
+        home = Path(self.tmp)
+        cwd = "/example/claude-cwd"
+        saved = home / ".claude/projects/-example-claude-cwd/session/tool-results"
+        saved.mkdir(parents=True)
+        f = saved / "toolu_x.json"
         with open(f, "w") as fh:
             json.dump([{"type": "text", "text": json.dumps({"results": [{"a": 1}], "has_more": True, "next_cursor": "c2"})}], fh)
-        d = notion.jresult("<persisted-output>\nOutput too large (57.3KB). Full output saved to: %s\n\nPreview" % f)
+        with mock.patch.object(notion, "CWD", cwd), mock.patch.object(Path, "home", return_value=home):
+            d = notion.jresult("<persisted-output>\nOutput too large (57.3KB). Full output saved to: %s\n\nPreview" % f)
         self.assertEqual((len(d["results"]), d["next_cursor"]), (1, "c2"))
         # 모델이 커서를 못 보고 멈춰도 남은 쪽은 커서로 이어 읽는다
         first = [{"name": notion.T_QUERY, "input": {}, "result": json.dumps({"results": [{"url": U(P1)}], "has_more": True,

@@ -35,7 +35,9 @@ DEFAULTS = {
     "notion_model": "haiku",
     "claude_timeout_sec": 600,
     "notion_batch": 20,
+    "notion_skip_axes": ["testDemo"],                   # 노션 발행에서 제외하는 축
     "uncertain_wait_sec": 20,
+    "uncertain_max_rounds": 6,                         # 결과 미확인 자동 조회 회차 상한
     "sent_stale_sec": 900,                             # '보냄' 이 이보다 오래면 결과 미확인
     "axes": ["전역", "ACME", "backend", "frontend", "tools", "blog", "notes", "research", "testDemo"],
     "axis_hints": {

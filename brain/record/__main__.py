@@ -710,6 +710,21 @@ def cmd_unblock(a, c):
     return 0 if n else 1
 
 
+def cmd_retry_queue(a, c):
+    from .send import retry_blocked_create
+    reason = a.reason.strip()
+    if not reason:
+        print("거부: --reason(무엇을 고쳤나) 이 비었다", file=sys.stderr)
+        return 1
+    with closing(connect(c["db"])) as con:
+        error = retry_blocked_create(con, c, a.id, reason)
+    if error:
+        print("대기열 %d · %s" % (a.id, error), file=sys.stderr)
+        return 1
+    print("대기열 %d · 대기로 변경" % a.id)
+    return 0
+
+
 def cmd_reclassify(a, c):
     """이미 모은 '오너' 메시지(role=user)의 역할을 오너 판별 함수(collect.owner_role)로 다시 매긴다.
     원본 jsonl 의 그 줄(messages.line = 바이트 위치)을 다시 읽어 판별하고, 파일·줄이 없으면 본문 앞머리로 본다.
@@ -1107,6 +1122,9 @@ def main(argv=None):
     ub = sp.add_parser("unblock", help="재시도 소진 '차단' 구간을 다시 대기로(원인 해결 뒤)")
     ub.add_argument("ids", help="구간 id(쉼표·범위 1-3)")
     ub.add_argument("--reason", required=True)
+    rq = sp.add_parser("retry-queue", help="차단된 노션 생성 한 건을 원인 해결 뒤 대기로")
+    rq.add_argument("id", type=int, help="노션 전송 대기열 번호")
+    rq.add_argument("--reason", required=True)
     dm = sp.add_parser("demote", help="유효 결정 → 미확정(허브 확인)")
     dm.add_argument("id")
     dm.add_argument("--reason", required=True)
@@ -1183,6 +1201,8 @@ def main(argv=None):
         return cmd_context(a, c)
     if a.cmd == "status":
         return cmd_status(a, c)
+    if a.cmd == "retry-queue":
+        return cmd_retry_queue(a, c)
     if a.cmd in ("done", "drop", "supersede", "retract", "fill-note-content", "reextract"):
         return {"done": cmd_done, "drop": cmd_drop, "retract": cmd_retract, "supersede": cmd_supersede, "fill-note-content": cmd_fill_note_content,
                 "reextract": cmd_reextract}[a.cmd](a, c)

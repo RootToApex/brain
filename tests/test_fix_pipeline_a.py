@@ -91,8 +91,7 @@ class PipelineFixes(Base):
         self.assertEqual(self.queue(), [("failed", "결과 미확인", 1), ("waiting", "결과 미확인", 1)])
         relay.assert_not_called()
 
-    def test_validation_rejection_isolates_pages_and_blocks_exhausted_retries(self):
-        self.c["max_attempts"] = 1
+    def test_validation_rejection_isolates_pages_and_blocks_immediately(self):
         self.enqueue("bad")
         self.enqueue("good")
         attempted = []
@@ -113,7 +112,7 @@ class PipelineFixes(Base):
         self.assertEqual(attempted, [["bad", "good"], ["bad"], ["good"]])
         self.assertEqual(self.queue(), [("bad", "차단", 1), ("good", "완료", 1)])
         error = self.con.execute("SELECT last_error FROM queue WHERE req_key='bad'").fetchone()[0]
-        self.assertIn("재시도 소진", error)
+        self.assertIn("확정 거부", error)
         self.assertIn("InputValidationError", error)
 
     def test_allowlist_note_stays_on_one_line_and_normalized_ids_are_unique(self):

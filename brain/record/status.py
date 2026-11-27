@@ -8,7 +8,7 @@ import stat
 import time
 from contextlib import contextmanager
 
-from . import local, parse_ts, today
+from . import DEFAULTS, local, parse_ts, today
 from .db import counter
 
 REQUESTION_KEY = "requestion_v2"  # rows.requestion_check 가 올린다(옛 카운터 requestion 과 분리)
@@ -116,6 +116,7 @@ def _storage_line(con, c):
 
 def summary_lines(con, c, short=False):
     from .rows import waiting_lines
+    from .send import CONFIRMED_REJECTION, UNCERTAIN_ROUNDS
     L = failure_lines(con, c=c)
     waiting = ["⚠ DB 잠금으로 기다림 날짜 전환을 건너뜀"]
     with skip_locked(con):
@@ -143,6 +144,17 @@ def summary_lines(con, c, short=False):
     L += backlog_lines
     if not short:
         L.append(_storage_line(con, c))
+    blocked = con.execute("""SELECT id, last_error FROM queue WHERE status='차단' AND op='create' ORDER BY id""").fetchall()
+    if blocked:
+        confirmed = [r for r in blocked if (r["last_error"] or "").startswith(CONFIRMED_REJECTION + ": ")]
+        first = (confirmed or blocked)[0]
+        L.append("노션 전송 차단 %d건 · 확정 거부 %d건 · 대기열 %d · %s" %
+                 (len(blocked), len(confirmed), first["id"], first["last_error"] or "사유 없음"))
+    stopped = con.execute("""SELECT COUNT(*) FROM queue q JOIN meta m ON m.k=? || q.id
+      WHERE q.status='결과 미확인' AND q.op='create' AND CAST(m.v AS INTEGER)>=?""",
+                          (UNCERTAIN_ROUNDS, c.get("uncertain_max_rounds", DEFAULTS["uncertain_max_rounds"]))).fetchone()[0]
+    if stopped:
+        L.append("결과 미확인 자동 확인 중단 %d건" % stopped)
     st = {r["stage"]: dict(r) for r in con.execute("SELECT * FROM worker_state")}
     if not st:
         return L + ["작업자: 아직 한 번도 안 돎(등록 전이거나 첫 실행 전)"] + usage_lines(con, c) + missed_lines(con, c)

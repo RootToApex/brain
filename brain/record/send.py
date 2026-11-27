@@ -7,14 +7,17 @@ from collections import deque
 import json
 import time
 
-from . import log, now_iso, parse_ts
-from .check import allowed, load_allowlist
+from . import DEFAULTS, log, now_iso, parse_ts
+from .check import allowed, check_payload, load_allowlist
 from .db import changelog, tx
-from .notion import INPUT_REJECTED, NotionError, confirmed_page_id, create_pages, rows_by_keys, unescape
+from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, NotionError, confirmed_page_id, create_pages,
+                     legacy_rejection, rows_by_keys, unescape)
 
 AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시각:start", "기록 키", "출처", "원문 생략",
             "원문 생략 사유", "포착 경로"}
 DB_NAME = {"decision": "결정", "todo": "할 일", "knowledge": "지식"}
+UNCERTAIN_ROUNDS = "notion_uncertain_rounds:"
+CONFIRMED_REJECTION = "확정 거부"
 
 
 def allow_ids(con, c):
@@ -75,19 +78,42 @@ def mark_stale_sent(con, c):
 
 
 def resolve_uncertain(con, c, cost_box, wait=None):
-    """기록 키를 간격을 두고 두 번까지 조회한다. 페이지를 확인한 건만 완료한다."""
-    items = [dict(r) for r in con.execute("SELECT * FROM queue WHERE status='결과 미확인' AND op='create'")]
+    """기록 키를 회차당 두 번까지 조회한다. 상한에 닿은 건은 결과 미확인으로 보존한다."""
+    limit = c.get("uncertain_max_rounds", DEFAULTS["uncertain_max_rounds"])
+    items = con.execute("""SELECT q.*, COALESCE(CAST(m.v AS INTEGER), 0) AS rounds
+      FROM queue q LEFT JOIN meta m ON m.k=? || q.id WHERE q.status='결과 미확인' AND q.op='create'""",
+                        (UNCERTAIN_ROUNDS,)).fetchall()
     by_db = {}
+    res = {"완료": 0, "결과 미확인": len(items), "차단": 0}
     for it in items:
-        by_db.setdefault(it["db"], []).append(it)
-    res = {"완료": 0, "결과 미확인": len(items)}
+        rejection = legacy_rejection(it["last_error"])
+        if rejection:
+            with tx(con):
+                current = con.execute("""SELECT 1 FROM queue WHERE id=? AND status='결과 미확인'
+                  AND last_error=? AND notion_id IS NULL""", (it["id"], it["last_error"])).fetchone()
+                if not current:
+                    continue
+                _block_create(con, c, it["id"], rejection, CONFIRMED_REJECTION)
+                con.execute("DELETE FROM meta WHERE k=?", (UNCERTAIN_ROUNDS + str(it["id"]),))
+            res["차단"] += 1
+            res["결과 미확인"] -= 1
+        elif it["rounds"] < limit:
+            by_db.setdefault(it["db"], []).append(it)
     for db, its in by_db.items():
         found = {it["req_key"]: {} for it in its}
+        lookup_error = None
+        prior_calls = len(cost_box or ())
         for attempt in range(2):
             if attempt:
                 time.sleep(c["uncertain_wait_sec"] if wait is None else wait)
             keys = [key for key, pages in found.items() if len(pages) != 1 or None in pages]
-            rows = rows_by_keys(c, db, keys, cost_box)
+            try:
+                rows = rows_by_keys(c, db, keys, cost_box)
+            except NotionError as e:
+                if attempt == 0 and len(cost_box or ()) == prior_calls and getattr(e.__cause__, "kind", None) == "사용량 예산":
+                    raise
+                lookup_error = e
+                break
             for r in rows:
                 key = r.get("기록 키")
                 if key in keys:
@@ -97,13 +123,17 @@ def resolve_uncertain(con, c, cost_box, wait=None):
         with tx(con):
             for it in its:
                 pages = found[it["req_key"]]
+                counter_key = UNCERTAIN_ROUNDS + str(it["id"])
                 if len(pages) != 1 or None in pages:
+                    con.execute("""INSERT INTO meta(k,v) SELECT ?,1 FROM queue WHERE id=? AND status='결과 미확인'
+                      ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1""", (counter_key, it["id"]))
                     continue
                 pid, r = next(iter(pages.items()))
                 updated = con.execute("""UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=?
                   WHERE id=? AND status='결과 미확인'""", (pid, now_iso(), it["id"]))
                 if not updated.rowcount:
                     continue
+                con.execute("DELETE FROM meta WHERE k=?", (counter_key,))
                 if it["req_key"].startswith("pub:"):
                     con.execute("UPDATE records SET notion_page_id=? WHERE page_id=?", (pid, it["req_key"][4:]))
                 pl = json.loads(it["payload"])
@@ -112,6 +142,8 @@ def resolve_uncertain(con, c, cost_box, wait=None):
                 changelog(con, "AI 쓰기(결과 미확인 → 확인)", pid, {"key": it["req_key"]})
                 res["완료"] += 1
                 res["결과 미확인"] -= 1
+        if lookup_error:
+            raise lookup_error
     return res
 
 
@@ -133,8 +165,8 @@ def _resolve_refs(con, props):
     return out
 
 
-def _block_create(con, c, queue_id, error):
-    detail = "재시도 소진: %s" % (error or "전송 실패")
+def _block_create(con, c, queue_id, error, why="재시도 소진"):
+    detail = "%s: %s" % (why, error or "전송 실패")
     con.execute("UPDATE queue SET status='차단', last_error=?, updated_at=? WHERE id=?", (detail, now_iso(), queue_id))
     changelog(con, "노션 전송 차단", "queue:%d" % queue_id, {"사유": detail})
     log(c, "노션 전송 차단 · 대기열 %d · %s" % (queue_id, detail))
@@ -173,7 +205,25 @@ def retry_failed(con, c):
 def send_creates(con, c, cost_box, stop_at=None):
     ids = allow_ids(con, c)
     waiting = con.execute("SELECT * FROM queue WHERE status='대기' AND op='create' ORDER BY id").fetchall()
-    items = [dict(r) for r in waiting if not _hold_legacy_uncertain(con, r)]
+    items = []
+    skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
+    for r in waiting:
+        if _hold_legacy_uncertain(con, r):
+            continue
+        it = dict(r)
+        pl = json.loads(it["payload"])
+        axis = pl["props"].get("축")
+        if skip_axes and axis not in skip_axes and it["req_key"].startswith("pub:"):
+            record = con.execute("SELECT axis FROM records WHERE page_id=?", (it["req_key"][4:],)).fetchone()
+            if record:
+                axis = record["axis"]
+        if axis in skip_axes:
+            con.execute("""UPDATE queue SET status='노션 제외', last_error=?, updated_at=?
+              WHERE id=? AND status='대기' AND attempts=?""",
+                        ("노션 제외 축: " + axis, now_iso(), it["id"], it["attempts"]))
+            continue
+        it["_payload"] = pl
+        items.append(it)
     sent = failed = 0
     if items:  # 사용량 예산 관문 — 막히면 '보냄'으로 바꾸기 전에 멈춘다(대기 그대로, 다음 회차)
         from .claude import logged_probe
@@ -200,7 +250,7 @@ def send_creates(con, c, cost_box, stop_at=None):
             batch, pages = [], []
             with tx(con):
                 for it in batches.popleft():
-                    pl = json.loads(it["payload"])
+                    pl = it["_payload"]
                     props = _resolve_refs(con, pl["props"])
                     if props is None:
                         continue
@@ -216,24 +266,32 @@ def send_creates(con, c, cost_box, stop_at=None):
                 out = create_pages(c, ds, pages, cost_box)
             except NotionError as e:
                 if e.kind == INPUT_REJECTED and not e.uncertain and len(batch) > 1:
-                    # 도구 입력 검사에서 전체가 거부된 경우만 개별 시도로 바꾼다.
+                    # 전체가 입력 검증에서 거부된 경우만 개별 시도로 바꾼다.
                     with tx(con):
                         for it in batch:
                             con.execute("""UPDATE queue SET status='대기', attempts=attempts-1, sent_at=NULL, updated_at=?
                               WHERE id=?""", (now_iso(), it["id"]))
                     batches.extendleft([it] for it in reversed(batch))
                     continue
-                detail = str(e)[:300]
+                permanent = not e.uncertain and e.kind in (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING)
+                detail = str(e) if permanent else str(e)[:300]
+                if e.uncertain:
+                    # 새 미확인 기록의 잘린 응답을 예전 확정 거부로 다시 해석하지 않는다.
+                    detail = "기록 키 확인 필요: " + detail
+                st = "결과 미확인" if e.uncertain else "실패"
                 with tx(con):
                     for it in batch:
+                        if permanent:
+                            _block_create(con, c, it["id"], detail, CONFIRMED_REJECTION)
+                            continue
                         if not e.uncertain and it["attempts"] + 1 >= c["max_attempts"]:
                             _block_create(con, c, it["id"], detail)
                             continue
-                        st = "결과 미확인" if e.uncertain else "실패"
                         con.execute("UPDATE queue SET status=?, last_error=?, updated_at=? WHERE id=?",
                                     (st, detail, now_iso(), it["id"]))
                 failed += len(batch)
-                log(c, "노션 생성 %s %s" % ("결과 미확인" if e.uncertain else "실패", e))
+                if not permanent:
+                    log(c, "노션 생성 %s %s" % (st, e))
                 continue
             got = {o["key"]: o for o in out if o.get("key")}
             with tx(con):
@@ -246,7 +304,7 @@ def send_creates(con, c, cost_box, stop_at=None):
                     con.execute("UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=? WHERE id=?",
                                 (o["id"], now_iso(), it["id"]))
                     copy_upsert(con, db, o["id"], it["_props"], _ai_part(it["_props"]))
-                    body = json.loads(it["payload"]).get("content") or ""
+                    body = it["_payload"].get("content") or ""
                     con.execute("""INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at)
                       VALUES(?,?,?,?,?,?)""", (o["id"], db, body, "작업자 보냄", now_iso(), now_iso()))
                     add_allowed(con, c, o["id"], it["_props"].get("제목", ""))
@@ -278,12 +336,47 @@ def publish_body(props, body):
     return "\n".join(out).strip()
 
 
+def _publish_payload(row, key):
+    full = json.loads(row["props"] or "{}")
+    props = {k: v for k, v in full.items() if k in KNOWLEDGE_PROPS}
+    props["기록 키"] = key
+    _, props, content, flags, miss = check_payload("knowledge", props, publish_body(full, row["body"] or ""),
+                                                   "로컬 %s" % row["display_id"])
+    return json.dumps({"props": props, "content": content}, ensure_ascii=False), flags, miss
+
+
+def retry_blocked_create(con, c, queue_id, reason):
+    """차단 한 건을 원인을 고친 뒤 대기로 되돌린다. 로컬 발행 행은 현재 속성을 다시 담는다."""
+    with tx(con):
+        row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status='차단'
+          AND notion_id IS NULL""", (queue_id,)).fetchone()
+        if not row:
+            return "노션 생성 차단 건이 아님"
+        payload, flags = row["payload"], row["flags"]
+        key = row["req_key"]
+        if key.startswith("pub:"):
+            record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
+            if record:
+                if record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
+                    return "로컬 행이 발행 대상이 아님"
+                if record["axis"] in c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"]):
+                    return "노션 제외 축: " + record["axis"]
+                payload, flags, miss = _publish_payload(record, key)
+                if miss:
+                    return "필수 칸 없음: " + ", ".join(miss)
+                flags = json.dumps(flags, ensure_ascii=False)
+        con.execute("""UPDATE queue SET status='대기', attempts=0, sent_at=NULL, last_error=NULL,
+          payload=?, flags=?, updated_at=? WHERE id=?""", (payload, flags, now_iso(), queue_id))
+        changelog(con, "노션 전송 재시작", "queue:%d" % queue_id, {"사유": reason, "이전 오류": row["last_error"]})
+    return None
+
+
 def publish_verified(con, c, allowed_ids=None):
     """로컬 지식 중 검증됨 + 발행 종류(TIL·트러블슈팅·정책) + 아직 노션에 없는 행 → 노션 발행 대기열(쓰기 직전 검사 포함)."""
-    from .check import check_payload
     allowed_ids = allowed_ids if allowed_ids is not None else allow_ids(con, c)
-    n = {"대기": 0, "검사 거부": 0, "대상 거부": 0}
+    n = {"대기": 0, "검사 거부": 0, "대상 거부": 0, "노션 제외": 0}
     ds = c["notion"]["knowledge_ds"]
+    skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
     rows = [dict(r) for r in con.execute(
         "SELECT * FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL AND kind IN (%s)"
         % ",".join("?" * len(PUBLISH_KINDS)), PUBLISH_KINDS)]
@@ -291,20 +384,17 @@ def publish_verified(con, c, allowed_ids=None):
         key = "pub:" + r["display_id"]
         if con.execute("SELECT 1 FROM queue WHERE req_key=?", (key,)).fetchone():
             continue
-        full = json.loads(r["props"] or "{}")
-        props = {k: v for k, v in full.items() if k in KNOWLEDGE_PROPS}
-        props["기록 키"] = key
-        ok, props, content, flags, miss = check_payload("knowledge", props, publish_body(full, r["body"] or ""),
-                                                        "로컬 %s" % r["display_id"])
+        payload, flags, miss = _publish_payload(r, key)
         st, err = "대기", None
-        if not ok:
+        if r["axis"] in skip_axes:
+            st, err = "노션 제외", "노션 제외 축: " + r["axis"]
+        elif miss:
             st, err = "검사 거부", "필수 칸 없음: " + ", ".join(miss)
         elif not allowed(ds, allowed_ids):
             st, err = "대상 거부", "허용 목록 밖: " + ds
         with tx(con):
             con.execute("""INSERT OR IGNORE INTO queue(req_key,op,db,target,payload,status,last_error,flags,created_at,updated_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, "create", "knowledge", ds,
-                                               json.dumps({"props": props, "content": content}, ensure_ascii=False), st, err,
+              VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, "create", "knowledge", ds, payload, st, err,
                                                json.dumps(flags, ensure_ascii=False), now_iso(), now_iso()))
         n[st] += 1
     return n
