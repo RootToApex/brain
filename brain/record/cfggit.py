@@ -3,15 +3,17 @@
 etckeeper 방식. 커밋 전에 바뀐 파일을 시크릿 패턴으로 검사해 걸린 파일은 커밋하지 않는다.
 같은 세션·시각대(±window) 오너 결정이 있으면 관련 결정으로 잇고, 없으면 확인 필요("이유 기록 없음").
 """
+from collections import Counter
 import datetime
-import hashlib
 import json
 import os
 import subprocess
 
-from . import now_iso, parse_ts, today
-from .check import find_secrets
-from .db import tx
+from . import log, now_iso
+from .check import _SECRET_RX
+from .db import meta_get, meta_set, tx
+
+AUTO_SUBJECT = "설정 자동 기록 "
 
 GITIGNORE = """# brain-record: ~/.claude 설정 추적. 허용 목록 방식 — 아래에 적은 것만 추적한다.
 /*
@@ -41,7 +43,8 @@ GITIGNORE = """# brain-record: ~/.claude 설정 추적. 허용 목록 방식 —
 
 
 def git(d, *args, check=True):
-    p = subprocess.run(["git", "-C", d] + list(args), capture_output=True, text=True, timeout=60)
+    p = subprocess.run(["git", "-C", d] + list(args), capture_output=True,
+                       encoding="utf-8", errors="surrogateescape", timeout=60)
     if check and p.returncode != 0:
         raise RuntimeError("git %s: %s" % (" ".join(args[:2]), p.stderr.strip()[:300]))
     return p.stdout
@@ -62,31 +65,32 @@ def init_repo(d, author):
     return True
 
 
+def _secret_matches(text):
+    return Counter((name, match.group()) for name, rx in _SECRET_RX for match in rx.finditer(text))
+
+
 def autocommit(d, author, msg=None):
     """→ dict(commit, files, excluded) 또는 None(변경 없음)."""
     git(d, "add", "-A")
-    files = [f for f in git(d, "diff", "--cached", "--name-only").splitlines() if f]
-    if not files:
+    entries = git(d, "diff", "--cached", "--no-renames", "--name-status", "-z").split("\0")
+    if not entries[0]:
         return None
-    excluded = []
-    for f in files:
-        p = os.path.join(d, f)
-        try:
-            if os.path.isfile(p) and os.path.getsize(p) < 2_000_000:
-                with open(p, encoding="utf-8", errors="replace") as fh:
-                    if find_secrets(fh.read()):
-                        excluded.append(f)
-        except OSError:
-            pass
-    for f in excluded:
-        git(d, "reset", "-q", "--", f, check=False)
-    files = [f for f in files if f not in excluded]
+    files, excluded = [], []
+    for status, f in zip(entries[::2], entries[1::2]):
+        if status != "D":
+            # 커밋될 인덱스의 내용만 비교한다. 기존 패턴과 여러 줄에 걸친 새 패턴을 구분한다.
+            after = _secret_matches(git(d, "show", ":" + f))
+            if after and (status == "A" or after - _secret_matches(git(d, "show", "HEAD:" + f))):
+                excluded.append(f)
+                git(d, "reset", "-q", "--", ":(literal)" + f)
+                continue
+        files.append(f)
     if not files:
         return {"commit": None, "files": [], "excluded": excluded}
     name, _, email = author.partition(" <")
     stat = git(d, "diff", "--cached", "--stat").strip().splitlines()
     git(d, "-c", "user.name=%s" % name, "-c", "user.email=%s" % email.rstrip(">"), "commit", "-q", "-m",
-        msg or "설정 자동 기록 %s" % now_iso()[:16])
+        msg or AUTO_SUBJECT + now_iso()[:16])
     h = git(d, "rev-parse", "HEAD").strip()
     return {"commit": h, "files": files, "excluded": excluded, "stat": stat[-1] if stat else ""}
 
@@ -106,30 +110,64 @@ def _window(con, t0, t1):
 
 def run(con, c, allowed_ids):
     """정산 주기마다: 변경 있으면 커밋 + '설정 변경' 행(로컬 원본). → 결과 dict."""
-    from .rows import enqueue, review
     g = c["config_git"]
     d = g["dir"]
     if not is_repo(d):
         return {"skip": "설정 git 없음(등록 스크립트에서 초기화)"}
-    r = autocommit(d, g["author"])
-    if not r or not r.get("commit"):
-        return {"commit": None, "excluded": (r or {}).get("excluded", [])}
-    now = datetime.datetime.now(datetime.timezone.utc)
+    current = autocommit(d, g["author"]) or {}
+    excluded = current.get("excluded", [])
+    if excluded:
+        log(c, "설정 git 시크릿 의심으로 제외한 파일 %s" % json.dumps(excluded, ensure_ascii=False))
+    result = {"commit": None, "excluded": excluded}
+    head = current.get("commit") or git(d, "rev-parse", "--verify", "-q", "HEAD", check=False).strip()
+    cursor = meta_get(con, "cfg_last_commit")
+    if not head or head == cursor:
+        return result
+    revisions = head
+    if cursor and git(d, "merge-base", cursor, head, check=False).strip() == cursor:
+        revisions = cursor + ".." + head
+    entries = git(d, "log", "--reverse", "--format=%H %ct", "--grep=^" + AUTO_SUBJECT, revisions, "--")
+    for entry in entries.splitlines():
+        commit, stamp = entry.split()
+        key = "cfg:" + commit[:20]
+        if con.execute("SELECT 1 FROM records WHERE record_key=?", (key,)).fetchone():
+            continue
+        r = current
+        if commit != current.get("commit"):
+            files = git(d, "diff-tree", "--root", "--no-renames", "--no-commit-id", "-r",
+                        "--name-only", "-z", commit).split("\0")[:-1]
+            stat = git(d, "show", "--format=", "--no-renames", "--stat", commit).strip().splitlines()
+            r = {"commit": commit, "files": files, "excluded": [], "stat": stat[-1] if stat else ""}
+        at = datetime.datetime.fromtimestamp(int(stamp), datetime.timezone.utc)
+        with tx(con):
+            if not con.execute("SELECT 1 FROM records WHERE record_key=?", (key,)).fetchone():
+                result = _record(con, c, allowed_ids, r, at, key)
+                result["excluded"] = excluded
+            meta_set(con, "cfg_last_commit", commit)
+    meta_set(con, "cfg_last_commit", head)
+    return result
+
+
+def _record(con, c, allowed_ids, r, at, key):
+    from .rows import enqueue, review
+
+    g = c["config_git"]
     w = datetime.timedelta(minutes=g["window_min"])
-    prev = con.execute("SELECT v FROM meta WHERE k='cfg_last_commit_ts'").fetchone()
-    t0 = prev["v"] if prev else (now - w).strftime("%Y-%m-%dT%H:%M:%S")
-    t0 = min(t0, (now - w).strftime("%Y-%m-%dT%H:%M:%S"))
-    t1 = now.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+    t0 = (at - w).strftime("%Y-%m-%dT%H:%M:%S")
+    t1 = at.strftime("%Y-%m-%dT%H:%M:%S.999Z")
+    prev = meta_get(con, "cfg_last_commit_ts")
+    if prev:
+        t0 = min(prev, t0)
     chg, sessions, decs = _window(con, t0, t1)
     files = r["files"]
     title = (c.get("title_prefix") or "") + "설정 변경: " + ", ".join(files[:4]) + (" 외 %d" % (len(files) - 4) if len(files) > 4 else "")
     # 설정 변경은 사건이다 — 결정자·오너 근거 없이 '유효(전역)'로 만들지 않는다. 미확정·종류 '설정 변경'으로 남기고
     # 주입·recall 결정 목록에서 뺀다. 방침으로 지킬 것이면 brain-rec confirm(공통 유효 함수 rows.make_valid)으로 올린다.
     props = {"제목": title[:200], "종류": "설정 변경", "상태": "미확정", "축": "전역", "출처": "정산",
-             "date:날짜:start": today(), "date:날짜:is_datetime": 0,
+             "date:날짜:start": at.astimezone().date().isoformat(), "date:날짜:is_datetime": 0,
              "내용": "바뀐 파일: %s\n요약: %s\n커밋: %s (~/.claude 로컬 git)" % (", ".join(files), r.get("stat", ""), r["commit"][:10]),
-             "근거": "커밋 %s · %s · 세션 %s" % (r["commit"][:10], now_iso()[:16], ", ".join(s[:8] for s in sessions) or "기록 없음"),
-             "기록 키": "cfg:" + r["commit"][:20], "포착 경로": ["정산"]}
+             "근거": "커밋 %s · %s · 세션 %s" % (r["commit"][:10], t1[:16], ", ".join(s[:8] for s in sessions) or "기록 없음"),
+             "기록 키": key, "포착 경로": ["정산"]}
     linked = [x for x in decs if x.get("did")]
     if linked:
         props["관련 결정"] = [x["did"] for x in linked[:10]]
@@ -142,9 +180,10 @@ def run(con, c, allowed_ids):
         props["원문 생략"] = "__YES__"
         props["원문 생략 사유"] = "시크릿 의심 파일 커밋 제외: " + ", ".join(r["excluded"])
     body += "\n\n## ConfigChange 기록\n" + ("\n".join("- %s %s %s" % (x["ts"][:19], x["source"] or "", x["file_path"] or "") for x in chg) or "- 없음")
-    with tx(con):
-        st = enqueue(con, c, props["기록 키"], "create", "decision", c["notion"]["decision_ds"], props, body, None,
-                     "~/.claude git %s" % r["commit"][:10], allowed_ids)
-        con.execute("UPDATE config_changes SET commit_hash=? WHERE ts>=? AND ts<=? AND commit_hash IS NULL", (r["commit"], t0, t1))
-        con.execute("INSERT INTO meta(k,v) VALUES('cfg_last_commit_ts',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (t1[:19],))
+    st = enqueue(con, c, key, "create", "decision", c["notion"]["decision_ds"], props, body, None,
+                 "~/.claude git %s" % r["commit"][:10], allowed_ids)
+    if st not in ("기록", "중복 요청"):
+        raise RuntimeError("설정 변경 행 기록 실패: %s" % st)
+    con.execute("UPDATE config_changes SET commit_hash=? WHERE ts>=? AND ts<=? AND commit_hash IS NULL", (r["commit"], t0, t1))
+    meta_set(con, "cfg_last_commit_ts", max(prev or "", t1[:19]))
     return {"commit": r["commit"], "files": files, "excluded": r["excluded"], "queue": st, "linked": len(linked)}

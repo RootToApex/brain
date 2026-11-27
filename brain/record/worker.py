@@ -71,17 +71,25 @@ def _night_complete(con, pending, job, night):
     pending.remove(job)
 
 
-def _units(con, seg_id):
-    r = con.execute("SELECT units FROM segments WHERE id=?", (seg_id,)).fetchone()
-    return r["units"] if r else "[]"
-
-
 def _is_retro(units_json, since):
     try:
         u0 = (json.loads(units_json or "[]") or [{}])[0]
     except ValueError:
         return False
     return bool(u0.get("ts") and since and u0["ts"] < since)
+
+
+def _has_live_work(con, c, since):
+    retro_sessions = set()
+    for r in con.execute("SELECT session_id, units, status, attempts FROM segments WHERE status<>'성공' ORDER BY id"):
+        session = r["session_id"]
+        if session in retro_sessions:
+            continue
+        if _is_retro(r["units"], since):
+            retro_sessions.add(session)
+        elif r["status"] in ("대기", "실패", "추출 중") and r["attempts"] < c["max_attempts"]:
+            return True
+    return False
 
 
 def order_segments(segs):
@@ -260,13 +268,14 @@ def _run(c, no_sync, extract, send):
         if not since:
             since = now_iso()
         meta_set(con, "since", since)
-        if not no_sync:
+        if not no_sync and time.time() < stop_at:
             _sync_vectors(con, c, res)  # 매 시작 전체 대조: 로그 밖 변경도 exact hash로 복구
-        from .send import allow_ids
-        ids = allow_ids(con, c)
         # 설정 git(로컬, 모델 호출 없음)
+        ids = None
         try:
             from . import cfggit
+            from .send import allow_ids
+            ids = allow_ids(con, c)
             res["config_git"] = cfggit.run(con, c, ids)
             stage_ok(con, "설정 git", str(res["config_git"])[:200])
         except Exception as e:
@@ -286,9 +295,6 @@ def _run(c, no_sync, extract, send):
                 stage_ok(con, "수집", "새 메시지 %d · 새 구간 %d" % (n, made))
         except Exception as e:
             stage_err(con, "수집", "작업자", e)
-        # 모델을 부를 일이 있을 때만 인증 확인 — 구독(claude.ai)이 아니면 모델 호출 0(API 과금 경로 차단)
-        need = (extract and con.execute("SELECT COUNT(*) FROM segments WHERE status IN ('대기','실패','추출 중')").fetchone()[0]) or (
-            send and con.execute("SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄')").fetchone()[0])
         # 야간 일(하루 1회): GitHub 사본(로컬 할 일) · 지식 발행 · 백업 보관본 · 대화 색인. 결정·할 일은 로컬 원본이라 노션 동기화 없음
         from . import policy
         night = None if no_sync else _night_date(c, time.time())
@@ -297,125 +303,137 @@ def _run(c, no_sync, extract, send):
             jobs["vectors"] = None
         if send:
             jobs["publish"] = "지식 발행"
-        pending = {job for job, stage in jobs.items() if night and _night_due(con, c, night, job, stage)}
+        pending = set()
+        night_schedule_failed = False
+        if night:
+            for job, stage in jobs.items():
+                try:
+                    if _night_due(con, c, night, job, stage):
+                        pending.add(job)
+                except Exception as e:
+                    if job != "conv":
+                        night_schedule_failed = True
+                    stage_err(con, stage or "기록 벡터", "야간 일정", e)
+        pol = False
         try:
-            if no_sync:
-                raise OSError("끔")
-            pol = bool(policy.pending(con, c))
-        except OSError:
-            pol = False
-        need = need or pol or bool("publish" in pending and con.execute("SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
-        if need and c.get("require_subscription", True):
-            from .claude import auth_method
-            am = auth_method()
-            res["auth"] = am
-            if am != "claude.ai":
-                prev = prev or "인증"
-                stage_err(con, "작업자", "인증", "authMethod=%s — 모델 호출 안 함" % am)
-                extract = send = False
-        # 건너뛸 프로젝트 폴더의 소급 구간은 모델 없이 넘긴다(시간대·예산과 무관 — 호출이 없다)
-        from .usage import rcfg as _rcfg, skip_retro_segments
-        if llm_extract and _rcfg(c)["enabled"]:
-            res["retro_skipped_folders"] = skip_retro_segments(con, c, since)
-        # 순서가 뒤집혔던 뒤 구간: 앞 구간이 다 끝났으면 거두고 다시 대기로(모델 호출 없음)
+            if not no_sync:
+                pol = bool(policy.pending(con, c))
+        except Exception as e:
+            stage_err(con, "POLICY 사본", "대상 확인", e)
+        # 모델을 부를 일이 있을 때만 인증 확인 — 구독(claude.ai)이 아니면 모델 호출 0(API 과금 경로 차단)
         try:
+            if c.get("require_subscription", True):
+                need = (extract and con.execute("SELECT 1 FROM segments WHERE status IN ('대기','실패','추출 중') LIMIT 1").fetchone()
+                        or send and con.execute("SELECT 1 FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄') LIMIT 1").fetchone()
+                        or pol or "publish" in pending and con.execute(
+                            "SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
+                if need:
+                    from .claude import auth_method
+                    am = auth_method()
+                    res["auth"] = am
+                    if am != "claude.ai":
+                        prev = prev or "인증"
+                        stage_err(con, "작업자", "인증", "authMethod=%s — 모델 호출 안 함" % am)
+                        extract = send = False
+        except Exception as e:
+            prev = prev or "인증"
+            stage_err(con, "작업자", "인증", e)
+            extract = send = False
+        extract_error = None
+        try:
+            # 건너뛸 프로젝트 폴더의 소급 구간은 모델 없이 넘긴다(시간대·예산과 무관 — 호출이 없다)
+            from .usage import rcfg as _rcfg, skip_retro_segments
+            if llm_extract and _rcfg(c)["enabled"]:
+                res["retro_skipped_folders"] = skip_retro_segments(con, c, since)
+            # 앞 구간이 다 끝났으면 뒤 구간을 다시 대기로(모델 호출 없음)
             if llm_extract:
                 res["reorder_released"] = release_reordered(con)
-        except Exception as e:
-            stage_err(con, "추출", "순서 재추출", e)
-        # 추출
-        if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
-            from .claude import logged_probe
-            from .usage import bcfg, gate
-            pend = pending_by_session(con)
-            work = 0  # 지금 처리할 수 있는 라이브 구간만 센다 — 같은 세션에 앞 소급 구간이 남았으면 보류
-            for r in con.execute("SELECT id, session_id, units FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<?",
-                                 (c["max_attempts"],)):
-                if _is_retro(r["units"], since):
-                    continue
-                if any(i < r["id"] and _is_retro(_units(con, i), since) for i in pend.get(r["session_id"], [])):
-                    continue
-                work += 1
-            # 할 라이브 구간이 없으면 관문(낡은 값이면 probe 호출)도 건너뛴다 — 새 구간 없으면 모델 호출 0
-            okb, why = gate(c, probe_fn=logged_probe(c)) if work else (True, "추출할 구간 없음 — 관문 생략")
-            res["budget"] = why
-            if not okb:
-                extract = False
-                res["backlog"] = "사용량 예산: " + why
-                stage_err(con, "추출", "사용량 예산", why)
-        if extract:
-            from .extract import extract_segment
-            from .usage import bcfg
-            cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
-            ok = fail = 0
-            from .usage import log_call, rate_over, rcfg, retro_gate
-            segs = [dict(r) for r in con.execute(
-                "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
-            for seg in segs:
-                u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
-                seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
-            segs = order_segments(segs)  # 라이브 먼저, 같은 세션 안은 구간 id 순서
-            pend = pending_by_session(con)  # 같은 세션의 앞 구간이 아직 처리 안 됐으면 뒤 구간(라이브 포함)도 보류
-            retro_skipped = held = 0
-            for seg in segs:
-                if time.time() > stop_at:
-                    break
-                sp = pend.get(seg["session_id"]) or []
-                if sp and sp[0] < seg["id"]:
-                    held += 1
-                    retro_skipped += 1 if seg["_retro"] else 0  # 소급 구간이면 '소급 남은 구간'에도 센다
-                    continue
-                if seg["_retro"]:
-                    okr, why_r = retro_gate(con, c)
-                    if not okr:
-                        retro_skipped += 1
-                        res["retro"] = why_r
+            # 추출
+            if extract:  # 사용량 예산(5시간 창·주간 %) — 넘으면 이번 회차는 쉬고 밀린 분량으로 둔다. 소급은 밤에만
+                from .claude import logged_probe
+                from .usage import gate
+                # 할 라이브 구간이 없으면 관문(낡은 값이면 probe 호출)도 건너뛴다.
+                okb, why = gate(c, probe_fn=logged_probe(c)) if _has_live_work(con, c, since) else (
+                    True, "추출할 구간 없음 — 관문 생략")
+                res["budget"] = why
+                if not okb:
+                    extract = False
+                    res["backlog"] = "사용량 예산: " + why
+                    stage_err(con, "추출", "사용량 예산", why)
+            if extract:
+                from .extract import extract_segment
+                cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
+                ok = fail = 0
+                from .usage import log_call, rate_over, rcfg, retro_gate
+                segs = [dict(r) for r in con.execute(
+                    "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
+                for seg in segs:
+                    u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
+                    seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
+                segs = order_segments(segs)  # 라이브 먼저, 같은 세션 안은 구간 id 순서
+                pend = pending_by_session(con)  # 같은 세션의 앞 구간이 아직 처리 안 됐으면 뒤 구간(라이브 포함)도 보류
+                retro_skipped = held = 0
+                for seg in segs:
+                    if time.time() >= stop_at:
+                        break
+                    sp = pend.get(seg["session_id"]) or []
+                    if sp and sp[0] < seg["id"]:
+                        held += 1
+                        retro_skipped += 1 if seg["_retro"] else 0  # 소급 구간이면 '소급 남은 구간'에도 센다
                         continue
-                    if rcfg(c).get("skip_no_owner", True) and not any(u.get("role") == "user" for u in json.loads(seg["units"])):
-                        with tx(con):  # 제외 규칙 b: 오너 발화 0 구간은 모델을 안 부른다
-                            con.execute("UPDATE segments SET status='성공', reason='소급: 오너 발화 없음 — 모델 안 부름', updated_at=? WHERE id=?",
-                                        (now_iso(), seg["id"]))
+                    if seg["_retro"]:
+                        okr, why_r = retro_gate(con, c)
+                        if not okr:
+                            retro_skipped += 1
+                            res["retro"] = why_r
+                            continue
+                        if rcfg(c).get("skip_no_owner", True) and not any(u.get("role") == "user" for u in json.loads(seg["units"])):
+                            with tx(con):  # 제외 규칙 b: 오너 발화 0 구간은 모델을 안 부른다
+                                con.execute("UPDATE segments SET status='성공', reason='소급: 오너 발화 없음 — 모델 안 부름', updated_at=? WHERE id=?",
+                                            (now_iso(), seg["id"]))
+                            if seg["id"] in sp:
+                                sp.remove(seg["id"])
+                            continue
+                    if counter(con, today(), "extract_calls") >= cap:
+                        res["backlog"] = "하루 상한 %d 도달" % cap
+                        break
+                    if seg["status"] == "실패" and parse_ts(seg["updated_at"]) and \
+                            time.time() - parse_ts(seg["updated_at"]).timestamp() < c["retry_sec"]:
+                        continue
+                    try:
+                        k, meta = extract_segment(con, c, seg)
+                        ok += 1
                         if seg["id"] in sp:
                             sp.remove(seg["id"])
-                        continue
-                if counter(con, today(), "extract_calls") >= cap:
-                    res["backlog"] = "하루 상한 %d 도달" % cap
-                    break
-                if seg["status"] == "실패" and parse_ts(seg["updated_at"]) and \
-                        time.time() - parse_ts(seg["updated_at"]).timestamp() < c["retry_sec"]:
-                    continue
-                try:
-                    k, meta = extract_segment(con, c, seg)
-                    ok += 1
-                    if seg["id"] in sp:
-                        sp.remove(seg["id"])
-                    cost_box.append(meta["cost"])
-                    if meta.get("calls", 1):
-                        log_call(con, "retro" if seg["_retro"] else "live", meta.get("rate"), seg["id"])
-                    over = rate_over(c, meta.get("rate"))  # 진행 중에도 5시간 창·주간 한도 확인
-                    if over:
-                        res["backlog"] = "사용량 예산: %s — 남은 구간은 다음 회차" % over
-                        break
-                except (ClaudeError, ValueError, KeyError, TypeError) as e:
-                    kind = getattr(e, "kind", "파싱 실패")
-                    if kind == "사용량 예산":  # 관문에 막힌 것 — 구간 실패가 아니다(시도 횟수도 안 씀)
-                        res["backlog"] = "사용량 예산: %s" % str(e)[:120]
-                        stage_err(con, "추출", kind, str(e)[:200])
-                        break
-                    fail += 1
-                    with tx(con):
-                        con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
-                                    ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
-                        # 실패한 추출 호출도 사용량 기록에 남긴다 — 호출이 사용량을 썼을 수 있다
-                        log_call(con, ("retro" if seg["_retro"] else "live") + "-실패", getattr(e, "rate", None), seg["id"])
-                    stage_err(con, "추출", kind, "구간 %d: %s" % (seg["id"], str(e)[:200]))
-            res.update({"extracted": ok, "extract_failed": fail})
-            if held:
-                res["held_order"] = held  # 같은 세션 앞 구간이 남아 보류한 구간 수
-            if retro_skipped:
-                res["retro_waiting"] = retro_skipped
-            if ok and not fail:
-                stage_ok(con, "추출", "구간 %d" % ok)
+                        cost_box.append(meta["cost"])
+                        if meta.get("calls", 1):
+                            log_call(con, "retro" if seg["_retro"] else "live", meta.get("rate"), seg["id"])
+                        over = rate_over(c, meta.get("rate"))  # 진행 중에도 5시간 창·주간 한도 확인
+                        if over:
+                            res["backlog"] = "사용량 예산: %s — 남은 구간은 다음 회차" % over
+                            break
+                    except (ClaudeError, ValueError, KeyError, TypeError) as e:
+                        kind = getattr(e, "kind", "파싱 실패")
+                        if kind == "사용량 예산":  # 관문에 막힌 것 — 구간 실패가 아니다(시도 횟수도 안 씀)
+                            res["backlog"] = "사용량 예산: %s" % str(e)[:120]
+                            stage_err(con, "추출", kind, str(e)[:200])
+                            break
+                        fail += 1
+                        with tx(con):
+                            con.execute("UPDATE segments SET status='실패', reason=?, updated_at=? WHERE id=?",
+                                        ("%s: %s" % (kind, str(e)[:300]), now_iso(), seg["id"]))
+                            # 실패한 추출 호출도 사용량 기록에 남긴다 — 호출이 사용량을 썼을 수 있다
+                            log_call(con, ("retro" if seg["_retro"] else "live") + "-실패", getattr(e, "rate", None), seg["id"])
+                        stage_err(con, "추출", kind, "구간 %d: %s" % (seg["id"], str(e)[:200]))
+                res.update({"extracted": ok, "extract_failed": fail})
+                if held:
+                    res["held_order"] = held  # 같은 세션 앞 구간이 남아 보류한 구간 수
+                if retro_skipped:
+                    res["retro_waiting"] = retro_skipped
+                if ok and not fail:
+                    stage_ok(con, "추출", "구간 %d" % ok)
+        except Exception as e:
+            extract_error = e
         # 재시도를 다 쓴 구간은 '차단'으로 표시하고 경고 — 같은 세션 뒤 구간이 순서 보류로 조용히 멈추지 않게
         try:
             if llm_extract:
@@ -426,20 +444,23 @@ def _run(c, no_sync, extract, send):
                 stage_err(con, "추출", "재시도 소진", bl)
         except Exception as e:
             stage_err(con, "추출", "차단 표시", e)
+        if extract_error is not None:
+            stage_err(con, "추출", "작업자", extract_error)
         # 훅 후보 묶기 + 후보→행
         try:
             from .rows import merge_captures, plan_rows
+            from .send import allow_ids
             res["captures"] = merge_captures(con, c)
-            res["rows"] = plan_rows(con, c, ids)
+            res["rows"] = plan_rows(con, c, allow_ids(con, c) if ids is None else ids)
             stage_ok(con, "행", str(res["rows"]))
         except Exception as e:
             stage_err(con, "행", "작업자", e)
-        if not no_sync:
+        if not no_sync and time.time() < stop_at:
             _sync_vectors(con, c, res)  # 행 갱신 commit 뒤; 실패해도 전송 단계와 분리
         # 전송
         if send:
-            from .send import mark_stale_sent, resolve_uncertain, retry_failed, send_creates
             try:
+                from .send import mark_stale_sent, resolve_uncertain, retry_failed
                 mark_stale_sent(con, c)
                 retry_failed(con, c)
                 res["uncertain"] = resolve_uncertain(con, c, cost_box)
@@ -447,6 +468,7 @@ def _run(c, no_sync, extract, send):
             except Exception as e:
                 stage_err(con, "결과 미확인", "노션", e)
             try:
+                from .send import send_creates
                 s1, f1 = send_creates(con, c, cost_box, stop_at)
                 res["sent"], res["send_failed"] = s1, f1
                 if f1:
@@ -455,7 +477,8 @@ def _run(c, no_sync, extract, send):
                     stage_ok(con, "전송", "보냄 %d" % s1)
             except Exception as e:
                 stage_err(con, "전송", "노션", e)
-        if "github" in pending:
+        # 시간 상한은 단계 시작 전에 확인한다. 완료 표시는 실제로 끝난 단계에만 남긴다.
+        if "github" in pending and time.time() < stop_at:
             try:
                 from .github import sync_github
                 res["github"] = sync_github(con, c)
@@ -466,7 +489,7 @@ def _run(c, no_sync, extract, send):
                     _night_complete(con, pending, "github", night)
             except Exception as e:
                 stage_err(con, "GitHub", "GitHub", e)
-        if send and "publish" in pending:
+        if send and "publish" in pending and time.time() < stop_at:
             try:
                 from .send import publish_verified, send_creates
                 res["publish"] = publish_verified(con, c)
@@ -479,7 +502,7 @@ def _run(c, no_sync, extract, send):
                     _night_complete(con, pending, "publish", night)
             except Exception as e:
                 stage_err(con, "지식 발행", "노션", e)
-        if "backup" in pending:
+        if "backup" in pending and time.time() < stop_at:
             try:
                 from . import backup
                 d, man = backup.make(con, c, day=night)
@@ -489,13 +512,21 @@ def _run(c, no_sync, extract, send):
                 _night_complete(con, pending, "backup", night)
             except Exception as e:
                 stage_err(con, "백업", "백업", e)
-        if "vectors" in pending and _sync_vectors(con, c, res):
-            _night_complete(con, pending, "vectors", night)
-        if night and not (pending - {"conv"}) and meta_get(con, "last_sync_night") != night:
-            with tx(con):
-                meta_set(con, "last_sync", now_iso())
-                meta_set(con, "last_sync_night", night)
-        if "conv" in pending:  # 대화 색인·임베딩 실패는 같은 밤에 다시 시도한다.
+        if "vectors" in pending and time.time() < stop_at:
+            try:
+                if _sync_vectors(con, c, res):
+                    _night_complete(con, pending, "vectors", night)
+            except Exception as e:
+                stage_err(con, "기록 벡터", "야간 완료 표시", e)
+        if night and not night_schedule_failed and not (pending - {"conv"}):
+            try:
+                if meta_get(con, "last_sync_night") != night:
+                    with tx(con):
+                        meta_set(con, "last_sync", now_iso())
+                        meta_set(con, "last_sync_night", night)
+            except Exception as e:
+                stage_err(con, "야간 동기화", "완료 표시", e)
+        if "conv" in pending and time.time() < stop_at:  # 실패는 같은 밤에 다시 시도한다.
             try:
                 from .. import conv
                 m = conv.build(days=c.get("conv_days"))

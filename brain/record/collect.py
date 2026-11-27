@@ -103,6 +103,8 @@ class ParseError(Exception):
 def parse_line(o):
     """jsonl 객체 하나 → dict(uuid, role, text, ts, session_id, extra) 또는 None(수집 대상 아님).
     user/assistant 인데 형식을 모르면 ParseError."""
+    if not isinstance(o, dict):
+        raise ParseError("JSON 객체 아님")
     typ = o.get("type")
     if typ not in ("user", "assistant") or o.get("isSidechain"):
         return None
@@ -271,10 +273,12 @@ def segment(con, c, settle_sec=600, min_chars=1500):
     """세그먼트 안 된 메시지를 파일·세션별로 구간에 넣는다. 활동 중인 짧은 꼬리는 잠시 기다린다."""
     size, overlap = c["segment_chars"], c["overlap_chars"]
     made = 0
-    files = [r["file"] for r in con.execute("SELECT DISTINCT file FROM messages WHERE seg_id IS NULL")]
-    for path in files:
+    groups = con.execute("""SELECT file, session_id FROM messages WHERE seg_id IS NULL
+        GROUP BY file, session_id ORDER BY file, MIN(line)""").fetchall()
+    for path, sid in groups:
         msgs = [dict(r) for r in con.execute(
-            "SELECT uuid,session_id,ts,role,text,line FROM messages WHERE file=? AND seg_id IS NULL ORDER BY line", (path,))]
+            "SELECT uuid,ts,role,text FROM messages WHERE file=? AND session_id IS ? AND seg_id IS NULL ORDER BY line",
+            (path, sid))]
         if not msgs:
             continue
         total = sum(len(m["text"]) for m in msgs)
@@ -286,7 +290,8 @@ def segment(con, c, settle_sec=600, min_chars=1500):
             continue
         # 앞 구간 꼬리(맥락 전용)
         prev = [dict(r) for r in con.execute(
-            "SELECT uuid,role,ts,text FROM messages WHERE file=? AND seg_id IS NOT NULL ORDER BY line DESC LIMIT 6", (path,))]
+            "SELECT uuid,role,ts,text FROM messages WHERE file=? AND session_id IS ? AND seg_id IS NOT NULL ORDER BY line DESC LIMIT 6",
+            (path, sid))]
         ctx, n = [], 0
         for p in prev:
             if n >= overlap:
@@ -307,7 +312,6 @@ def segment(con, c, settle_sec=600, min_chars=1500):
         if cur:
             segs.append(cur)
         with tx(con):
-            sid = msgs[0]["session_id"]
             for units in segs:
                 # 조각난 긴 메시지의 앞 조각 꼬리를 맥락으로
                 u0 = units[0]
