@@ -10,8 +10,12 @@
 """
 import json
 import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
 
-from . import now_iso
+from . import backup, now_iso
 from .db import changelog, tx
 from .local import PREFIX, REL_KEYS
 from .notion import fetch_many, page_id_of, read_view, unescape
@@ -107,13 +111,36 @@ def need_body(props):
     return (props.get("출처") or "") != "옮기기"
 
 
-def apply(con, keep, idmap, bodies=None):
-    """로컬 원본 표에 넣는다(다시 돌리면 같은 표시 ID 행을 덮어씀 — 가져오기는 전환 전 한 번)."""
+class ImportRefused(Exception):
+    pass
+
+
+def check_overwrite(con, overwrite):
+    existing = con.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
+    if existing and not overwrite:
+        raise ImportRefused("로컬 원본에 행이 있습니다. 백업 후 덮어쓰려면 --overwrite 를 명시하세요.")
+    return existing
+
+
+def apply(con, keep, idmap, bodies=None, *, overwrite_config=None):
+    """로컬 원본이 비어 있거나, 명시적으로 덮어쓰기를 요청해 백업을 마친 뒤에만 넣는다."""
     from .local import _cols
     st = {"rows": 0, "dangling": [], "dup_keys": 0}
     bodies = bodies or {}
     used = set()
     with tx(con):
+        if check_overwrite(con, overwrite_config is not None):
+            # 쓰기 트랜잭션이 원본을 고정하는 동안 별도 연결로 백업한다.
+            db_path = con.execute("PRAGMA database_list").fetchone()[2]
+            if not db_path:
+                raise ImportRefused("파일에 저장된 로컬 원본만 백업할 수 있습니다.")
+            try:
+                with closing(sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)) as source:
+                    source.row_factory = con.row_factory
+                    name = "import-%s-%s" % (now_iso()[:10], uuid4().hex)
+                    st["backup"], _ = backup.make(source, overwrite_config, day=name)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                raise ImportRefused("로컬 원본 백업 실패: %s" % exc) from exc
         for db, rows in keep.items():
             ldb = TARGET[db]
             for r in rows:

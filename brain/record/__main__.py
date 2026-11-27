@@ -270,13 +270,18 @@ def _recall_text(r, p):
 
 
 def cmd_recall(a, c):
-    """로컬 원본 표에서 축(+전역)의 결정(유효·일부 대체·미확정)과 열린 할 일(+ --note 면 지식)을 작업어로 찾는다.
+    """로컬 원본 표에서 축(+전역)의 결정·할 일과 요청한 지식을 작업어로 찾는다.
     점수 0(작업어와 겹침 없음)은 '일치 없음'으로 따로 센다 — 일치 0 이면 '그 낱말로는 없음'이지 '결정 없음'이 아니다.
     축 '미정' 행은 보조 결과로 따로. 노션을 읽지 않는다(원본이 로컬)."""
     from ..search import bm25_rank
     from ..text import tokenize
     from .hooks import copy_time
     from .rows import ACTIVE_STATUS, CLOSED_STATUS as closed, RETRACT_MARK, shown_body
+    from .status import skip_locked
+    want = {"결정": "decision", "할일": "todo", "할 일": "todo", "지식": "note"}.get(a.kind)
+    if a.kind and want is None:
+        print("거부: --kind %r. 결정, 할일, 지식 중 하나를 사용하세요." % a.kind, file=sys.stderr)
+        return 2
     con = connect(c["db"])
     from .history import is_current, origin, previous, relations, walk
     _, history_edges = relations(con)
@@ -284,11 +289,10 @@ def cmd_recall(a, c):
     # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
     sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
     kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
-    if a.note:
+    if a.note or want == "note":
         kinds.append(("지식", "note", sts_of["note"]))
-    if a.kind:
-        want = {"결정": "결정", "할일": "할 일", "할 일": "할 일", "지식": "지식"}.get(a.kind, a.kind)
-        kinds = [k for k in kinds if k[0] == want] or kinds
+    if want:
+        kinds = [k for k in kinds if k[1] == want]
     words = " ".join(a.words)
     axes = ("미정",) if a.axis == "미정" else (a.axis, "전역")
     out, counts = [], []
@@ -354,9 +358,6 @@ def cmd_recall(a, c):
                                              % ",".join("?" * len(axes)), tuple(axes)) if r["page_id"] in retro]
         hit, _ = ranked(rows) if words else ([], [])
         aux_retro = [line("결정", s, r) for s, r in hit[:10]]
-    with tx(con):
-        con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
-                    (now_iso(), a.axis, 1, total_hit, 1, "recall(로컬) " + words))
     print("[recall %s %s] %s · %s · %s" % (a.axis, words, now_iso()[:16], " · ".join(counts), copy_time(con)))
     for ln in out:
         print(ln)
@@ -380,6 +381,10 @@ def cmd_recall(a, c):
         print("(일치 없음 — '%s' 와 겹치는 행이 없다. 결정이 없다는 뜻은 아니다: 낱말을 바꾸거나 --all 로 전부 본다)" % words)
     elif not words and not total_hit:
         print("(이 축 행 없음 — 로컬 원본 기준)")
+    sys.stdout.flush()
+    with skip_locked(con), tx(con):
+        con.execute("INSERT INTO lookups(ts,axis,ok,count,complete,note) VALUES(?,?,?,?,?,?)",
+                    (now_iso(), a.axis, 1, total_hit, 1, "recall(로컬) " + words))
     return 0
 
 
@@ -829,11 +834,20 @@ def cmd_import(a, c):
     from . import importer
     con = connect(c["db"])
     cb = []
-    data = importer.read_all(c, cb, page_size=a.page_size)
-    keep, skipped, idmap = importer.plan(data)
-    bodies, fail, want = ({}, [], 0) if a.no_bodies else importer.fetch_bodies(c, keep, cb)
-    st = importer.apply(con, keep, idmap, bodies)
-    rep = importer.verify(con, data, keep, idmap)
+    try:
+        importer.check_overwrite(con, a.overwrite)
+        data = importer.read_all(c, cb, page_size=a.page_size)
+        keep, skipped, idmap = importer.plan(data)
+        bodies, fail, want = ({}, [], 0) if a.no_bodies else importer.fetch_bodies(c, keep, cb)
+        st = importer.apply(con, keep, idmap, bodies, overwrite_config=c if a.overwrite else None)
+        rep = importer.verify(con, data, keep, idmap)
+    except importer.ImportRefused as exc:
+        print("거부: %s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        con.close()
+    if "backup" in st:
+        rep["backup"] = st["backup"]
     rep.update({"skipped": skipped, "bodies_wanted": want, "bodies_got": len(bodies), "bodies_failed": fail,
                 "dangling": st["dangling"][:50], "dangling_n": len(st["dangling"]), "dup_keys": st["dup_keys"],
                 "model_calls": len(cb), "cost": round(sum(cb), 3)})
@@ -1032,6 +1046,7 @@ def main(argv=None):
     im = sp.add_parser("import-notion", help="노션 결정·할 일·지식(조사·운영법) → 로컬 원본(한 번)")
     im.add_argument("--page-size", type=int, default=100)
     im.add_argument("--no-bodies", action="store_true")
+    im.add_argument("--overwrite", action="store_true", help="로컬 원본이 있으면 먼저 백업한 뒤 덮어쓰기")
     rv = sp.add_parser("review")
     rv.add_argument("--no-model", action="store_true", help="기계 부분만(모델 판정 안 함)")
     i = sp.add_parser("init")

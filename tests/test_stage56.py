@@ -239,8 +239,9 @@ class TPolicy(Base):
             page["props"] = {"검토": "확인 필요"}
             self.assertEqual(policy.run(self.con, self.c, ids, [])["review"], "대기(덮지 않음)")
             self.assertEqual(len(calls), n0)  # 덮지 않았다
-            # 오너가 검토를 내림 → 다음 게시에서 원본으로 덮음(본문 교체부터)
+            # 오너가 검토를 내림 → 재확인 간격이 지난 뒤 원본으로 덮음(본문 교체부터)
             page["props"] = {"검토": "없음"}
+            meta_set(self.con, "policy_review_sent", "2000-01-01T00:00:00.000Z")
             r = policy.run(self.con, self.c, ids, [])
             self.assertIn("published", r)
             self.assertEqual(calls[n0][1], "replace_content")

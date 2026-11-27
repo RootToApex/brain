@@ -169,7 +169,8 @@ def scrub(props, content, location, source_text=None):
             if isinstance(v, str) and k not in TEXT_PROPS_SKIP and find_secrets(v):
                 props[k] = "[시크릿 의심 — 이 칸 원문 생략(%s). 원문 위치: %s]" % (", ".join(find_secrets(v)), location)
         content = "원문 생략(시크릿 의심: %s). 원문은 로컬에만 있다.\n\n원문 위치: %s" % (", ".join(sec), location)
-    if any(WORD_RX.search(t) for t in [v for v in props.values() if isinstance(v, str)] + [content or ""]):
+    if WORD_RX.search(content or "") or any(
+            WORD_RX.search(v) for k, v in props.items() if k not in TEXT_PROPS_SKIP and isinstance(v, str)):
         flags["word"] = True
         for k, v in list(props.items()):
             if isinstance(v, str) and k not in TEXT_PROPS_SKIP and WORD_RX.search(v):
@@ -198,6 +199,7 @@ def check_payload(db, props, content, location, op="create", source_text=None):
     rest = [n for v in list(props.values()) + [content or ""] if isinstance(v, str) for n in find_secrets(v)]
     if rest:
         miss.append("시크릿 잔존:" + ",".join(sorted(set(rest))))
-    if any(WORD_RX.search(v) for v in list(props.values()) + [content or ""] if isinstance(v, str)):
+    if WORD_RX.search(content or "") or any(
+            WORD_RX.search(v) for k, v in props.items() if k not in TEXT_PROPS_SKIP and isinstance(v, str)):
         miss.append("단어 잔존")
     return (not miss), props, content, flags, miss

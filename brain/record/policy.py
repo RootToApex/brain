@@ -13,13 +13,15 @@ import hashlib
 import json
 import os
 import re
+import time
 
-from . import log, now_iso, today
+from . import log, now_iso, parse_ts, today
 from .check import check_payload
 from .db import changelog, meta_get, meta_set, tx
 from .notion import T_CREATE, T_UPDATE, NotionError, create_pages, relay, update_page
 
 KEY = "policy:ACME"
+REVIEW_RECHECK_SEC = 24 * 60 * 60
 DEFAULT = {"path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet",
            "title": "ACME POLICY.md 사본 (읽기 전용 · AI 관리)", "own_write_slack_sec": 180}
 BLOG_DEFAULT = {"enabled": True, "globs": ["~/docs/blog/초안/*.md", "~/docs/blog/완성/*.md"],
@@ -70,15 +72,26 @@ def source(c, spec=None):
     return text, hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
+def review_due(con, key):
+    sent = meta_get(con, key + "_review_sent")
+    if not sent:
+        return True
+    last = parse_ts(meta_get(con, key + "_review_checked") or sent)
+    return last is None or time.time() - last.timestamp() >= REVIEW_RECHECK_SEC
+
+
 def pending(con, c):
-    """원본이 바뀌었거나 게시가 중간에 끊긴 사본."""
+    """원본 변경·게시 재개 대상 중 검사 거부나 검토 대기로 보류되지 않은 사본."""
     out = []
     for sp in specs(c):
         try:
             sha = source(c, sp)[1]
         except OSError:
             continue
-        if meta_get(con, sp["key"] + "_src_hash") != sha or meta_get(con, sp["key"] + "_progress"):
+        key = sp["key"]
+        if meta_get(con, key + "_rejected_hash") == sha:
+            continue
+        if meta_get(con, key + "_progress") or (meta_get(con, key + "_src_hash") != sha and review_due(con, key)):
             out.append(sp)
     return out
 
@@ -152,7 +165,6 @@ def update_content(c, page_id, command, cost_box=None, **kw):
 def owner_edited(con, c, pid, cost_box, key="policy"):
     """덮기 직전 확인: 페이지 '마지막 편집'이 작업자 마지막 쓰기보다 늦으면 누군가(오너) 고친 것. → (편집 시각 or None, 현재 속성)."""
     from .notion import fetch_page
-    from . import parse_ts
     cur = fetch_page(c, pid, cost_box)
     last = meta_get(con, key + "_last_write")
     a, b = parse_ts(cur.get("edited")), parse_ts(last)
@@ -160,6 +172,21 @@ def owner_edited(con, c, pid, cost_box, key="policy"):
     if a and b and a.timestamp() > b.timestamp() + slack:
         return cur.get("edited"), cur.get("props") or {}
     return None, cur.get("props") or {}
+
+
+def find_created(c, record_key, cost_box):
+    """결과 미확인: 기록 키를 간격을 두고 두 번 확인한다."""
+    from .notion import page_id_of, rows_by_keys
+    for attempt in range(2):
+        if attempt:
+            time.sleep(c["uncertain_wait_sec"])
+        for row in rows_by_keys(c, "knowledge", [record_key], cost_box):
+            if row.get("기록 키") == record_key:
+                pid = page_id_of(row.get("url"))
+                if not pid:
+                    raise NotionError("결과 미확인", "기록 키가 일치하지만 페이지 ID 를 확인할 수 없음")
+                return pid
+    return None
 
 
 def run(con, c, ids, cost_box, force=False, spec=None):
@@ -175,16 +202,22 @@ def run(con, c, ids, cost_box, force=False, spec=None):
         return {"error": "원본 못 읽음: %s" % e}
     pid = meta_get(con, K + "_page_id")
     prog = json.loads(meta_get(con, K + "_progress") or "{}")
+    if not force and meta_get(con, K + "_rejected_hash") == sha:
+        return {"rejected": sha[:12]}
     if not force and meta_get(con, K + "_src_hash") == sha and not prog:
         return {"same": sha[:12]}
     if pid and not prog:  # 처음부터 다시 게시하는 경우만(중간에 끊긴 게시를 잇는 중이면 우리 쓰기가 마지막 편집이다)
         sent = meta_get(con, K + "_review_sent")
+        if sent:
+            if not force and not review_due(con, K):
+                return {"owner_edit": meta_get(con, K + "_owner_edit"), "review": "대기(덮지 않음)"}
+            meta_set(con, K + "_review_checked", now_iso())
         edited, cur = owner_edited(con, c, pid, cost_box, K)
         if sent:
             if cur.get("검토") == "확인 필요":
                 return {"owner_edit": meta_get(con, K + "_owner_edit"), "review": "대기(덮지 않음)"}
             with tx(con):  # 오너가 검토를 내렸다 → 원본으로 다시 게시
-                for k in (K + "_owner_edit", K + "_review_sent"):
+                for k in (K + "_owner_edit", K + "_review_sent", K + "_review_checked"):
                     con.execute("DELETE FROM meta WHERE k=?", (k,))
                 changelog(con, p["kind"] + " 사본 검토 해제", pid, {"검토": cur.get("검토")})
         elif edited:
@@ -201,6 +234,7 @@ def run(con, c, ids, cost_box, force=False, spec=None):
     ok, props, chunks, flags, miss = build(c, text, sha, spec)
     if not ok:
         with tx(con):
+            meta_set(con, K + "_rejected_hash", sha)
             changelog(con, p["kind"] + " 사본 검사 거부", pid, {"missing": miss})
         return {"error": "쓰기 직전 검사 거부: %s" % ", ".join(miss)}
     ds = c["notion"]["knowledge_ds"]
@@ -209,15 +243,29 @@ def run(con, c, ids, cost_box, force=False, spec=None):
         return {"error": "대상 거부(허용 목록 밖)"}
     with tx(con):
         meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": 0, "n": len(chunks)}))
+    existing, recovered = bool(pid), False
     if not pid:
-        out = create_pages(c, ds, [{"properties": props, "content": chunks[0]}], cost_box)
-        pid = out[0]["id"]
+        if prog:  # 이전에 생성 요청을 보냈을 수 있다. 조회가 실패하면 진행 표시를 남긴다.
+            pid = find_created(c, p["record_key"], cost_box)
+            recovered = bool(pid)
+        if not pid:
+            try:
+                out = create_pages(c, ds, [{"properties": props, "content": chunks[0]}], cost_box)
+                pid = out[0]["id"] if out else None
+                if not pid:
+                    raise NotionError("결과 없음", "사본 페이지 ID 를 확인할 수 없음", uncertain=True)
+            except NotionError as e:
+                if not e.uncertain:
+                    with tx(con):
+                        con.execute("DELETE FROM meta WHERE k=?", (K + "_progress",))
+                raise
         with tx(con):
             meta_set(con, K + "_page_id", pid)
             copy_upsert(con, "knowledge", pid, props, {k: v for k, v in props.items() if k in ("기록 키", "출처", "원문 생략", "원문 생략 사유")})
             add_allowed(con, c, pid, p["title"])
-            changelog(con, p["kind"] + " 사본 생성", pid, {"sha": sha[:12]})
-    else:
+            action = " 사본 생성 확인" if recovered else " 사본 생성"
+            changelog(con, p["kind"] + action, pid, {"sha": sha[:12]})
+    if existing or recovered:
         update_content(c, pid, "replace_content", cost_box, new_str=chunks[0])
     with tx(con):
         meta_set(con, K + "_last_write", now_iso())
@@ -235,7 +283,7 @@ def run(con, c, ids, cost_box, force=False, spec=None):
         copy_upsert(con, "knowledge", pid, up, {k: v for k, v in up.items() if k in AI_PROPS})
         meta_set(con, K + "_last_write", now_iso())
         meta_set(con, K + "_src_hash", sha)
-        con.execute("DELETE FROM meta WHERE k=?", (K + "_progress",))
+        con.execute("DELETE FROM meta WHERE k IN (?,?)", (K + "_progress", K + "_rejected_hash"))
         con.execute("INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at) VALUES(?,?,?,?,?,?)",
                     (pid, "knowledge", "\n\n".join(chunks), p["kind"] + " 사본 게시", now_iso(), now_iso()))
         changelog(con, p["kind"] + " 사본 게시", pid, {"sha": sha[:12], "조각": len(chunks), "단어": flags.get("word"),

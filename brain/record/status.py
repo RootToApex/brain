@@ -3,7 +3,9 @@ import datetime
 import json
 import os
 import re
+import sqlite3
 import time
+from contextlib import contextmanager
 
 from . import parse_ts, today
 from .db import counter
@@ -65,9 +67,27 @@ def failure_lines(con, days=7, c=None):
     return ([hf] if hf else []) + (["⚠ 실패 기록: " + " | ".join(parts)] if parts else [])
 
 
+@contextmanager
+def skip_locked(con):
+    """읽기 명령의 부수 쓰기는 잠금 대기 없이 시도한다."""
+    timeout = con.execute("PRAGMA busy_timeout").fetchone()[0]
+    con.execute("PRAGMA busy_timeout=0")
+    try:
+        yield
+    except sqlite3.OperationalError as exc:
+        if not str(exc).startswith(("database is locked", "database table is locked", "database schema is locked")):
+            raise
+    finally:
+        con.execute("PRAGMA busy_timeout=%d" % timeout)
+
+
 def summary_lines(con, c, short=False):
     from .rows import waiting_lines
-    L = failure_lines(con, c=c) + waiting_lines(con)
+    L = failure_lines(con, c=c)
+    waiting = ["⚠ DB 잠금으로 기다림 날짜 전환을 건너뜀"]
+    with skip_locked(con):
+        waiting = waiting_lines(con)
+    L += waiting
     captures = con.execute("SELECT COUNT(*) FROM captures WHERE status='포착만'").fetchone()[0]
     if captures:
         L.append("포착만 %d건 — 후보 없이 제안·답 원문 보존" % captures)
