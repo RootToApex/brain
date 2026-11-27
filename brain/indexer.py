@@ -18,6 +18,9 @@ from .claude_app import DOC_NAME, export_doc_names
 from .text import (LEGACY_TERMS_FILE, TERMS_FILE, TERMS_VERSION, chunk_lines, chunk_terms, headings,
                    pack_term_numbers, parse_frontmatter, split_to_budget)
 
+# 문서 세대별 낮 변환 완료 표시. 새 문서 세대로 복사하지 않는다.
+DAYTIME_DOCS_COMPLETE = 'daytime_docs_complete'
+
 
 def _mem_axis(dirname):
     s = dirname
@@ -154,18 +157,18 @@ def _write_terms(path, chunks, digest):
             os.unlink(tmp)
 
 
-def build(cfg=None, embed=False, log=None, *, daytime=False):
+def build(cfg=None, embed=False, log=None, *, daytime=False, record_db=None):
     """잠겨 있으면(다른 index 가 실행 중) {"skipped": "locked"} 를 즉시 반환."""
     with index_lock() as got:
         if not got:
             return {"skipped": "locked"}
-        result = _build(cfg, embed, log)
+        result = _build(cfg, embed, log, record_db=record_db)
         if daytime and result.get('embed', {}).get('pending'):
             result['embed'].update(skipped='밀린 문서 조각 %d개 · 야간 처리 대기' % result['embed']['pending'])
         return result
 
 
-def _build(cfg=None, embed=False, log=None):
+def _build(cfg=None, embed=False, log=None, *, record_db=None):
     cfg = cfg or load_config()
     t0 = time.time()
     records, chunks = [], []
@@ -215,7 +218,7 @@ def _build(cfg=None, embed=False, log=None):
                 chunks.extend(parts)
             else:
                 chunks.append(c)
-    recs = record_chunks(cfg)
+    recs = record_chunks(cfg, db=record_db)
     chunks.extend(recs)
     _restrict_document_files(DATA)
     if cfg.get('splitter_version', 1) == 2:
@@ -283,9 +286,9 @@ def publish_documents(pointer):
                 shutil.rmtree(path)
 
 
-def embed_documents(cfg, log=None, all_pending=False, *, deadline=None):
+def embed_documents(cfg, log=None, all_pending=False, *, deadline=None, daytime=False):
     from .search import load_chunks
-    # CLI는 이미 색인 잠금을 잡고, 야간 단계는 여기서 잡는다.
+    # CLI는 이미 색인 잠금을 잡고, 작업자 단계는 여기서 잡는다.
     with (nullcontext(True) if deadline is None else index_lock()) as got:
         if not got:
             return dict(new=0, skipped='locked')
@@ -297,7 +300,10 @@ def embed_documents(cfg, log=None, all_pending=False, *, deadline=None):
         if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
             raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
         # 문서는 그대로 두고 벡터 매니페스트만 원자적으로 공개한다.
-        return _embed_document_vectors(chunks, cfg, directory, log, all_pending, deadline=deadline)
+        result = _embed_document_vectors(chunks, cfg, directory, log, all_pending, deadline=deadline)
+        if daytime and result.get('pending') == 0 and not result.get('error'):
+            atomic_write(os.path.join(directory, DAYTIME_DOCS_COMPLETE), '')
+        return result
 
 
 def _embed_document_vectors(chunks, cfg, directory, log, all_pending=False, *, deadline=None, background=False):
@@ -374,14 +380,14 @@ RECORD_SKIP = {"기록 키", "원문 생략", "date:검토 올린 날:is_datetim
                "date:GitHub 조회 시각:is_datetime", "표시 ID", "마지막 편집"}
 
 
-def record_chunks(cfg, strict=False):
+def record_chunks(cfg, strict=False, *, db=None):
     """기록 체계 로컬 원본 표(결정·할 일·지식 조사·운영법·초안)를 검색 조각으로. 표가 없으면 빈 목록(색인은 안 깨짐).
     strict=True 는 운영 검색용: DB 누락·읽기·props 파싱 실패를 예외로 전달한다.
     path = rec:<db>/<표시 ID> · heading = 'DEC-12 제목' · indexed_at = 그 행이 마지막으로 바뀐 시각."""
     try:
         import sqlite3
         from .record import cfg as rcfg
-        dbp = rcfg()["db"]
+        dbp = rcfg()["db"] if db is None else db
         if not os.path.exists(dbp):
             if strict:
                 raise FileNotFoundError("최신 기록 DB 없음")

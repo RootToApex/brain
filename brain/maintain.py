@@ -864,6 +864,11 @@ def ensure_index(cfg):
 def index_refresh_warning():
     """최근 문서 갱신의 미해결 실패·건너뜀: 다음 성공까지 시작 주입·상태 점검에 표시."""
     rec = _load(os.path.join(DATA, "maintain", "index_refresh.json"))
+    if (rec.get("index") == "success" and rec.get("embed") == "skipped"
+            and "야간 처리 대기" in (rec.get("detail") or "")):
+        from .indexer import DAYTIME_DOCS_COMPLETE, document_generation
+        if os.path.isfile(os.path.join(document_generation(DATA), DAYTIME_DOCS_COMPLETE)):
+            return None
     if rec.get("index") in ("failed", "skipped") or rec.get("embed") in ("failed", "skipped"):
         return "⚠ 문서 갱신 %s: 색인 %s · 임베딩 %s · %s" % (
             rec.get("checked", ""), rec["index"], rec["embed"], rec.get("detail") or "임베딩 결과 없음")

@@ -1042,11 +1042,12 @@ def _worker_exit_code(c, result, started):
     # 일부 단계는 반환값 대신 worker_state에 오류를 기록한다.
     import sqlite3
     from pathlib import Path
+    from .worker import DAYTIME_DOCS_STAGE
     db_uri = Path(c["db"]).expanduser().absolute().as_uri() + "?mode=ro"
     with closing(sqlite3.connect(db_uri, uri=True)) as con:
-        error = con.execute("""SELECT 1 FROM worker_state WHERE stage<>'훅' AND err_kind IS NOT NULL
+        error = con.execute("""SELECT 1 FROM worker_state WHERE stage NOT IN ('훅', ?) AND err_kind IS NOT NULL
                              AND last_err BETWEEN ? AND (SELECT v FROM meta WHERE k='last_run') LIMIT 1""",
-                            (started,)).fetchone()
+                            (DAYTIME_DOCS_STAGE, started)).fetchone()
     return 1 if error else 0
 
 

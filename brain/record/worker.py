@@ -9,7 +9,7 @@ import json
 import os
 import time
 
-from . import cfg, log, now_iso, parse_ts, today
+from . import DEFAULTS, cfg, log, now_iso, parse_ts, today
 from .claude import ClaudeError
 from .db import bump, connect, counter, meta_get, meta_set, stage_err, stage_ok, tx
 
@@ -32,6 +32,7 @@ def acquire(c):
 
 
 NIGHT_HOURS = [1, 6]  # 야간 일(대화 색인·임베딩·백업·GitHub·지식 발행)을 하는 시간대(로컬 시). c["night_hours"] 로 바꾼다
+DAYTIME_DOCS_STAGE = "낮 문서 색인"
 
 
 def _night_date(c, now):
@@ -235,6 +236,32 @@ def _sync_vectors(con, c, res):
         stage_err(con, "기록 벡터", "변환", type(e).__name__)
         res["record_vectors_error"] = type(e).__name__
         return False
+
+
+def _sync_daytime_docs(con, c, res, stop_at):
+    work = res["daytime_docs"] = {}
+    step = "index"
+    try:
+        from .. import load_config
+        from ..indexer import build, embed_documents
+
+        conf = dict(load_config(), record=c)
+        work["index"] = build(conf, daytime=True, record_db=c["db"])
+        if work["index"].get("skipped") == "locked":
+            return
+        step = "embed"
+        now = time.monotonic()
+        remaining = min(c.get("daytime_docs_max_sec", DEFAULTS["daytime_docs_max_sec"]), stop_at - time.time())
+        work["embed"] = (embed_documents(conf, all_pending=True, deadline=now + remaining, daytime=True)
+                         if remaining > 0 else {"skipped": "budget"})
+        if work["embed"].get("skipped") == "locked":
+            return
+    except Exception as e:
+        work[step] = {"error": ("%s: %s" % (type(e).__name__, e))[:200]}
+    if work[step].get("error"):
+        stage_err(con, DAYTIME_DOCS_STAGE, step, str(work))
+    else:
+        stage_ok(con, DAYTIME_DOCS_STAGE, str(work))
 
 
 def run(c=None, no_sync=False, extract=True, send=True):
@@ -587,6 +614,8 @@ def _run(c, no_sync, extract, send):
                     stage_ok(con, "POLICY 사본", str(res["copies"])[:200])
             except Exception as e:
                 stage_err(con, "POLICY 사본", "노션", e)
+        if not no_sync and not night and c.get("daytime_docs", DEFAULTS["daytime_docs"]) and time.time() < stop_at:
+            _sync_daytime_docs(con, c, res, stop_at)
         res["cost"] = round(sum(cost_box), 4)
         res["model_calls"] = len(cost_box) + res.get("extract_failed", 0)
         res["sec"] = round(time.time() - t0, 1)

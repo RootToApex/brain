@@ -26,6 +26,8 @@ DEFAULTS = {
     "max_attempts": 5,
     "retry_sec": 600,
     "run_max_sec": 1500,                               # 한 번 실행 최대 시간
+    "daytime_docs": True,                              # 야간 창 밖에서 문서 색인·밀린 변환 실행
+    "daytime_docs_max_sec": 90,                         # 낮 문서 변환의 회차당 시간 상한
     "extract_model": "sonnet",                         # 놓침 가장 적은 것 = 전체 구간 + sonnet
     "slim_model": "haiku",                             # extract_mode=slim 일 때(사용량을 줄여야 할 때의 선택지)
     "extract_mode": "full",                            # full = 구간 전체(재현율 기준) / slim = 오너 발화 중심 + 트러블슈팅 따로(놓침이 더 많음)

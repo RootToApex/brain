@@ -34,6 +34,7 @@ def mk_cfg(tmp):
     c["report"] = {"enabled": False, "files": []}
     c["conv_embed"] = False
     c["vectors"] = False  # rec 즉시 벡터 훅도 실제 모델을 호출하지 않게(전용 시험은 별도)
+    c["daytime_docs"] = False  # 기본 작업자 시험에서 실제 문서 설정과 임베딩 서버를 사용하지 않게
     c["backup"] = {"dir": os.path.join(tmp, "backup"), "keep": {}}
     c["budget"] = {"enabled": False}  # 실제 사용량 파일에 시험 결과가 흔들리지 않게(예산 시험은 따로)
     with open(c["allowlist"], "w") as f:
