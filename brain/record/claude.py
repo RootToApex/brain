@@ -76,6 +76,7 @@ def limit_hit(final, stdout):
 
 
 RATE_FILE = os.path.expanduser("~/.local/state/brain/usage-last.json")
+RATE_WINDOWS = (("f", "five_hour"), ("w", "seven_day"))
 
 
 def valid_usage(value):
@@ -88,15 +89,26 @@ def rate_window(info, name):
     return window if isinstance(window, dict) else {}
 
 
+def rate_usage(info):
+    d = {"status": info.get("status")}
+    for prefix, name in RATE_WINDOWS:
+        window = rate_window(info, name)
+        util = window.get("utilization")
+        if not valid_usage(util):
+            util = None
+        d[prefix + "_util"] = util
+        d[prefix + "_pct"] = round(100 * util) if util is not None else None
+        d[prefix + "_rst"] = window.get("resetsAt") if util is not None else None
+        if "status" in window:
+            d[prefix + "_status"] = window["status"]
+    return d
+
+
 def save_rate(info):
     """stream-json 의 rate_limit_event(5시간·주간 사용률)를 남긴다 — 사용량 예산(worker)과 측정 스크립트가 읽는다."""
     try:
-        d = {"status": info.get("status"), "saved_at": int(__import__("time").time())}
-        for prefix, name in (("f", "five_hour"), ("w", "seven_day")):
-            window = rate_window(info, name)
-            util = window.get("utilization")
-            d[prefix + "_pct"] = round(100 * util) if valid_usage(util) else None
-            d[prefix + "_rst"] = window.get("resetsAt")
+        d = rate_usage(info)
+        d["saved_at"] = int(__import__("time").time())
         os.makedirs(os.path.dirname(RATE_FILE), exist_ok=True)
         tmp = RATE_FILE + ".tmp.%d" % os.getpid()
         with open(tmp, "w") as f:
@@ -117,7 +129,7 @@ def _stream(stdout):
             final = ev
         elif ev.get("type") == "rate_limit_event":
             rate = ev.get("rate_limit_info")
-    if rate:
+    if isinstance(rate, dict):
         save_rate(rate)
     return final, rate
 

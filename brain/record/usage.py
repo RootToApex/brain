@@ -13,12 +13,13 @@ import subprocess
 import sys
 import time
 
-from .claude import CWD, NO_HOOKS, _stream, child_env, rate_window, valid_usage
+from .claude import CWD, NO_HOOKS, _stream, child_env, rate_usage, valid_usage
 
 LAST = os.path.expanduser("~/.local/state/brain/usage-last.json")
 STATUSLINE = os.path.expanduser("~/.claude/statusline/usage-cache.json")
 DEFAULT = {"enabled": True, "five_hour_max": 60, "weekly_max": 85, "max_age_min": 30, "retro_hours": [1, 7],
            "probe_stale": True}
+WINDOW_LIMITS = (("f", "5시간", "five_hour_max"), ("w", "주간", "weekly_max"))
 
 
 def bcfg(c):
@@ -36,7 +37,16 @@ def _load(p):
 
 
 def _known_usage(d):
-    return isinstance(d, dict) and valid_usage(d.get("f_pct")) and valid_usage(d.get("w_pct"))
+    return isinstance(d, dict) and any(valid_usage(d.get(k)) for k in ("f_pct", "w_pct"))
+
+
+def _denied_status(d):
+    # 예전 캐시에는 상태 키가 없을 수 있다. 새 응답은 rate_usage 에서 상태 키를 항상 만든다.
+    if isinstance(d, dict):
+        for key, label in (("status", "응답"), ("f_status", "5시간 창"), ("w_status", "주간 창")):
+            if key in d and d[key] != "allowed":
+                return "%s 상태 %s" % (label, d[key] if d[key] is not None else "보고 없음")
+    return None
 
 
 def current(max_age_min=30, now=None):
@@ -45,12 +55,13 @@ def current(max_age_min=30, now=None):
     best = None
     for p, src in ((LAST, "작업자 호출"), (STATUSLINE, "상태줄")):
         d = _load(p)
-        if not _known_usage(d):
+        if not (_known_usage(d) or _denied_status(d)):
             continue
         age = (now - (d.get("saved_at") or 0)) / 60
         if age > max_age_min:
             continue
-        if any(d.get(k) and now >= d[k] for k in ("f_rst", "w_rst")):
+        if any(valid_usage(d.get(pct)) and d.get(reset) and now >= d[reset]
+               for pct, reset in (("f_pct", "f_rst"), ("w_pct", "w_rst"))):
             continue
         if best is None or d["saved_at"] > best["saved_at"]:
             best = dict(d, src=src, age_min=round(age, 1))
@@ -68,12 +79,12 @@ def probe(model="haiku", timeout=60):
     except Exception:
         return None
     _, rate = _stream(p.stdout)
-    f = rate_window(rate, "five_hour").get("utilization")
-    w = rate_window(rate, "seven_day").get("utilization")
-    if not (valid_usage(f) and valid_usage(w)):
+    if not isinstance(rate, dict) or not rate:
         return None
-    return {"f_pct": round(100 * f), "w_pct": round(100 * w), "f_util": f, "w_util": w,
-            "src": "직접 조회", "saved_at": int(time.time())}
+    u = rate_usage(rate)
+    if not (_known_usage(u) or _denied_status(u)):
+        return None
+    return dict(u, src="직접 조회", saved_at=int(time.time()))
 
 
 def fresh_usage(b, now=None, probe_fn=None):
@@ -81,20 +92,41 @@ def fresh_usage(b, now=None, probe_fn=None):
     probe 가 막혀 있으면(probe_stale=false) 낡은 값만 보고 None."""
     now = now or time.time()
     u = current(b["max_age_min"], now)
-    if _known_usage(u):
+    if _known_usage(u) or _denied_status(u):
         return u, ""
     if not b.get("probe_stale", True):
         return None, "최근 값 없음"
     p = (probe_fn or probe)()
-    if _known_usage(p):
+    if _known_usage(p) or _denied_status(p):
         p["age_min"] = 0
         return p, "직접 조회"
     return None, "직접 조회 실패"
 
 
+def _usage_decision(u, b):
+    reason = _denied_status(u)
+    if not reason and not _known_usage(u):
+        return False, "사용량 확인 실패(보고된 창 없음)"
+    windows = []
+    for prefix, label, limit_key in WINDOW_LIMITS:
+        pct = u.get(prefix + "_pct")
+        if not valid_usage(pct):
+            windows.append("%s 보고 없음" % label)
+            continue
+        util = u.get(prefix + "_util")
+        windows.append("%s %g%%" % (label, 100 * util if valid_usage(util) else pct))
+        limit = b[limit_key]
+        over = util >= limit / 100 if valid_usage(util) else pct >= limit
+        if not reason and over:
+            reason = "%s 상한 %s%% 도달" % (label, limit)
+    if reason:
+        windows.insert(0, reason)
+    return reason is None, " · ".join(windows)
+
+
 def gate(c, now=None, probe_fn=None):
     """이번 회차(또는 이번 호출)에 모델을 불러도 되나. → (허용, 사유). 값이 낡았으면 probe 로 갱신하고,
-    두 창의 사용량 중 하나라도 모르면 막는다. budget.probe_stale=false 는 probe 만 끈다."""
+    보고된 창이 없으면 막는다. budget.probe_stale=false 는 probe 만 끈다."""
     b = bcfg(c)
     if not b["enabled"]:
         return True, "예산 꺼짐"
@@ -106,27 +138,19 @@ def gate(c, now=None, probe_fn=None):
             return False, "소급은 밤(%02d~%02d시)에만" % (lo, hi)
     u, note = fresh_usage(b, now, probe_fn)
     if u is None:
-        return False, "사용량 확인 실패(%s) — 이번엔 쉼" % note
-    if u["f_pct"] >= b["five_hour_max"]:
-        return False, "5시간 창 %d%% ≥ %d%% (%s)" % (u["f_pct"], b["five_hour_max"], u["src"])
-    if u["w_pct"] >= b["weekly_max"]:
-        return False, "주간 %d%% ≥ %d%% (%s)" % (u["w_pct"], b["weekly_max"], u["src"])
-    return True, "5시간 %d%% · 주간 %s%% (%s)" % (u["f_pct"], u["w_pct"], u["src"])
+        return False, "사용량 확인 실패(%s) · 5시간 보고 없음 · 주간 보고 없음" % note
+    ok, reason = _usage_decision(u, b)
+    return ok, "%s (%s)" % (reason, u["src"])
 
 
 def rate_over(c, rate):
-    """호출이 돌려준 rate_limit_info 가 5시간·주간 한도를 넘었나(진행 중 확인). → 사유 또는 None."""
+    """진행 중에도 호출이 돌려준 사용량과 상태를 검사한다. → 차단 사유 또는 None."""
     b = bcfg(c)
-    if not b["enabled"] or not rate:
+    if not b["enabled"]:
         return None
-    w = rate.get("unifiedWindows") or {}
-    f = (w.get("five_hour") or {}).get("utilization")
-    s = (w.get("seven_day") or {}).get("utilization")
-    if f is not None and 100 * f >= b["five_hour_max"]:
-        return "5시간 창 %d%% 도달" % round(100 * f)
-    if s is not None and 100 * s >= b["weekly_max"]:
-        return "주간 %d%% 도달(상한 %d%%)" % (round(100 * s), b["weekly_max"])
-    return None
+    u = rate_usage(rate) if isinstance(rate, dict) and rate else None
+    ok, reason = _usage_decision(u, b)
+    return None if ok else reason
 
 
 def guard_call(c, kind):
@@ -224,8 +248,9 @@ def measure(db, n, model=None, mode=None, out=None):
     after = probe()
     res = {"before": before, "after": after, "sec": round(time.time() - t0), **tot}
     if before and after:
-        res["five_hour_delta_pct"] = after["f_pct"] - before["f_pct"]
-        res["weekly_delta_pct"] = after["w_pct"] - before["w_pct"]
+        for key, delta in (("f_pct", "five_hour_delta_pct"), ("w_pct", "weekly_delta_pct")):
+            if valid_usage(before.get(key)) and valid_usage(after.get(key)):
+                res[delta] = after[key] - before[key]
         if before.get("f_util") is not None and after.get("f_util") is not None:
             res["five_hour_delta_util"] = round(after["f_util"] - before["f_util"], 4)
     if tot["segments"]:

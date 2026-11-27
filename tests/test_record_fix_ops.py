@@ -20,8 +20,9 @@ from brain.record.db import connect, counter, meta_get, meta_set  # noqa: E402
 
 
 def hot_rate(w=0.2, f=0.1):
-    return {"unifiedWindows": {"seven_day": {"utilization": w, "resetsAt": int(time.time()) + 86400},
-                               "five_hour": {"utilization": f, "resetsAt": int(time.time()) + 3600}}}
+    return {"status": "allowed", "unifiedWindows": {
+        "seven_day": {"utilization": w, "resetsAt": int(time.time()) + 86400},
+        "five_hour": {"utilization": f, "resetsAt": int(time.time()) + 3600}}}
 
 
 class TGuard(Base):

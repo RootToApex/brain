@@ -124,25 +124,27 @@ class PipelineFixes(Base):
         self.assertEqual(sum(ln.startswith((PAGE, PAGE.replace("-", ""))) for ln in content.splitlines()), 1)
         self.assertIn(PAGE + " # 작업자 행 제목 " + OTHER + " 끝", content)
 
-    def test_unknown_usage_is_rejected_even_with_probe_disabled(self):
+    def test_cached_usage_needs_at_least_one_valid_window_with_probe_disabled(self):
         c = dict(self.c, budget={"enabled": True, "probe_stale": False})
-        for f, w in ((None, 0), (0, None), (-1, 0), (0, -1), (float("nan"), 0), (True, 0), (0, 0)):
+        for f, w, allowed in ((None, 0, True), (0, None, True), (-1, 0, True), (0, -1, True),
+                              (float("nan"), 0, True), (True, 0, True), (0, 0, True),
+                              (None, None, False), (-1, float("nan"), False), (True, None, False)):
             with self.subTest(f=f, w=w), mock.patch.object(usage, "_load", return_value={
                     "f_pct": f, "w_pct": w, "saved_at": int(time.time())}), \
                     mock.patch.object(usage, "probe") as probe:
-                self.assertEqual(usage.gate(c)[0], (f, w) == (0, 0))
+                self.assertEqual(usage.gate(c)[0], allowed)
                 probe.assert_not_called()
 
-    def test_missing_utilization_is_unknown_in_saved_rate_and_probe(self):
+    def test_missing_window_remains_none_in_saved_rate_and_probe(self):
         rate_path = os.path.join(self.tmp, "rate.json")
-        rate = {"unifiedWindows": {"five_hour": {"utilization": 0.0}}}
+        rate = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.0}}}
         proc = mock.Mock(stdout=json.dumps({"type": "rate_limit_event", "rate_limit_info": rate}))
         with mock.patch.object(claude, "RATE_FILE", rate_path), mock.patch.object(usage, "CWD", self.tmp), \
                 mock.patch.object(usage.subprocess, "run", return_value=proc):
             result = usage.probe()
         data = json.loads(Path(rate_path).read_text())
         self.assertEqual((data["f_pct"], data["w_pct"]), (0, None))
-        self.assertIsNone(result)
+        self.assertEqual((result["f_pct"], result["w_pct"]), (0, None))
 
     def test_send_and_review_gate_log_probe_calls(self):
         self.enqueue("key")
