@@ -278,6 +278,52 @@ class T(unittest.TestCase):
         self._auto({"deferred": 10}, 3, True)                          # 이월 ≥ 10
         self._auto({"new_merge": 20, "deferred": 20}, 0.5, False)     # 최소 간격 안에서는 조용히
 
+    def test_auto_runs_once_with_llm_disabled(self):
+        with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
+            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False},
+                      "maintain": {"handoff_glob": os.path.join(td, "*.md")}}
+            with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as fh:
+                json.dump({"records": []}, fh)
+            with mock.patch.object(M, "DATA", td), mock.patch.object(M, "load_config", return_value=config), \
+                    mock.patch.object(M, "load_memory_docs", return_value=[]), \
+                    mock.patch.object(M, "active_memory_dirs", return_value=set()), \
+                    mock.patch.object(M, "claude_json") as model:
+                self.assertTrue(M.auto()[0])
+                second, why, _, result = M.auto()
+                self.assertFalse(second)
+                self.assertIn("최소 간격", why)
+                self.assertIsNone(result)
+                self.assertIn("last_run", M.load_state())
+                model.assert_not_called()
+            report = os.path.join(td, "maintain", datetime.date.today().isoformat(), "report.md")
+            with open(report, encoding="utf-8") as fh:
+                self.assertIn("기계 판정만", fh.read())
+
+    def test_mechanical_run_preserves_seen_and_done(self):
+        with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
+            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False},
+                      "maintain": {"handoff_glob": os.path.join(td, "*.md")}}
+            os.mkdir(os.path.join(td, "maintain"))
+            previous = {"seen": {"merge": ["merge-a"], "promote": ["promote-a"]},
+                        "done": {"merge-a": "2025-01-01", "promote-a": "2026-09-01"},
+                        "last_run": "2026-09-01T02:00:00"}
+            with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as fh:
+                json.dump({"records": []}, fh)
+            with mock.patch.object(M, "DATA", td), mock.patch.object(M, "load_config", return_value=config), \
+                    mock.patch.object(M, "load_memory_docs", return_value=[]), \
+                    mock.patch.object(M, "active_memory_dirs", return_value=set()):
+                M.save_state(previous)
+                M.run()
+                current = M.load_state()
+                self.assertNotEqual(current["last_run"], previous["last_run"])
+                self.assertEqual(current["seen"], previous["seen"])
+                self.assertEqual(current["done"], previous["done"])
+                config["record"]["llm_extract"] = True
+                with mock.patch.object(M, "build_dupe_proposals", return_value=([], [{"key": "merge-a"}])), \
+                        mock.patch.object(M, "_promote_keys", return_value=["promote-a"]):
+                    counts = M.mechanical_check(M.mcfg(config), datetime.date.today(), current)
+                self.assertEqual((counts["new_merge"], counts["new_promote"], counts["deferred"]), (0, 0, 0))
+
     def test_decisions_capped_at_five(self):
         cfg = dict(M.DEFAULTS)
         P = {"archive_plan": {"moves": [1] * 5, "kept_active": 0, "index_lines": 0},
@@ -298,7 +344,7 @@ class T(unittest.TestCase):
 
     def test_notify_and_ack(self):
         from brain import notify as N
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
             self.assertIsNone(N.message(td))  # 리포트 없음 → 무출력
             for d, title in (("2026-10-01", "# 정리 리포트 2026-10-01"), ("2026-10-03", "# 정리 리포트 2026-10-03 (dry-run)")):
                 os.makedirs(os.path.join(td, d))
@@ -309,9 +355,30 @@ class T(unittest.TestCase):
             self.assertTrue(m.endswith("세션 첫 답에서 오너에게 먼저 알린다."))
             self.assertEqual(N.ack(td), "2026-10-01")
             self.assertIsNone(N.message(td))  # 확인함 → 무출력
-            p = os.path.join(td, "2026-10-01", "report.md")  # 같은 날 재실행(내용·mtime 변경) → 다시 알림
+            p = os.path.join(td, "2026-10-01", "report.md")
             os.utime(p, (os.stat(p).st_atime, os.stat(p).st_mtime + 10))
-            self.assertIsNotNone(N.message(td))
+            self.assertIsNone(N.message(td))  # 시각만 바뀜
+            os.mkdir(os.path.join(td, "2026-10-04"))
+            latest = os.path.join(td, "2026-10-04", "report.md")
+            with open(latest, "w", encoding="utf-8") as fh:
+                fh.write("# 정리 리포트 2026-10-04\n\n## 이번 주 결정\n1. a\n2. b\n\n실행 시간 변경\n")
+            self.assertIsNone(N.message(td))
+            with open(latest, "w", encoding="utf-8") as fh:
+                fh.write("# 정리 리포트 2026-10-04\n\n## 이번 주 결정\n1. a\n2. c\n")
+            self.assertIn("결정 2개", N.message(td))
+
+    def test_notify_reads_legacy_ack(self):
+        from brain import notify as N
+        with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
+            for d in ("2026-10-01", "2026-10-02"):
+                os.mkdir(os.path.join(td, d))
+                p = os.path.join(td, d, "report.md")
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("# 정리 리포트 %s\n\n## 이번 주 결정\n1. a\n" % d)
+                if d == "2026-10-01":
+                    with open(os.path.join(td, "acked.json"), "w", encoding="utf-8") as fh:
+                        json.dump({d: int(os.stat(p).st_mtime)}, fh)
+            self.assertIsNone(N.message(td))
 
 
 class DailyIndex(unittest.TestCase):

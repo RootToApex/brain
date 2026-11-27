@@ -1,5 +1,6 @@
 """기록 체계 운영 단위 시험. 임시 DB·임시 로그만 쓴다(운영 DB·로그·노션·모델 호출 없음)."""
 import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
+import datetime
 import json
 import os
 import sys
@@ -10,12 +11,12 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_record import Base, line, mkdec, write_tr  # noqa: E402
+from test_record import Base, line, mk_cfg, mkdec, write_tr  # noqa: E402
 
 from brain import conv  # noqa: E402
 from brain.record import claude, hooks, local, review, rows, status, usage, worker  # noqa: E402
 from brain.record.claude import ClaudeError  # noqa: E402
-from brain.record.db import counter, meta_get, meta_set  # noqa: E402
+from brain.record.db import connect, counter, meta_get, meta_set  # noqa: E402
 
 
 def hot_rate(w=0.2, f=0.1):
@@ -187,6 +188,14 @@ class TFailures(Base):
 
 
 class TNight(Base):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir=tests.TEST_ROOT)
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.c = mk_cfg(self.tmp)
+        self.con = connect(self.c["db"])
+        self.addCleanup(self.con.close)
+
     def test_in_night_window_and_wrap(self):
         t = lambda h: time.mktime(time.strptime("2026-10-13 %02d:30" % h, "%Y-%m-%d %H:%M"))  # noqa: E731
         self.assertTrue(worker.in_night({}, t(3)))
@@ -197,14 +206,121 @@ class TNight(Base):
 
     def test_daytime_run_skips_night_jobs_then_runs_at_night(self):
         c = dict(self.c, conv_embed=False)
-        day = time.mktime(time.strptime("2026-10-13 12:00", "%Y-%m-%d %H:%M"))
+        meta_set(self.con, "last_sync", "2026-10-12T03:00:00Z")
+        meta_set(self.con, "last_conv_sync", "2026-10-12T03:00:00Z")
         with mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
-                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as cb, \
-                mock.patch("time.localtime", side_effect=lambda *a, _lt=time.localtime: _lt(day)):
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as cb:
+            with mock.patch("time.time", return_value=datetime.datetime(2026, 10, 13, 12).timestamp()):
+                worker.run(c)
+            gh.assert_not_called()
+            cb.assert_not_called()
+            self.assertEqual(meta_get(self.con, "last_sync"), "2026-10-12T03:00:00Z")
+            with mock.patch("time.time", return_value=datetime.datetime(2026, 10, 14, 1).timestamp()):
+                worker.run(c)
+            gh.assert_called_once()
+            cb.assert_called_once()
+
+    def test_nightly_stages_run_once_in_each_of_fourteen_windows(self):
+        for lo, hi in ((1, 6), (23, 4)):
+            with self.subTest(night_hours=[lo, hi]):
+                with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
+                    self._check_fourteen_windows(mk_cfg(td), lo, hi)
+
+    def _check_fourteen_windows(self, c, lo, hi):
+        c.update(night_hours=[lo, hi], llm_extract=False, vectors=True, conv_embed=True)
+        start = datetime.datetime(2026, 10, 13, lo)
+        expected = {"github": 1, "publish": 1, "backup": 1, "conv": 1, "embed": 1, "vectors": 1}
+        with mock.patch("time.time") as clock, mock.patch.object(worker, "now_iso") as stamp, \
+                mock.patch("brain.load_config", return_value={}), \
+                mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
+                mock.patch("brain.record.send.publish_verified", return_value={}) as publish, \
+                mock.patch("brain.record.backup.make", return_value=("backup", {"counts": {}})) as backup, \
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as conv_build, \
+                mock.patch("brain.conv.embed_sync", return_value={"new": 0, "sec": 0}) as embed, \
+                mock.patch("brain.record.vectors.sync_records", return_value={}) as vectors:
+            for day in range(14):
+                for job in (gh, publish, backup, conv_build, embed, vectors):
+                    job.reset_mock()
+                for tick in range(48):
+                    current = start + datetime.timedelta(days=day, minutes=30 * tick)
+                    clock.return_value = current.timestamp()
+                    stamp.return_value = datetime.datetime.fromtimestamp(
+                        clock.return_value, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    worker.run(c)
+                self.assertEqual(dict(github=gh.call_count, publish=publish.call_count, backup=backup.call_count,
+                                      conv=conv_build.call_count, embed=embed.call_count,
+                                      vectors=vectors.call_count - 2 * 48), expected, current.date())
+
+    def test_night_retries_failed_stages_across_midnight(self):
+        c = dict(self.c, night_hours=[23, 4], llm_extract=False, vectors=True)
+        old_sync = "2026-10-12T03:00:00Z"
+        meta_set(self.con, "last_sync", old_sync)
+        with mock.patch("time.time") as clock, mock.patch.object(worker, "now_iso") as stamp, \
+                mock.patch("brain.load_config", return_value={}), \
+                mock.patch("brain.record.github.sync_github", side_effect=[{"실패": 1}, {"실패": 0}]) as gh, \
+                mock.patch("brain.record.send.publish_verified", return_value={}) as publish, \
+                mock.patch("brain.record.backup.make", side_effect=[OSError("disk"), ("backup", {"counts": {}})]) as backup, \
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}) as conv_build, \
+                mock.patch("brain.record.vectors.sync_records", side_effect=[{}, {}, OSError("vectors")] + [{}] * 5) as vectors:
+            def tick(hour, minute):
+                day = 13 if hour == 23 else 14
+                clock.return_value = datetime.datetime(2026, 10, day, hour, minute).timestamp()
+                stamp.return_value = datetime.datetime.fromtimestamp(
+                    clock.return_value, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return worker.run(c)
+
+            tick(23, 30)
+            self.assertEqual(meta_get(self.con, "last_sync"), old_sync)
+            self.assertEqual(meta_get(self.con, "last_run"), stamp.return_value)
+            failures = {r["stage"]: r["detail"] for r in self.con.execute(
+                "SELECT stage, detail FROM worker_state WHERE err_kind IS NOT NULL")}
+            self.assertIn("disk", failures["백업"])
+            self.assertIn("조회 실패", failures["GitHub"])
+            self.assertIn("기록 벡터", failures)
+            tick(0, 0)
+            self.assertEqual(meta_get(self.con, "last_sync"), stamp.return_value)
+            finished = stamp.return_value
+            tick(0, 30)
+            self.assertEqual(meta_get(self.con, "last_sync"), finished)
+            self.assertEqual(meta_get(self.con, "last_run"), stamp.return_value)
+            self.assertEqual((gh.call_count, publish.call_count, backup.call_count, conv_build.call_count,
+                              vectors.call_count), (2, 1, 2, 1, 8))
+            self.assertEqual(backup.call_args.kwargs.get("day"), "2026-10-13")
+
+    def test_semantic_tick_error_does_not_complete_the_night(self):
+        c = dict(self.c, night_hours=[0, 24], llm_extract=False, vectors=True, semantic_tick=True)
+        interval = {"reason": "interval"}
+        with mock.patch("brain.load_config", return_value={}), \
+                mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}), \
+                mock.patch("brain.record.semantic.tick", side_effect=[
+                    {"error": "TimeoutError"}, interval, interval, {"new": 1}, interval, interval]):
+            worker.run(c, send=False)
+            self.assertIsNone(meta_get(self.con, "last_sync"))
+            error = self.con.execute("SELECT detail FROM worker_state WHERE stage='기록 벡터'").fetchone()
+            self.assertEqual(error["detail"], "TimeoutError")
+            worker.run(c, send=False)
+        gh.assert_called_once()
+        self.assertIsNotNone(meta_get(self.con, "last_sync"))
+
+    def test_night_publish_retries_until_the_queue_is_resolved(self):
+        c = dict(self.c, night_hours=[0, 24], llm_extract=False)
+        self.con.execute("INSERT INTO queue(req_key, op, status) VALUES('pub:KNW-1', 'create', '대기')")
+        with mock.patch("brain.record.github.sync_github", return_value={"실패": 0}) as gh, \
+                mock.patch("brain.conv.build", return_value={"pieces": 0, "messages": 0}), \
+                mock.patch("brain.record.send.publish_verified", return_value={}) as publish, \
+                mock.patch("brain.record.send.send_creates", side_effect=[(0, 0), (0, 1)] + [(0, 0)] * 4):
             worker.run(c)
-        gh.assert_not_called()
-        cb.assert_not_called()
-        self.assertIsNone(meta_get(self.con, "last_sync"))  # 놓쳤으니 계속 '됨' → 다음 밤 시간대에 돈다
+            self.assertIsNone(meta_get(self.con, "last_sync"))
+            failure = self.con.execute("SELECT err_kind FROM worker_state WHERE stage='지식 발행'").fetchone()
+            self.assertEqual(failure["err_kind"], "노션")
+            worker.run(c)
+            self.assertIsNone(meta_get(self.con, "last_sync"))
+            self.con.execute("UPDATE queue SET status='완료' WHERE req_key='pub:KNW-1'")
+            worker.run(c)
+        gh.assert_called_once()
+        self.assertEqual(publish.call_count, 3)
+        self.assertIsNotNone(meta_get(self.con, "last_sync"))
 
 
 class TOrder(unittest.TestCase):

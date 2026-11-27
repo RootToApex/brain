@@ -738,7 +738,7 @@ def one_line_rule(r, maxlen=120):
     return None
 
 
-def render_report(date, dry, P, stats, cfg=None):
+def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     """report.md: 오너가 1분에 읽는 결정 3~5개만(3KB 이내). 상세는 details.md."""
     cfg = cfg or DEFAULTS
     A = P["archive_plan"]
@@ -764,7 +764,10 @@ def render_report(date, dry, P, stats, cfg=None):
         D.append(("**현역 문서 깨진 참조 %d건**(파일 %d개) — 경로가 사라짐. 고치거나 지울지는 `details.md` §4" % (
             sum(_n(b) for b in act), len(act)), None))
     D = D[:cfg.get("max_decisions", 5)]  # 결정은 항상 5개 이하
-    L = ["# 정리 리포트 %s%s" % (date, " (dry-run)" if dry else ""), "", "## 이번 주 결정"]
+    L = ["# 정리 리포트 %s%s" % (date, " (dry-run)" if dry else ""), ""]
+    if mechanical_only:
+        L.extend(["기계 판정만 실행했습니다. 모델 단계는 건너뛰었습니다.", ""])
+    L.append("## 이번 주 결정")
     sub = []
     for i, (txt, rs) in enumerate(D, 1):
         L.append("%d. %s" % (i, txt))
@@ -901,7 +904,7 @@ def index_refresh_warning():
 def run(dry_run=False, max_calls=None, runner=None, today=None):
     t0 = time.time()
     source_cfg = load_config()
-    llm_extract = source_cfg.get("record", {}).get("llm_extract", False)
+    use_llm = not dry_run and source_cfg.get("record", {}).get("llm_extract", False)
     cfg = mcfg(source_cfg)
     if max_calls is not None:
         cfg["max_llm_calls"] = max_calls
@@ -910,7 +913,7 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     ensure_index(cfg)
     out_dir = os.path.join(DATA, "maintain", date)
     os.makedirs(out_dir, exist_ok=True)
-    budget = Budget(0 if dry_run or not llm_extract else cfg["max_llm_calls"], runner, cfg["timeout_sec"])
+    budget = Budget(cfg["max_llm_calls"] if use_llm else 0, runner, cfg["timeout_sec"])
     state = load_state()
     done = set(state["done"])
 
@@ -922,7 +925,7 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     handoff, skipped = handoff_proposals(cfg, today)
     broken = broken_ref_proposals(cfg)
     rules, covered, pstats, deferred_merges, rejected = [], [], {}, [], 0
-    if not dry_run and llm_extract:
+    if use_llm:
         cands = promote_groups(docs, cfg["copy_body_jaccard"])
         rules, covered, pstats = run_promote(cands, budget, cfg, done)
         deferred_merges, rejected = run_merges(merges, budget, cfg, done, by_path)
@@ -943,13 +946,14 @@ def run(dry_run=False, max_calls=None, runner=None, today=None):
     with open(os.path.join(out_dir, "proposals.json"), "w", encoding="utf-8") as f:
         json.dump(dict(P, stats=stats), f, ensure_ascii=False, indent=1)
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
-        f.write(render_report(date, dry_run, P, stats, cfg))
+        f.write(render_report(date, dry_run, P, stats, cfg, mechanical_only=not use_llm))
     with open(os.path.join(out_dir, "details.md"), "w", encoding="utf-8") as f:
         f.write(render_details(date, dry_run, P, stats))
-    if not dry_run and llm_extract:
+    if use_llm:
         cutoff = (today - datetime.timedelta(days=56)).isoformat()
         state["done"] = {k: v for k, v in state["done"].items() if v >= cutoff}
         state["seen"] = {"merge": [m["key"] for m in merges], "promote": _promote_keys(cands, cfg)}
+    if not dry_run:
         state["last_run"] = datetime.datetime.now().isoformat(timespec="seconds")
         save_state(state)
     return P, stats, out_dir

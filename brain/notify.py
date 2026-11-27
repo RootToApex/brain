@@ -1,4 +1,5 @@
-"""새 정리 리포트 알림: 파일 mtime 만 본다(색인·무거운 import 없음)."""
+"""새 정리 리포트 알림: 확인한 리포트의 오너 결정과 비교한다."""
+import hashlib
 import json
 import os
 import re
@@ -6,29 +7,47 @@ import re
 from . import DATA
 
 
+_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
 def _dir():
     return os.path.join(DATA, "maintain")
 
 
-def latest_report(base=None):
-    """가장 최근 '정식' 리포트 (날짜, 경로, mtime, 결정 수). dry-run 리포트·없음 → None."""
-    base = base or _dir()
+def _report(base, date):
+    path = os.path.join(base, date, "report.md")
     try:
-        names = sorted((n for n in os.listdir(base) if re.match(r"^\d{4}-\d{2}-\d{2}$", n)), reverse=True)
+        with open(path, encoding="utf-8") as f:
+            report = f.read()
+            mtime = int(os.fstat(f.fileno()).st_mtime)
     except OSError:
         return None
-    for n in names:
-        p = os.path.join(base, n, "report.md")
-        try:
-            with open(p, encoding="utf-8") as f:
-                text = f.read()
-            mt = int(os.stat(p).st_mtime)
-        except OSError:
-            continue
-        if "(dry-run)" in text.split("\n", 1)[0]:
-            continue
-        return n, p, mt, len(re.findall(r"(?m)^\d+\. ", text))
+    if "(dry-run)" in report.split("\n", 1)[0]:
+        return None
+    _, heading, section = report.partition("\n## 이번 주 결정\n")
+    if heading:
+        report = section.lstrip("\n").split("\n\n", 1)[0]
+    decisions = re.findall(r"(?m)^\d+\. (.+(?:\n[ \t]+- .+)*)", report)
+    digest = hashlib.sha256("\n".join(sorted(decisions)).encode("utf-8")).hexdigest()
+    return date, path, mtime, len(decisions), digest
+
+
+def _latest_report(base):
+    try:
+        names = sorted((n for n in os.listdir(base) if _DATE.fullmatch(n)), reverse=True)
+    except OSError:
+        return None
+    for date in names:
+        report = _report(base, date)
+        if report:
+            return report
     return None
+
+
+def latest_report(base=None):
+    """가장 최근 '정식' 리포트 (날짜, 경로, mtime, 결정 수). dry-run 리포트·없음 → None."""
+    report = _latest_report(base or _dir())
+    return report[:4] if report else None
 
 
 def _acked(base):
@@ -41,20 +60,30 @@ def _acked(base):
 
 def message(base=None):
     base = base or _dir()
-    r = latest_report(base)
-    if not r or _acked(base).get(r[0]) == r[2]:
+    r = _latest_report(base)
+    if not r:
         return None
+    acked = _acked(base)
+    last_acked_date = max((date for date in acked if _DATE.fullmatch(date)), default=r[0])
+    for date in {r[0], last_acked_date}:
+        saved = acked.get(date)
+        if isinstance(saved, int):  # 옛 mtime 기록은 당시 파일이 남아 있을 때 결정 비교에 쓴다.
+            previous = r if date == r[0] else _report(base, date)
+            if previous and previous[2] == saved:
+                saved = previous[4]
+        if saved == r[4]:
+            return None
     return "· 새 정리 리포트(%s): 결정 %d개 — %s. 세션 첫 답에서 오너에게 먼저 알린다." % (r[0], r[3], r[1])
 
 
 def ack(base=None):
     """최근 정식 리포트를 '확인함'으로 기록. 기록한 날짜 또는 None."""
     base = base or _dir()
-    r = latest_report(base)
+    r = _latest_report(base)
     if not r:
         return None
     a = _acked(base)
-    a[r[0]] = r[2]
+    a[r[0]] = r[4]
     with open(os.path.join(base, "acked.json"), "w", encoding="utf-8") as f:
         json.dump(a, f, ensure_ascii=False, indent=1)
     return r[0]

@@ -3,6 +3,7 @@
 순서: 설정 git → 수집 → 구간 → 추출 → 훅 후보 묶기 → 후보→로컬 원본 행 → (노션 발행 대기열) 결과 미확인 해소·전송
 → (하루 1회) GitHub 사본(로컬)·지식 발행·백업·대화 색인 → POLICY 사본(원본이 바뀌었을 때만).
 """
+import datetime
 import fcntl
 import json
 import os
@@ -30,19 +31,44 @@ def acquire(c):
     return fd
 
 
-def _due(con, key, hours):
-    t = parse_ts(meta_get(con, key))
-    return (not t) or (time.time() - t.timestamp() > hours * 3600)
-
-
 NIGHT_HOURS = [1, 6]  # 야간 일(대화 색인·임베딩·백업·GitHub·지식 발행)을 하는 시간대(로컬 시). c["night_hours"] 로 바꾼다
 
 
-def in_night(c, now=None):
-    """지금이 야간 시간대인가. 밤을 놓치면(맥이 자고 있었다 등) 24시간 조건이 계속 '됨'이라 다음 밤 시간대에 돈다."""
+def _night_date(c, now):
+    """야간 창을 시작한 로컬 날짜. 창 밖이면 다음 밤까지 기다린다."""
     lo, hi = c.get("night_hours") or NIGHT_HOURS
-    h = time.localtime(now or time.time()).tm_hour
-    return (lo <= h < hi) if lo <= hi else (h >= lo or h < hi)
+    local = time.localtime(now)
+    h = local.tm_hour
+    inside = (lo <= h < hi) if lo <= hi else (h >= lo or h < hi)
+    if not inside:
+        return None
+    day = datetime.date(local.tm_year, local.tm_mon, local.tm_mday)
+    if lo > hi and h < hi:
+        day -= datetime.timedelta(days=1)
+    return day.isoformat()
+
+
+def in_night(c, now=None):
+    return _night_date(c, time.time() if now is None else now) is not None
+
+
+def _night_due(con, c, night, job, stage):
+    done = meta_get(con, "night_" + job)
+    if done is not None:
+        return done != night
+    if stage:  # 기존 DB에서는 단계별 성공 기록으로 현재 창의 완료를 확인한다.
+        row = con.execute("SELECT last_ok FROM worker_state WHERE stage=? AND err_kind IS NULL",
+                          (stage,)).fetchone()
+        last_ok = parse_ts(row["last_ok"]) if row else None
+        if last_ok and _night_date(c, last_ok.timestamp()) == night:
+            meta_set(con, "night_" + job, night)
+            return False
+    return True
+
+
+def _night_complete(con, pending, job, night):
+    meta_set(con, "night_" + job, night)
+    pending.remove(job)
 
 
 def _units(con, seg_id):
@@ -169,15 +195,25 @@ def _brief(st):
 
 def _sync_vectors(con, c, res):
     if not c.get("vectors", True) and not c.get('semantic_tick', False):
-        return
+        return True
     try:
         from .. import load_config
         if c.get('semantic_tick', False):
             from .semantic import tick
             conf = load_config()
             conf['record'] = c
-            res['semantic_tick'] = tick(conf, record_con=con)
-            return
+            result = tick(conf, record_con=con)
+            if result.get("reason") in ("interval", "locked"):
+                # 같은 회차의 앞 단계에서 완료됐다면 그 결과를 쓴다.
+                previous = res.setdefault("semantic_tick", result)
+                return not (previous.get("reason") or previous.get("error"))
+            res["semantic_tick"] = result
+            if result.get("error"):
+                res["record_vectors_error"] = result["error"]
+                stage_err(con, "기록 벡터", "변환", result["error"])
+                return False
+            stage_ok(con, "기록 벡터", str(result))
+            return True
         from .vectors import sync_records, projection_config, projection_enabled
         conf = load_config()
         conf["record"] = c
@@ -186,9 +222,11 @@ def _sync_vectors(con, c, res):
         if projection_enabled(conf):
             res['record_projections'] = sync_records(con, projection_config(conf))
             stage_ok(con, '기록 투영 벡터', str(res['record_projections']))
+        return True
     except Exception as e:
         stage_err(con, "기록 벡터", "변환", type(e).__name__)
         res["record_vectors_error"] = type(e).__name__
+        return False
 
 
 def run(c=None, no_sync=False, extract=True, send=True):
@@ -253,15 +291,20 @@ def _run(c, no_sync, extract, send):
             send and con.execute("SELECT COUNT(*) FROM queue WHERE status IN ('대기','결과 미확인','실패','보냄')").fetchone()[0])
         # 야간 일(하루 1회): GitHub 사본(로컬 할 일) · 지식 발행 · 백업 보관본 · 대화 색인. 결정·할 일은 로컬 원본이라 노션 동기화 없음
         from . import policy
-        night = (not no_sync) and _due(con, "last_sync", c["sync_every_hours"]) and in_night(c)
-        night_conv = (not no_sync) and _due(con, "last_conv_sync", c["sync_every_hours"]) and in_night(c)
+        night = None if no_sync else _night_date(c, time.time())
+        jobs = {"github": "GitHub", "backup": "백업", "conv": "대화 색인"}
+        if c.get("vectors", True) or c.get("semantic_tick", False):
+            jobs["vectors"] = None
+        if send:
+            jobs["publish"] = "지식 발행"
+        pending = {job for job, stage in jobs.items() if night and _night_due(con, c, night, job, stage)}
         try:
             if no_sync:
                 raise OSError("끔")
             pol = bool(policy.pending(con, c))
         except OSError:
             pol = False
-        need = need or pol or bool(night and con.execute("SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
+        need = need or pol or bool("publish" in pending and con.execute("SELECT 1 FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL LIMIT 1").fetchone())
         if need and c.get("require_subscription", True):
             from .claude import auth_method
             am = auth_method()
@@ -412,7 +455,7 @@ def _run(c, no_sync, extract, send):
                     stage_ok(con, "전송", "보냄 %d" % s1)
             except Exception as e:
                 stage_err(con, "전송", "노션", e)
-        if night:
+        if "github" in pending:
             try:
                 from .github import sync_github
                 res["github"] = sync_github(con, c)
@@ -420,27 +463,39 @@ def _run(c, no_sync, extract, send):
                     stage_err(con, "GitHub", "GitHub", "조회 실패 %d" % res["github"]["실패"])
                 else:
                     stage_ok(con, "GitHub", str(res["github"]))
+                    _night_complete(con, pending, "github", night)
             except Exception as e:
                 stage_err(con, "GitHub", "GitHub", e)
-            if send:
-                try:
-                    from .send import publish_verified, send_creates
-                    res["publish"] = publish_verified(con, c)
-                    s1, f1 = send_creates(con, c, cost_box, stop_at)
-                    (stage_err(con, "지식 발행", "노션", "실패 %d" % f1) if f1 else stage_ok(con, "지식 발행", "보냄 %d" % s1))
-                except Exception as e:
-                    stage_err(con, "지식 발행", "노션", e)
+        if send and "publish" in pending:
+            try:
+                from .send import publish_verified, send_creates
+                res["publish"] = publish_verified(con, c)
+                s1, f1 = send_creates(con, c, cost_box, stop_at)
+                if f1:
+                    stage_err(con, "지식 발행", "노션", "실패 %d" % f1)
+                elif not con.execute("""SELECT 1 FROM queue WHERE op='create' AND req_key LIKE 'pub:%'
+                  AND status IN ('대기','결과 미확인','실패','보냄') LIMIT 1""").fetchone():
+                    stage_ok(con, "지식 발행", "보냄 %d" % s1)
+                    _night_complete(con, pending, "publish", night)
+            except Exception as e:
+                stage_err(con, "지식 발행", "노션", e)
+        if "backup" in pending:
             try:
                 from . import backup
-                d, man = backup.make(con, c)
+                d, man = backup.make(con, c, day=night)
                 kept, gone = backup.prune(backup.bdir(c), **(c.get("backup", {}).get("keep") or {}))
                 res["backup"] = {"dir": d, "counts": man["counts"], "pruned": len(gone)}
                 stage_ok(con, "백업", "%s 행 %s · 남김 %d" % (d[-10:], man["counts"], len(kept)))
+                _night_complete(con, pending, "backup", night)
             except Exception as e:
                 stage_err(con, "백업", "백업", e)
-            meta_set(con, "last_sync", now_iso())
-            _sync_vectors(con, c, res)
-        if night_conv:  # 대화 색인·임베딩 — 실패하면 last_conv_sync 를 안 올려 다음 회차에 다시(실패는 상태·카운터에 남김)
+        if "vectors" in pending and _sync_vectors(con, c, res):
+            _night_complete(con, pending, "vectors", night)
+        if night and not (pending - {"conv"}) and meta_get(con, "last_sync_night") != night:
+            with tx(con):
+                meta_set(con, "last_sync", now_iso())
+                meta_set(con, "last_sync_night", night)
+        if "conv" in pending:  # 대화 색인·임베딩 실패는 같은 밤에 다시 시도한다.
             try:
                 from .. import conv
                 m = conv.build(days=c.get("conv_days"))
@@ -448,8 +503,10 @@ def _run(c, no_sync, extract, send):
                 if c.get("conv_embed", True):  # 새 조각만 임베딩(해시 같으면 재사용)
                     e = conv.embed_sync()
                     res["conv_index"].update({"embed_new": e["new"], "embed_sec": round(e["sec"])})
-                meta_set(con, "last_conv_sync", now_iso())
                 stage_ok(con, "대화 색인", "조각 %s" % m["pieces"])
+                with tx(con):
+                    meta_set(con, "last_conv_sync", now_iso())
+                    _night_complete(con, pending, "conv", night)
             except Exception as e:
                 log(c, "대화 색인 실패 %s" % e)
                 stage_err(con, "대화 색인", "색인", "%r" % (e,))
