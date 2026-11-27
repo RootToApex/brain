@@ -183,7 +183,8 @@ class SearchFixTests(unittest.TestCase):
             for ticks, sizes in [([0] * 10, [1, 1]), ([0, 0, 0, 0, 0, 1, 1, 2], [1, 0])]:
                 load_chunks.reset_mock()
                 load_store.reset_mock()
-                with patch.object(related.time, 'monotonic', side_effect=iter(ticks + [2] * 10)):
+                with patch.dict('sys.modules', {'numpy': None}), \
+                     patch.object(related.time, 'monotonic', side_effect=iter(ticks + [2] * 10)):
                     expected = related.annotate(list(results), cfg)
                 self.assertEqual(load_chunks.call_count, 1)
                 self.assertEqual(load_store.call_count, 1)
@@ -191,7 +192,8 @@ class SearchFixTests(unittest.TestCase):
                 load_store.reset_mock()
                 related._STORE_CACHE.clear()
                 related._DOCUMENT_CACHE.clear()
-                with patch.object(related.time, 'monotonic', side_effect=iter(ticks + [2] * 10)):
+                with patch.dict('sys.modules', {'numpy': None}), \
+                     patch.object(related.time, 'monotonic', side_effect=iter(ticks + [2] * 10)):
                     self.assertEqual(related.annotate(results, cfg), expected)
                 load_chunks.assert_not_called()
                 load_store.assert_not_called()

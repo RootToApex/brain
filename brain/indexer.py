@@ -1,16 +1,22 @@
 """index: 소스 수집 → data/index.json, data/chunks.jsonl, data/INDEX.md"""
 import glob
+import hashlib
 import json
 import os
 import re
 import time
 import uuid
 import shutil
-from contextlib import contextmanager, nullcontext
+import sqlite3
+import zlib
+from array import array
+from collections import defaultdict
+from contextlib import closing, contextmanager, nullcontext
 
 from . import DATA, expand, load_config, short
 from .claude_app import DOC_NAME, export_doc_names
-from .text import chunk_lines, headings, parse_frontmatter, split_to_budget
+from .text import (LEGACY_TERMS_FILE, TERMS_FILE, TERMS_VERSION, chunk_lines, chunk_terms, headings,
+                   pack_term_numbers, parse_frontmatter, split_to_budget)
 
 
 def _mem_axis(dirname):
@@ -105,6 +111,49 @@ def atomic_write(path, text):
     os.replace(tmp, path)
 
 
+def _write_chunks(directory, chunks):
+    rows = ''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in chunks)
+    atomic_write(os.path.join(directory, 'chunks.jsonl'), rows)
+    _write_terms(os.path.join(directory, TERMS_FILE), chunks, hashlib.sha256(rows.encode('utf-8')).hexdigest())
+
+
+def _write_terms(path, chunks, digest):
+    from .embed import private_open
+    postings = defaultdict(lambda: array('I'))
+    lengths, variants = [], {}
+
+    def add(chunk):
+        i = len(lengths) // 3
+        (body_len, body), (heading_len, heading), (name_len, name) = chunk_terms(chunk)
+        lengths.extend((body_len, heading_len, name_len))
+        for word in body.keys() | heading.keys() | name.keys():
+            postings[word].extend((i, body[word], heading[word], name[word]))
+
+    for chunk in chunks:
+        add(chunk)
+    for i, chunk in enumerate(chunks):
+        if chunk['path'].startswith('rec:'):
+            current = (chunk.get('record') or {}).get('current_text')
+            if current is not None and current != chunk['text']:
+                variants[i] = len(lengths) // 3
+                add(dict(chunk, text=current))
+    tmp = '%s.tmp.%s' % (path, uuid.uuid4().hex)
+    os.close(private_open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL))
+    try:
+        with closing(sqlite3.connect(tmp)) as con, con:
+            con.executescript('CREATE TABLE snapshot(version, digest, lengths, variants);'
+                              'CREATE TABLE postings(word TEXT PRIMARY KEY, hits BLOB) WITHOUT ROWID;')
+            con.execute('INSERT INTO snapshot VALUES(?, ?, ?, ?)',
+                        (TERMS_VERSION, digest, pack_term_numbers(lengths), json.dumps(variants)))
+            con.executemany('INSERT INTO postings VALUES(?, ?)',
+                            ((word, zlib.compress(pack_term_numbers(postings[word]), level=1))
+                             for word in sorted(postings)))
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def build(cfg=None, embed=False, log=None, *, daytime=False):
     """잠겨 있으면(다른 index 가 실행 중) {"skipped": "locked"} 를 즉시 반환."""
     with index_lock() as got:
@@ -177,8 +226,7 @@ def _build(cfg=None, embed=False, log=None):
         return result
     atomic_write(os.path.join(DATA, "index.json"),
                  json.dumps({"generated": time.time(), "records": records}, ensure_ascii=False))
-    atomic_write(os.path.join(DATA, "chunks.jsonl"),
-                 "".join(json.dumps(c, ensure_ascii=False) + "\n" for c in chunks))
+    _write_chunks(DATA, chunks)
     md = render_index_md(records, cfg["index_md_max_lines"])
     atomic_write(os.path.join(DATA, "INDEX.md"), md)
     res = {"files": len(records), "chunks": len(chunks), "records": len(recs), "sec": time.time() - t0,
@@ -212,7 +260,8 @@ def document_generation(data=None):
 def _restrict_document_files(directory):
     from .embed import private_makedirs, restrict_files, restrict_store_files
     private_makedirs(directory)
-    restrict_files(os.path.join(directory, name) for name in ('chunks.jsonl', 'index.json', 'INDEX.md'))
+    restrict_files(os.path.join(directory, name) for name in
+                   ('chunks.jsonl', 'index.json', 'INDEX.md', TERMS_FILE, LEGACY_TERMS_FILE))
     restrict_store_files(os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'))
 
 
@@ -312,7 +361,7 @@ def _publish_v2(records, chunks, recs, cfg, embed, log, t0):
         if not c['path'].startswith('rec:'):
             c['document_generation'] = directory
     md = render_index_md(records, cfg['index_md_max_lines'])
-    atomic_write(os.path.join(directory, 'chunks.jsonl'), ''.join(json.dumps(c, ensure_ascii=False) + '\n' for c in chunks))
+    _write_chunks(directory, chunks)
     atomic_write(os.path.join(directory, 'index.json'), json.dumps(dict(generated=time.time(), records=records, splitter_version=2)))
     atomic_write(os.path.join(directory, 'INDEX.md'), md)
     publish_documents(dict(generation=generation, splitter_version=2))

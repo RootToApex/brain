@@ -156,8 +156,8 @@ class RelatedTests(unittest.TestCase):
 
     def test_annotation_filters_each_vector_seed_and_shares_display_budget(self):
         seeds = [self.rows[0], self.rows[-1]]
-        # 첫 출발점은 후보 준비 뒤 한 블록을 계산한다. 두 번째는 남은 0.075초를 넘긴다.
-        ticks = iter([0, 0, .05, .05, .06, .125, .15, .23])
+        # 첫 출발점은 0.1초 몫 안에 끝난다. 두 번째는 전체 마감 시각을 넘긴다.
+        ticks = iter([0, 0, .05, .06, .06, .23])
         samples = []
         with patch.dict('sys.modules', {'numpy': None}), patch.object(self.mod, 'text_hash', wraps=self.mod.text_hash) as hashes:
             def now():
@@ -167,8 +167,8 @@ class RelatedTests(unittest.TestCase):
                 found = self.mod.annotate(seeds, candidates=self.rows)
         self.assertEqual(len(found[0]['related']), 3)
         self.assertEqual((found[1]['related'], found[1]['reason']), ([], 'display_budget'))
-        # 각 벡터 타이머는 해당 출발점의 후보 해시 다섯 개를 계산한 뒤 시작한다.
-        self.assertEqual(samples, [0, 0, 5, 5, 8, 8, 13, 13])
+        # 표시 예산을 시작하기 전에 모든 후보의 해시를 한 번씩 준비한다.
+        self.assertEqual(samples, [len(self.rows)] * 6)
 
     def test_large_vector_pool_avoids_python_dot_products(self):
         import time

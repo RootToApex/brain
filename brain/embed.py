@@ -131,16 +131,21 @@ def _load_store(vec_path, meta_path, model, input_version, model_id):
         required = {"schema", "input_version", "model_id", "generation", "file", "byte_length", "checksum"}
         if not required <= m.keys() or m["schema"] != 1:
             return None
-    a = array("f")
-    with open(m.get("file") and os.path.join(os.path.dirname(vec_path), m["file"]) or vec_path, "rb") as f:
-        raw = f.read()
-        a.frombytes(raw)
-    if m.get("schema") is not None:
-        if len(raw) != m["byte_length"] or hashlib.sha256(raw).hexdigest() != m["checksum"]:
-            return None
-    if len(a) != len(m["hashes"]) * m["dim"] or len(m["ids"]) != len(m["hashes"]):
+    rows = len(m["hashes"])
+    if len(m["ids"]) != rows or ('row_norms' in m and len(m['row_norms']) != rows):
         return None
-    if 'row_norms' in m and len(m['row_norms']) != len(m['ids']):
+    a = array("f", [0])
+    count = rows * m["dim"]
+    size = count * a.itemsize
+    if m.get("schema") is not None and size != m["byte_length"]:
+        return None
+    with open(m.get("file") and os.path.join(os.path.dirname(vec_path), m["file"]) or vec_path, "rb") as f:
+        if os.fstat(f.fileno()).st_size != size:
+            return None
+        a *= count
+        if f.readinto(a) != size or f.read(1):
+            return None
+    if m.get("schema") is not None and hashlib.sha256(a).hexdigest() != m["checksum"]:
         return None
     m["vecs"] = a
     return m

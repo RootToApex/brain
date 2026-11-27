@@ -1,50 +1,129 @@
 """BM25 검색 (한글 bigram 토큰화, 최근 문서 가중)."""
+import hashlib
 import json
 import math
 import os
+import sqlite3
 import time
+import zlib
 from collections import Counter
+from contextlib import closing
+from pathlib import Path
 
-from . import DATA, load_config, short
+from . import DATA, load_config, short, text
 from .embed import rrf
-from .text import record_query, tokenize
+from .text import record_query
 
 K1, B = 1.5, 0.75
 
 
-def load_chunks(directory=None):
+class _Chunks(list):
+    __slots__ = ('terms', 'term_index')
+
+
+class _TermIndex:
+    """조각은 같은 세대의 낱말 빈도 중 질문에 있는 낱말만 읽는다."""
+    def __init__(self, path, digest, count):
+        self.uri = Path(path).absolute().as_uri() + '?mode=ro'
+        self.digest = digest
+        with closing(sqlite3.connect(self.uri, uri=True)) as con:
+            version, saved_digest, lengths, variants = con.execute('SELECT * FROM snapshot').fetchone()
+        self.lengths = text.read_term_numbers(lengths)
+        self.variants = {int(k): v for k, v in json.loads(variants).items()}
+        if ((version, saved_digest) != (text.TERMS_VERSION, digest)
+                or len(self.lengths) != (count + len(self.variants)) * 3
+                or any(not 0 <= i < count or not count <= j < len(self.lengths) // 3
+                       for i, j in self.variants.items())):
+            raise ValueError('낱말 통계 세대 불일치')
+
+    def select(self, words, positions, heading, basename, check_budget=None):
+        if not positions:
+            return {}
+        stats = {i: (self.lengths[i * 3] + heading * self.lengths[i * 3 + 1]
+                     + basename * self.lengths[i * 3 + 2], {}) for i in positions}
+        try:
+            with closing(sqlite3.connect(self.uri, uri=True)) as con:
+                if con.execute('SELECT version, digest FROM snapshot').fetchone() != (text.TERMS_VERSION, self.digest):
+                    return {}
+                for word in words:
+                    if check_budget:
+                        check_budget()
+                    row = con.execute('SELECT hits FROM postings WHERE word=?', (word,)).fetchone()
+                    if row is None:
+                        continue
+                    raw = zlib.decompress(row[0])
+                    if len(raw) % 16:
+                        return {}
+                    values = iter(text.read_term_numbers(raw))
+                    for i, body, title, path in zip(values, values, values, values):
+                        freq = body + heading * title + basename * path
+                        if freq and i in stats:
+                            stats[i][1][word] = freq
+        except (OSError, sqlite3.Error, zlib.error, ValueError, TypeError, IndexError):
+            return {}
+        return stats
+
+
+def load_chunks(directory=None, *, with_terms=False):
     from .indexer import document_generation
-    p = os.path.join(directory or document_generation(DATA), "chunks.jsonl")
+    directory = directory or document_generation(DATA)
+    p = os.path.join(directory, 'chunks.jsonl')
     if not os.path.exists(p):
         raise SystemExit("data/chunks.jsonl 없음 — 먼저 `brain index`")
-    with open(p, encoding="utf-8") as f:
-        return [json.loads(l) for l in f if l.strip()]
+    if not with_terms:
+        with open(p, encoding='utf-8') as f:
+            return [json.loads(line) for line in f if line.strip()]
+    rows, raw = text.read_jsonl(p)
+    chunks = _Chunks(rows)
+    digest = hashlib.sha256(raw).hexdigest()
+    chunks.term_index = None
+    chunks.terms = {}
+    try:
+        chunks.term_index = _TermIndex(os.path.join(directory, text.TERMS_FILE), digest, len(chunks))
+    except (OSError, ValueError, sqlite3.Error, TypeError, AttributeError):
+        chunks.terms = _load_terms(directory, chunks, digest)
+    return chunks
 
 
-def bm25_rank(query, docs_tokens, *, check_budget=None):
-    """docs_tokens: list[list[str]] → [(점수, idx)] 내림차순(0점 제외)."""
-    q = list(dict.fromkeys(tokenize(query)))
+def _load_terms(directory, chunks, digest):
+    try:
+        with open(os.path.join(directory, text.LEGACY_TERMS_FILE), encoding='utf-8') as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict) or saved.get('version') != text.TERMS_VERSION or saved.get('chunks_sha256') != digest:
+        return {}
+    rows = saved.get('rows')
+    if not isinstance(rows, list) or len(rows) != len(chunks):
+        return {}
+    return {id(chunk): row for chunk, row in zip(chunks, rows) if row is not None}
+
+
+def bm25_rank(query, docs_tokens, *, check_budget=None, term_stats=False, query_words=None):
+    """낱말 목록 또는 (길이, 빈도) 행 → [(점수, idx)] 내림차순(0점 제외)."""
+    q = list(dict.fromkeys(text.tokenize(query))) if query_words is None else query_words
     n = len(docs_tokens)
     if not n or not q:
         return []
-    tfs = []
-    for i, tokens in enumerate(docs_tokens):
-        if check_budget and i % 64 == 0:
-            check_budget()
-        tfs.append(Counter(tokens))
-    avg = sum(len(t) for t in docs_tokens) / n or 1
+    stats = docs_tokens
+    if not term_stats:
+        stats = []
+        for i, tokens in enumerate(docs_tokens):
+            if check_budget and i % 64 == 0:
+                check_budget()
+            stats.append((len(tokens), Counter(tokens)))
+    avg = sum(length for length, _ in stats) / n or 1
     df = Counter()
-    for i, tf in enumerate(tfs):
+    for i, (_, tf) in enumerate(stats):
         if check_budget and i % 64 == 0:
             check_budget()
         for w in q:
             if w in tf:
                 df[w] += 1
     res = []
-    for i, tf in enumerate(tfs):
+    for i, (dl, tf) in enumerate(stats):
         if check_budget and i % 64 == 0:
             check_budget()
-        dl = len(docs_tokens[i])
         s = 0.0
         for w in q:
             f = tf.get(w, 0)
@@ -138,9 +217,20 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
     운영 기록 읽기 실패는 예외로 전달한다. chunks/store/qvec 는 테스트용 주입."""
     cfg = cfg or load_config()
     document_sources = None
+    saved_terms = {}
+    term_index = None
+    document_positions, recorded = {}, {}
     if chunks is None:
-        chunks = load_chunks()
-        document_sources = dict(chunks=chunks)
+        chunks = load_chunks(with_terms=True)
+        saved_terms = getattr(chunks, 'terms', {})
+        term_index = getattr(chunks, 'term_index', None)
+        document_sources = dict(chunks=chunks, terms=saved_terms, term_index=term_index)
+        if term_index:
+            for i, c in enumerate(chunks):
+                if c['path'].startswith('rec:'):
+                    recorded[c['path']] = (i, c)
+                else:
+                    document_positions[id(c)] = i
         if axis_ok("기록", axis):
             from .indexer import record_chunks
             latest = record_chunks(cfg, strict=True)
@@ -164,13 +254,36 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
                         continue
             c = dict(c, text=body)
         pool.append(c)
-    # 제목(heading)·경로도 검색 대상에 넣는다(heading 은 2배)
-    toks = [tokenize(c["heading"] + " " + c["heading"] + " " + os.path.basename(c["path"])
-                     + " " + c["text"]) for c in pool]
+    bm25_query = record_query(query) if axis == '기록' else query
+    words = list(dict.fromkeys(text.tokenize(bm25_query))) if term_index else None
+    positions = []
+    for c in pool:
+        pos = document_positions.get(id(c))
+        if pos is None and c['path'] in recorded:
+            i, old = recorded[c['path']]
+            if c['heading'] == old['heading']:
+                if c['text'] == old['text']:
+                    pos = i
+                elif i in term_index.variants and c['text'] == (old.get('record') or {}).get('current_text'):
+                    pos = term_index.variants[i]
+        positions.append(pos)
+    sparse = term_index.select(words, {p for p in positions if p is not None}, 2, 1) if term_index else {}
+    stats = []
+    for c, pos in zip(pool, positions):
+        if pos in sparse:
+            stats.append(sparse[pos])
+            continue
+        saved = saved_terms.get(id(c))
+        if saved is None:
+            stats.append(text.term_counts(c["heading"] + " " + c["heading"] + " " + os.path.basename(c["path"])
+                                          + " " + c["text"]))
+        else:
+            body, heading, basename = saved
+            stats.append(text.add_terms(body, (heading, 2), (basename, 1)))
     now = now or time.time()
     win = cfg["recency_days"] * 86400
     scored = []
-    for s, i in bm25_rank(record_query(query) if axis == "기록" else query, toks):
+    for s, i in bm25_rank(bm25_query, stats, term_stats=True, query_words=words):
         if now - pool[i]["mtime"] <= win:
             s *= 1 + cfg["recency_boost"]
         scored.append((s, i))

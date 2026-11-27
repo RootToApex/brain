@@ -1,11 +1,18 @@
 """토큰화·trigram·frontmatter·heading 청크 (순수 함수)."""
+import os
 import re
+import sys
+from array import array
+from collections import Counter
 
 _WORD = re.compile(r"[0-9A-Za-z_]+|[가-힣]+")
 _HANGUL = re.compile(r"^[가-힣]+$")
 _HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _FM_FIELD = re.compile(r"^\s*(name|description|type)\s*:\s*(.*)$")
+TERMS_FILE = 'terms.sqlite3'
+LEGACY_TERMS_FILE = 'terms.json'
+TERMS_VERSION = 1
 
 
 def record_query(query):
@@ -25,6 +32,61 @@ def tokenize(text):
         if _HANGUL.match(w) and len(w) >= 2:
             out.extend(w[i:i + 2] for i in range(len(w) - 1))
     return out
+
+
+def term_counts(text):
+    tokens = tokenize(text)
+    return len(tokens), Counter(tokens)
+
+
+def chunk_terms(chunk):
+    return [term_counts(chunk['text']), term_counts(chunk.get('heading', '')),
+            term_counts(os.path.basename(chunk['path']))]
+
+
+def add_terms(body, *fields):
+    """공백으로 연결한 필드의 길이와 낱말 빈도를 합친다."""
+    length, counts = body
+    counts = counts.copy()
+    for (size, frequencies), weight in fields:
+        length += size * weight
+        for word, count in frequencies.items():
+            counts[word] = counts.get(word, 0) + count * weight
+    return length, counts
+
+
+def pack_term_numbers(numbers):
+    values = array('I', numbers)
+    if sys.byteorder != 'little':
+        values.byteswap()
+    return values.tobytes()
+
+
+def read_term_numbers(raw):
+    values = array('I')
+    values.frombytes(raw)
+    if sys.byteorder != 'little':
+        values.byteswap()
+    return values
+
+
+def read_jsonl(path):
+    """줄 단위 색인을 한 번에 파싱한다. 빈 줄은 예전과 같이 건너뛴다."""
+    import json
+    with open(path, 'rb') as f:
+        raw = f.read()
+    rows = []
+    start = 0
+    while start < len(raw):
+        boundary = raw.find(b'\n', start + 4 * 1024 ** 2)
+        end = len(raw) if boundary < 0 else boundary + 1
+        block = raw[start:end].strip()
+        try:
+            rows.extend(json.loads(b'[' + block.replace(b'\n', b',') + b']'))
+        except json.JSONDecodeError:
+            rows.extend(json.loads(line) for line in block.splitlines() if line.strip())
+        start = end
+    return rows, raw
 
 
 def trigrams(text):
