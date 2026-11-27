@@ -14,18 +14,24 @@ S="${SETTINGS:-$HOME/.claude/settings.json}"
 DRY=0; [ "${1:-}" = "--dry-run" ] && DRY=1
 TS=$(date +%Y%m%d-%H%M%S)
 BK_DIR="${BACKUP_DIR:-$HOME/.claude/backups/$(date +%Y-%m-%d)}"
-BK="$BK_DIR/settings.json.pre-record-hooks-$TS"
 mkdir -p "$BK_DIR"
+BK=$(mktemp "$BK_DIR/settings.json.pre-record-hooks-$TS.XXXXXX")
 cp -p "$S" "$BK"
 echo "백업: $BK"
 
 TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
 jq --arg h "$HOOK" '
   def add(ev; matcher; arg; t):
-    .hooks[ev] = ((.hooks[ev] // []) as $cur
-      | if any($cur[]?.hooks[]?; .command == ($h + " " + arg)) then $cur
-        else $cur + [ ({hooks: [{type: "command", command: ($h + " " + arg), timeout: t}]}
-                       + (if matcher == null then {} else {matcher: matcher} end)) ] end);
+    ($h + " " + arg) as $direct
+    | ("/bin/sh " + $direct) as $command
+    | def ours: .command == $direct or .command == $command;
+    .hooks[ev] |= ((. // [])
+      | map(if any(.hooks[]?; ours)
+            then .hooks |= map(select(ours | not)) | select(.hooks | length > 0)
+            else . end)
+      | . + [({hooks: [{type: "command", command: $command, timeout: t}]}
+              + (if matcher == null then {} else {matcher: matcher} end))]);
   add("SessionStart"; null; "session-start"; 5)
   | add("UserPromptSubmit"; null; "prompt"; 5)
   | add("PostToolUse"; "AskUserQuestion"; "ask-answer"; 5)
@@ -35,9 +41,11 @@ jq --arg h "$HOOK" '
 jq empty "$TMP"
 echo "--- settings.json 바뀐 부분 ---"
 diff -u "$BK" "$TMP" || true
-if [ "$DRY" = 1 ]; then rm -f "$TMP" "$BK"; echo "(--dry-run: 아무것도 안 바꿈)"; exit 0; fi
-mv "$TMP" "$S"
-chmod 644 "$S"
+if [ "$DRY" = 1 ]; then rm -f "$BK"; echo "(--dry-run: 아무것도 안 바꿈)"; exit 0; fi
+if ! cmp -s "$TMP" "$S"; then
+  mv "$TMP" "$S"
+  chmod 644 "$S"
+fi
 
 cd "$BRAIN"
 PYTHONPATH="$BRAIN" /usr/bin/python3 - <<'PY'
