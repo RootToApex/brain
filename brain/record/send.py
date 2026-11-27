@@ -4,6 +4,7 @@
 상태: 대기 → 보냄 → 완료 / 결과 미확인 → (기록 키로 확인한 건만) 완료 / 실패 → 대기 또는 차단 / 대상 거부 / 검사 거부.
 """
 from collections import deque
+from contextlib import nullcontext
 import json
 import time
 
@@ -69,11 +70,13 @@ def _ai_part(props):
 def mark_stale_sent(con, c):
     lim = c["sent_stale_sec"]
     n = 0
-    for r in con.execute("SELECT id, sent_at FROM queue WHERE status='보냄'").fetchall():
-        t = parse_ts(r["sent_at"])
-        if not t or time.time() - t.timestamp() > lim:
-            con.execute("UPDATE queue SET status='결과 미확인', updated_at=? WHERE id=?", (now_iso(), r["id"]))
-            n += 1
+    with (nullcontext() if con.in_transaction else tx(con)):
+        for r in con.execute("SELECT id, sent_at FROM queue WHERE status='보냄'").fetchall():
+            t = parse_ts(r["sent_at"])
+            if not t or time.time() - t.timestamp() > lim:
+                con.execute("UPDATE queue SET status='결과 미확인', updated_at=? WHERE id=?", (now_iso(), r["id"]))
+                con.execute("DELETE FROM meta WHERE k=?", (UNCERTAIN_ROUNDS + str(r["id"]),))
+                n += 1
     return n
 
 
@@ -180,9 +183,19 @@ def _hold_legacy_uncertain(con, row):
         "노션 호출 실패", "페이로드 불일치", "결과 파일 못 읽음", "결과 파싱 실패", "노션 오류", "호출 안 됨", "허용 밖 도구 시도",
     ):
         return False
-    con.execute("""UPDATE queue SET status='결과 미확인', updated_at=?
-      WHERE id=? AND op='create' AND status IN ('실패','대기') AND last_error=?""", (now_iso(), row["id"], error))
+    with (nullcontext() if con.in_transaction else tx(con)):
+        updated = con.execute("""UPDATE queue SET status='결과 미확인', updated_at=?
+          WHERE id=? AND op='create' AND status IN ('실패','대기') AND last_error=?""", (now_iso(), row["id"], error))
+        if updated.rowcount:
+            con.execute("DELETE FROM meta WHERE k=?", (UNCERTAIN_ROUNDS + str(row["id"]),))
     return True
+
+
+def _mark_create_uncertain(con, queue_id, detail):
+    updated = con.execute("""UPDATE queue SET status='결과 미확인', last_error=?, updated_at=?
+      WHERE id=? AND status='보냄'""", (detail, now_iso(), queue_id))
+    if updated.rowcount:
+        con.execute("DELETE FROM meta WHERE k=?", (UNCERTAIN_ROUNDS + str(queue_id),))
 
 
 def retry_failed(con, c):
@@ -287,8 +300,11 @@ def send_creates(con, c, cost_box, stop_at=None):
                         if not e.uncertain and it["attempts"] + 1 >= c["max_attempts"]:
                             _block_create(con, c, it["id"], detail)
                             continue
-                        con.execute("UPDATE queue SET status=?, last_error=?, updated_at=? WHERE id=?",
-                                    (st, detail, now_iso(), it["id"]))
+                        if e.uncertain:
+                            _mark_create_uncertain(con, it["id"], detail)
+                        else:
+                            con.execute("UPDATE queue SET status='실패', last_error=?, updated_at=? WHERE id=?",
+                                        (detail, now_iso(), it["id"]))
                 failed += len(batch)
                 if not permanent:
                     log(c, "노션 생성 %s %s" % (st, e))
@@ -298,8 +314,7 @@ def send_creates(con, c, cost_box, stop_at=None):
                 for it in batch:
                     o = got.get(it["req_key"])
                     if not o:
-                        con.execute("UPDATE queue SET status='결과 미확인', last_error=?, updated_at=? WHERE id=?",
-                                    ("생성 응답에서 기록 키와 페이지 ID 를 확인할 수 없음", now_iso(), it["id"]))
+                        _mark_create_uncertain(con, it["id"], "생성 응답에서 기록 키와 페이지 ID 를 확인할 수 없음")
                         continue
                     con.execute("UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=? WHERE id=?",
                                 (o["id"], now_iso(), it["id"]))

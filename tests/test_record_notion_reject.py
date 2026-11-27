@@ -153,6 +153,39 @@ class TNotionReject(Base):
         self.assertIn("노션 전송 차단 1건", lines)
         self.assertIn("research", lines)
 
+    def test_new_uncertain_state_does_not_inherit_lookup_rounds(self):
+        error = "결과 파싱 실패: 결과 파싱 실패: broken"
+        for entry in ("오래된 보냄", "이전 실패", "이전 대기", "생성 오류", "생성 응답 누락"):
+            with self.subTest(entry=entry):
+                self.con.execute("DELETE FROM queue")
+                row_id = self.enqueue(entry)
+                counter_key = send.UNCERTAIN_ROUNDS + str(row_id)
+                self.con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,6)", (counter_key,))
+
+                if entry == "오래된 보냄":
+                    self.con.execute("UPDATE queue SET status='보냄'")
+                    send.mark_stale_sent(self.con, self.c)
+                elif entry == "이전 실패":
+                    self.con.execute("UPDATE queue SET status='실패', last_error=?", (error,))
+                    send.retry_failed(self.con, self.c)
+                elif entry == "이전 대기":
+                    self.con.execute("UPDATE queue SET last_error=?", (error,))
+                    send.send_creates(self.con, self.c, [])
+                elif entry == "생성 오류":
+                    with mock.patch.object(send, "create_pages",
+                                           side_effect=notion.NotionError("응답 유실", "시험", uncertain=True)):
+                        send.send_creates(self.con, self.c, [])
+                else:
+                    with mock.patch.object(send, "create_pages", return_value=[]):
+                        send.send_creates(self.con, self.c, [])
+
+                self.assertEqual(self.queue(entry)["status"], "결과 미확인")
+                counter = self.con.execute("SELECT v FROM meta WHERE k=?", (counter_key,)).fetchone()
+                self.assertEqual(int(counter["v"]) if counter else 0, 0)
+                with mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup:
+                    send.resolve_uncertain(self.con, self.c, [], wait=0)
+                self.assertEqual(lookup.call_count, 2)
+
     def test_lookup_stops_at_six_rounds_and_does_not_recreate(self):
         row_id = self.enqueue("key")
         self.con.execute("UPDATE queue SET status='결과 미확인', last_error='응답 유실'")
