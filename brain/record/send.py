@@ -81,7 +81,7 @@ def mark_stale_sent(con, c):
 
 
 def resolve_uncertain(con, c, cost_box, wait=None):
-    """기록 키를 회차당 두 번까지 조회한다. 상한에 닿은 건은 결과 미확인으로 보존한다."""
+    """기록 키를 회차당 두 번까지 조회한다. 오류 없이 끝났으나 확인 못 한 회차만 센다."""
     limit = c.get("uncertain_max_rounds", DEFAULTS["uncertain_max_rounds"])
     items = con.execute("""SELECT q.*, COALESCE(CAST(m.v AS INTEGER), 0) AS rounds
       FROM queue q LEFT JOIN meta m ON m.k=? || q.id WHERE q.status='결과 미확인' AND q.op='create'""",
@@ -128,8 +128,9 @@ def resolve_uncertain(con, c, cost_box, wait=None):
                 pages = found[it["req_key"]]
                 counter_key = UNCERTAIN_ROUNDS + str(it["id"])
                 if len(pages) != 1 or None in pages:
-                    con.execute("""INSERT INTO meta(k,v) SELECT ?,1 FROM queue WHERE id=? AND status='결과 미확인'
-                      ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1""", (counter_key, it["id"]))
+                    if lookup_error is None:
+                        con.execute("""INSERT INTO meta(k,v) SELECT ?,1 FROM queue WHERE id=? AND status='결과 미확인'
+                          ON CONFLICT(k) DO UPDATE SET v=CAST(v AS INTEGER)+1""", (counter_key, it["id"]))
                     continue
                 pid, r = next(iter(pages.items()))
                 updated = con.execute("""UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=?
@@ -361,28 +362,44 @@ def _publish_payload(row, key):
 
 
 def retry_blocked_create(con, c, queue_id, reason):
-    """차단 한 건을 원인을 고친 뒤 대기로 되돌린다. 로컬 발행 행은 현재 속성을 다시 담는다."""
+    """차단 또는 제외된 건을 원인 해소 뒤 대기로 돌린다. 로컬 발행 행은 현재 속성을 다시 담는다."""
     with tx(con):
-        row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status='차단'
+        row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status IN ('차단','노션 제외')
           AND notion_id IS NULL""", (queue_id,)).fetchone()
         if not row:
             return "노션 생성 차단 건이 아님"
         payload, flags = row["payload"], row["flags"]
         key = row["req_key"]
-        if key.startswith("pub:"):
-            record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
-            if record:
-                if record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
-                    return "로컬 행이 발행 대상이 아님"
-                if record["axis"] in c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"]):
-                    return "노션 제외 축: " + record["axis"]
-                payload, flags, miss = _publish_payload(record, key)
-                if miss:
-                    return "필수 칸 없음: " + ", ".join(miss)
-                flags = json.dumps(flags, ensure_ascii=False)
+        record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone() if key.startswith("pub:") else None
+        skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
+        if record:
+            if record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
+                return "로컬 행이 발행 대상이 아님"
+            if record["axis"] in skip_axes:
+                return "노션 제외 축: " + record["axis"]
+            payload, flags, miss = _publish_payload(record, key)
+            if miss:
+                return "필수 칸 없음: " + ", ".join(miss)
+            flags = json.dumps(flags, ensure_ascii=False)
+        elif row["status"] == "노션 제외":
+            axis = json.loads(payload)["props"].get("축")
+            if axis in skip_axes:
+                return "노션 제외 축: " + axis
         con.execute("""UPDATE queue SET status='대기', attempts=0, sent_at=NULL, last_error=NULL,
           payload=?, flags=?, updated_at=? WHERE id=?""", (payload, flags, now_iso(), queue_id))
         changelog(con, "노션 전송 재시작", "queue:%d" % queue_id, {"사유": reason, "이전 오류": row["last_error"]})
+    return None
+
+
+def recheck_uncertain_create(con, queue_id, reason):
+    """결과 미확인 생성 건의 자동 확인 횟수를 초기화한다."""
+    with tx(con):
+        row = con.execute("""SELECT 1 FROM queue WHERE id=? AND op='create' AND status='결과 미확인'
+          AND notion_id IS NULL""", (queue_id,)).fetchone()
+        if not row:
+            return "노션 생성 결과 미확인 건이 아님"
+        con.execute("DELETE FROM meta WHERE k=?", (UNCERTAIN_ROUNDS + str(queue_id),))
+        changelog(con, "노션 자동 확인 재개", "queue:%d" % queue_id, {"사유": reason})
     return None
 
 

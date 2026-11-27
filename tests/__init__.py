@@ -1,4 +1,4 @@
-"""HOME은 보존하고 시험의 기본 저장 경로만 임시 폴더로 격리한다."""
+"""시험의 기본 저장 경로와 호출 세션을 격리하고 HOME은 보존한다."""
 import atexit
 import fcntl
 import os
@@ -7,6 +7,8 @@ import tempfile
 
 import brain
 
+
+os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
 
 REAL_HOME = os.path.realpath(os.path.expanduser('~'))
 REAL_STATE = os.path.join(REAL_HOME, '.local', 'state', 'brain')

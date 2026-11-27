@@ -207,15 +207,18 @@ class TNotionReject(Base):
         self.assertEqual(self.queue("key")["status"], "결과 미확인")
         self.assertEqual(self.queue("key")["last_error"], "응답 유실")
 
-    def test_lookup_cap_counts_unsuccessful_query_rounds(self):
+    def test_lookup_cap_counts_only_completed_query_rounds(self):
         self.c["uncertain_max_rounds"] = 1
         self.enqueue("key")
         self.con.execute("UPDATE queue SET status='결과 미확인'")
         with mock.patch.object(send, "rows_by_keys", side_effect=notion.NotionError("부분 응답", "시험")) as lookup:
             with self.assertRaises(notion.NotionError):
                 send.resolve_uncertain(self.con, self.c, [], wait=0)
-            send.resolve_uncertain(self.con, self.c, [], wait=0)
         lookup.assert_called_once()
+        with mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup:
+            send.resolve_uncertain(self.con, self.c, [], wait=0)
+            send.resolve_uncertain(self.con, self.c, [], wait=0)
+        self.assertEqual(lookup.call_count, 2)
         self.assertEqual(self.queue("key")["status"], "결과 미확인")
 
     def test_budget_denial_before_lookup_does_not_use_a_round(self):

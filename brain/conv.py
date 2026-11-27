@@ -171,13 +171,15 @@ class Corpus:
         self.dir = out_dir
         pointer = os.path.join(out_dir, 'semantic.json')
         if os.path.exists(pointer):
-            for _ in range(2):
+            for attempt in range(2):
                 with open(pointer, encoding='utf-8') as f:
                     published = json.load(f)
                 try:
                     state = _read_semantic_delta(out_dir, published)
                 except FileNotFoundError:
-                    continue
+                    if attempt == 0:
+                        continue
+                    state = None
                 except (_CorruptDelta, json.JSONDecodeError, UnicodeDecodeError):
                     state = None
                 base = (published if state is None else state).get('base_dir') or out_dir

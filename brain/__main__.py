@@ -89,8 +89,12 @@ def main(argv=None):
             from .search import fmt, index_time, search
             rs = search(args.query, args.k, args.axis, mode=args.mode, include_closed=args.include_closed)
             if not args.no_related and not args.include_closed:
-                from .related import annotate
-                rs = annotate(rs)
+                try:
+                    from .related import annotate
+                    rs = annotate(rs)
+                except Exception as error:
+                    detail = " ".join(str(error).splitlines())
+                    print("관련 보기 생략: %s · %s" % (type(error).__name__, detail), file=sys.stderr)
             if not args.json:
                 print("(문서 색인 %s · 기록 줄은 행마다 갱신 시각)" % (index_time() or "?"))
                 for r in rs:

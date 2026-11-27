@@ -10,6 +10,7 @@
   python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion [--overwrite]
   python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12[,DEC-13] --reason ..
   python3 -m brain.record reclassify [--apply] | reorder-mark [--apply] | unblock 12,13 --reason ..
+  python3 -m brain.record retry-queue 12 --reason .. | recheck-queue 13 --reason ..
   python3 -m brain.record status
   python3 -m brain.record review
   python3 -m brain.record init [--since ISO]
@@ -113,7 +114,8 @@ def _old_transition(moved):
 def cmd_rec(a, c):
     """즉시 기록. 행은 '미확정'으로 만들고, 유효는 rows.make_valid(정산·confirm·주간 검토와 같은 함수)로만 올린다:
     결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지, 없으면 --session 의 최근 오너 메시지들 —
-    messages 표·세션 jsonl 의 UUID 있는 메시지만 — 프롬프트 훅 본문은 근처 메시지 힌트로만). 둘 다 없으면 미확정으로 기록한다.
+    세션 인자를 모두 생략하면 CLAUDE_CODE_SESSION_ID 로 지정된 호출 세션만 대조한다. 환경 변수도 없으면 미확정으로 기록한다.
+    messages 표·세션 jsonl 의 UUID 있는 메시지만 대조하고 프롬프트 훅 본문은 근처 메시지 힌트로만 쓴다.
     --status 유효 를 줘도 같은 대조를 거친다. 번복·철회의 옛 행 전이도 make_valid 안에서.
     인용이 대조되지 않으면 원문 위치(메시지 UUID)를 자동으로 채우지 않는다 — 세션 마지막 오너 메시지는 '세션 근처 메시지'로만 남긴다."""
     from .check import check_payload
@@ -164,6 +166,9 @@ def cmd_rec(a, c):
     quote = (a.quote or "").strip()
     session = (a.session or "").strip()
     src_uuid, sa, sb, ts = (a.message_uuid or "").strip() or None, 0, 0, None
+    owner_decision = a.decider == "오너" and kind in ("결정", "번복", "철회")
+    if owner_decision and quote and not (session or src_uuid):
+        session = os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
     ver = verify_owner_quote(con, c, quote, session or None, src_uuid)
     want = kind in ("결정", "번복", "철회") and a.status != "미확정" and (a.status == "유효" or a.decider == "오너")
     fail = None
@@ -217,8 +222,9 @@ def cmd_rec(a, c):
         data["_axis_raw"] = a.axis
     db, props = build_props(c, cand, data, ["rec"], "즉시")
     props["근거"] = a.evidence
+    confirm_hint = 'brain-rec confirm %s --quote "오너 원문 인용" --message-uuid <답 UUID>'
     if fail:
-        review(props, fail, owner="허브", nxt="오너 원문을 찾아 --message-uuid 로 다시 rec 하거나 brain-rec confirm")
+        review(props, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % "<번호>")
     if a.always and db == "decision":
         props["항상 읽기"] = "__YES__"
     content = body_md(con, cand, ["rec"])
@@ -244,7 +250,7 @@ def cmd_rec(a, c):
             else:
                 fail = res["why"]
                 rp = {}
-                review(rp, fail, owner="허브", nxt="오너 원문을 찾아 brain-rec confirm --quote(또는 --message-uuid)")
+                review(rp, fail, owner="허브", nxt="오너 원문을 찾아 " + confirm_hint % mine)
                 _append_review(con, mine, rp)
     did = con.execute("SELECT page_id, display_id, status FROM records WHERE record_key=?", (key,)).fetchone()
     if did and c.get('vectors', True):
@@ -264,6 +270,9 @@ def cmd_rec(a, c):
                                          ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
     if fail:
         print("주의: 유효로 넣지 못함(미확정) — %s" % fail, file=sys.stderr)
+        if did:
+            print("안내: 다시 rec 하지 말고 오너 원문을 찾아 `%s` 로 기존 행을 확정하세요." %
+                  (confirm_hint % did["display_id"]), file=sys.stderr)
     if kind == '결정':
         if suggestion_error:
             print('연결 확인 안 함 — 색인 조회 실패')
@@ -725,6 +734,21 @@ def cmd_retry_queue(a, c):
     return 0
 
 
+def cmd_recheck_queue(a, c):
+    from .send import recheck_uncertain_create
+    reason = a.reason.strip()
+    if not reason:
+        print("거부: --reason(왜 다시 확인하나) 이 비었다", file=sys.stderr)
+        return 1
+    with closing(connect(c["db"])) as con:
+        error = recheck_uncertain_create(con, a.id, reason)
+    if error:
+        print("대기열 %d · %s" % (a.id, error), file=sys.stderr)
+        return 1
+    print("대기열 %d · 자동 확인 횟수 초기화 (재전송 없음)" % a.id)
+    return 0
+
+
 def cmd_reclassify(a, c):
     """이미 모은 '오너' 메시지(role=user)의 역할을 오너 판별 함수(collect.owner_role)로 다시 매긴다.
     원본 jsonl 의 그 줄(messages.line = 바이트 위치)을 다시 읽어 판별하고, 파일·줄이 없으면 본문 앞머리로 본다.
@@ -1049,10 +1073,10 @@ def main(argv=None):
     r.add_argument("--wait-date", nargs="?", const="", default=None, help="기다림 시작 날짜 YYYY-MM-DD")
     r.add_argument("--wait-until", nargs="?", const="", default=None, help="기다림 시작 조건 한 줄")
     r.add_argument("--evidence", default="")
-    r.add_argument("--quote", default="", help="오너 원문 인용. 확정을 시도하려면 --session 또는 --message-uuid 로 원문을 지정")
+    r.add_argument("--quote", default="", help="오너 원문 인용. --message-uuid 의 원문 또는 --session 의 오너 메시지에서 대조. 오너 결정에서 두 인자를 생략하면 CLAUDE_CODE_SESSION_ID 의 호출 세션만 사용")
     r.add_argument("--axis", default="미정")
     r.add_argument("--status", default=None, choices=["유효", "미확정"],
-                   help="생략: --decider 오너 면 유효를 시도. 유효는 --session 또는 --message-uuid 로 오너 원문의 --quote 를 대조할 때만")
+                   help="생략: --decider 오너 면 유효를 시도. 오너 인용 대조에 실패하면 미확정으로 기록하고 기존 번호로 brain-rec confirm 안내")
     r.add_argument("--decider", default="없음", choices=["오너", "허브", "없음"])
     for k in ("reason", "scope", "alternatives", "next", "done", "related", "withdraw-reason", "ktype", "remaining",
               "session", "message-uuid"):
@@ -1122,9 +1146,12 @@ def main(argv=None):
     ub = sp.add_parser("unblock", help="재시도 소진 '차단' 구간을 다시 대기로(원인 해결 뒤)")
     ub.add_argument("ids", help="구간 id(쉼표·범위 1-3)")
     ub.add_argument("--reason", required=True)
-    rq = sp.add_parser("retry-queue", help="차단된 노션 생성 한 건을 원인 해결 뒤 대기로")
+    rq = sp.add_parser("retry-queue", help="차단 원인이나 축 제외 설정을 해소한 노션 생성 건을 대기로")
     rq.add_argument("id", type=int, help="노션 전송 대기열 번호")
     rq.add_argument("--reason", required=True)
+    cq = sp.add_parser("recheck-queue", help="결과 미확인인 노션 생성 건의 자동 확인 횟수를 초기화(재전송 없음)")
+    cq.add_argument("id", type=int, help="노션 전송 대기열 번호")
+    cq.add_argument("--reason", required=True)
     dm = sp.add_parser("demote", help="유효 결정 → 미확정(허브 확인)")
     dm.add_argument("id")
     dm.add_argument("--reason", required=True)
@@ -1203,6 +1230,8 @@ def main(argv=None):
         return cmd_status(a, c)
     if a.cmd == "retry-queue":
         return cmd_retry_queue(a, c)
+    if a.cmd == "recheck-queue":
+        return cmd_recheck_queue(a, c)
     if a.cmd in ("done", "drop", "supersede", "retract", "fill-note-content", "reextract"):
         return {"done": cmd_done, "drop": cmd_drop, "retract": cmd_retract, "supersede": cmd_supersede, "fill-note-content": cmd_fill_note_content,
                 "reextract": cmd_reextract}[a.cmd](a, c)

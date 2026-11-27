@@ -957,7 +957,7 @@ def owner_messages(con, c, session=None, uuid=None, n=None):
         got += [(r["uuid"], r["text"], r["ts"], r["session_id"]) for r in con.execute(
             "SELECT uuid, text, ts, session_id FROM messages WHERE session_id=? AND role='user' ORDER BY ts DESC LIMIT ?", (sid, n))]
         # 인용 대조는 정제 본문에서만 — 정제 전 표 본문도 같은 함수로 뗀다. UUID 없는 줄은 근거가 못 된다
-        got = [(mu, owner_body(t), ts, s_) for mu, t, ts, s_ in got if mu]
+        got = [(mu, owner_body(t), ts, s_) for mu, t, ts, s_ in got if mu and (uuid or not session or s_ == sid)]
         got.sort(key=lambda x: x[2] or "", reverse=True)
         k = 0
         for m in got:
