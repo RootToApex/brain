@@ -308,11 +308,21 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
                     props.update({"종류": "결정", "상태": "미확정", "내용": x.get("content", ""),
                                   "date:날짜:start": m["ts"][:10], "date:날짜:is_datetime": 0})
                 else:
-                    props.update({"종류": "작업", "상태": "열림", "다음 행동": x.get("content", "")})
+                    props.update({"종류": "작업", "내용": x.get("content", ""),
+                                  "다음 행동": x.get("next_action", ""), "끝남 기준": x.get("done_criteria", "")})
                 review(props, "주간 검토가 찾은 놓친 %s — 원문 대조 필요" % kind, owner="주간 검토" if retro else "허브",
                        nxt="원문을 열어 맞으면 상태를 정하고, 아니면 지운다")
-                stt = enqueue(con, c, props["기록 키"], "create", db, "local", props, "## 인용\n> " + cand["quote"], None,
+                cid = None
+                if db == "todo":
+                    con.execute("""INSERT OR IGNORE INTO candidates(req_key,kind,quote,src_uuid,session_id,ts,axis,data,paths,status,created_at)
+                                  VALUES(?,?,?,?,?,?,'미정',?,?,'대기',?)""",
+                                (key, kind, cand["quote"], m["uuid"], m["session_id"], m["ts"],
+                                 json.dumps(x, ensure_ascii=False), json.dumps(["주간 검토"], ensure_ascii=False), now_iso()))
+                    cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
+                stt = enqueue(con, c, props["기록 키"], "create", db, "local", props, "## 인용\n> " + cand["quote"], cid,
                               m["file"] if "file" in m else "", None)
+                if cid is not None and stt != "조건 부족":
+                    con.execute("UPDATE candidates SET status=? WHERE id=?", ("행됨" if stt in ("기록", "중복 요청") else stt, cid))
                 if stt == "기록":
                     st["missed"] += 1
                     changelog(con, "주간 검토 놓친 행", m["uuid"], {"kind": kind, "title": props["제목"]})

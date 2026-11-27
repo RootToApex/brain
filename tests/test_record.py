@@ -300,6 +300,7 @@ class TRows(Base):
             self.assertTrue(p["검토 담당"] and p["검토 다음 행동"])
         db, p = rows.build_props(self.c, self.cand(kind="할 일"), {"title": "t", "next_action": "n"}, ["정산"])
         self.assertEqual((db, p["상태"]), ("todo", "열림"))
+        self.assertIn("끝남 기준", check.missing_fields(db, p))
         db, p = rows.build_props(self.c, self.cand(kind="지식"), {"title": "t", "symptom": "s"}, ["정산"])
         self.assertEqual((db, p["검증"], p["종류"]), ("knowledge", "초안", "트러블슈팅"))
         db, p = rows.build_props(self.c, self.cand(axis="미정"), {"title": "t"}, ["정산"])
@@ -358,21 +359,19 @@ class TRows(Base):
         self._insert(req_key="k1")
         rows.plan_rows(self.con, self.c, set())  # 허용 목록과 무관 — 로컬 원본에 기록
         self.assertTrue(rp(self.con, "k1")["표시 ID"].startswith("DEC-"))
-        self._insert(req_key="k9", src_uuid="u9", kind="할 일", data={"title": "t"})
+        self._insert(req_key="k9", src_uuid="u9", kind="할 일", data={"title": "t", "next_action": "실행", "done_criteria": "완료"})
         rows.plan_rows(self.con, self.c, set())
         self.assertTrue(rp(self.con, "k9")["표시 ID"].startswith("TSK-"))
-        # 훅이 잡았는데 정산이 못 뽑은 승인 신호 → 미확정+검토 후보
+        # 훅이 잡았는데 정산이 못 뽑은 승인 신호 → 원문 포착만 보존
         write_tr(self.tmp, "a.jsonl", [line("a5", "assistant", "이대로 진행할까요?"), line("u5", "user", "ㅇㅇ")])
         self.con.execute("INSERT INTO captures(path,session_id,ts,proposal_uuid,proposal_text,answer_text,status) VALUES('승인 신호','S1','2026-10-12T00:59:00Z','a5','이대로 진행할까요?','ㅇㅇ','대기')")
         self.collect_all()
         self.con.execute("UPDATE segments SET status='성공'")
         self.assertEqual(rows.merge_captures(self.con, self.c), 1)
-        cd = dict(self.con.execute("SELECT * FROM candidates WHERE src_uuid='u5'").fetchone())
-        self.assertEqual(json.loads(cd["paths"]), ["승인 신호"])
+        self.assertIsNone(self.con.execute("SELECT * FROM candidates WHERE src_uuid='u5'").fetchone())
         rows.plan_rows(self.con, self.c, send.allow_ids(self.con, self.c))
-        p = rp(self.con, cd["req_key"])
-        self.assertEqual(p["상태"], "미확정")
-        self.assertIn("정산 미추출", p["검토 사유"])
+        cap = self.con.execute("SELECT * FROM captures WHERE answer_uuid='u5'").fetchone()
+        self.assertEqual((cap["status"], cap["proposal_text"], cap["answer_text"]), ("포착만", "이대로 진행할까요?", "ㅇㅇ"))
 
 
 class TSend(Base):

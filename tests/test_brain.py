@@ -246,11 +246,17 @@ class T(unittest.TestCase):
         self.assertFalse(resolve_target("", [])[1])
 
     def test_canonical_files_exist(self):
-        from brain import load_config
-        fs = canonical_files(load_config())
-        self.assertTrue(fs)
-        self.assertTrue(all(os.path.isfile(p) for p in fs))
-        self.assertFalse(any(os.path.basename(p).startswith("_") for p in fs))
+        with tempfile.TemporaryDirectory() as tmp:
+            handoff = os.path.join(tmp, 'HANDOFF')
+            os.makedirs(handoff)
+            for name in ('brain_결정.md', '_규칙.md', 'brain_2026.md'):
+                with open(os.path.join(handoff, name), 'w') as f:
+                    f.write('시험 정본')
+            fs = canonical_files({'roots': [{'path': tmp}]})
+            self.assertTrue(fs)
+            self.assertTrue(all(os.path.isfile(p) for p in fs))
+            self.assertFalse(any(os.path.basename(p).startswith("_") for p in fs))
+            self.assertEqual(fs, [os.path.join(handoff, 'brain_결정.md')])
 
     def test_extract_json(self):
         self.assertEqual(extract_json('설명 ```json\n[{"a":1}]\n```'), [{"a": 1}])

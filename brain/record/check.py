@@ -5,6 +5,7 @@
 필수 칸: 저장 거부.
 허용 목록: 대상 ID 가 목록 밖이면 '대상 거부'(호출 안 함).
 """
+import datetime
 import json
 import os
 import re
@@ -99,6 +100,10 @@ REQUIRED = {
     ],
     "todo": [
         (lambda p: True, "근거"),
+        (lambda p: True, "다음 행동"),
+        (lambda p: True, "끝남 기준"),
+        (lambda p: p.get("상태") == "기다림" and not
+         ((p.get("시작 날짜") or "").strip() or (p.get("시작 조건") or "").strip()), "시작 날짜 또는 시작 조건"),
         (lambda p: p.get("상태") == "끝남", "끝남 근거"),
         (lambda p: p.get("상태") in ("미실행 종결", "중복", "대체됨"), "종결 사유"),
     ],
@@ -109,7 +114,7 @@ REVIEW_REQ = ["검토 담당", "검토 다음 행동"]
 
 def missing_fields(db, props, op="create"):
     miss = []
-    if op == "create":
+    if op == "create" or (db == "todo" and props.get("상태") == "기다림"):
         for cond, name in REQUIRED.get(db, []):
             if cond(props) and not (props.get(name) or "").strip():
                 miss.append(name)
@@ -120,6 +125,18 @@ def missing_fields(db, props, op="create"):
             miss.append("종결 사유")
         if props.get("상태") == "일부 대체" and not (props.get("남은 범위") or "").strip():
             miss.append("남은 범위")
+    if db == "todo" and props.get("상태") == "기다림":
+        date = (props.get("시작 날짜") or "").strip()
+        if date:
+            try:
+                if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                    raise ValueError
+                datetime.date.fromisoformat(date)
+            except ValueError:
+                miss.append("시작 날짜(YYYY-MM-DD)")
+        condition = (props.get("시작 조건") or "").strip()
+        if len(condition.splitlines()) > 1:
+            miss.append("시작 조건(한 줄)")
     if props.get("검토") == "확인 필요":
         for n in REVIEW_REQ:
             if not (props.get(n) or "").strip():
@@ -141,6 +158,7 @@ def _summarize_word(text):
 def scrub(props, content, location, source_text=None):
     """(props, content, flags) — 시크릿·단어 처리 후. flags = {'secret': [...], 'word': bool}.
     source_text: 원문 메시지 전체. 인용이 키를 빼먹었어도 원문에 시크릿이 있으면 원문 생략(시크릿)으로 본다."""
+    location = WORD_RX.sub('외부 검토', location)
     flags = {"secret": [], "word": False}
     texts = [v for k, v in props.items() if isinstance(v, str) and k not in TEXT_PROPS_SKIP] + [content or "", source_text or ""]
     sec = sorted({n for t in texts for n in find_secrets(t)})

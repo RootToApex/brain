@@ -66,7 +66,11 @@ def failure_lines(con, days=7, c=None):
 
 
 def summary_lines(con, c, short=False):
-    L = failure_lines(con, c=c)
+    from .rows import waiting_lines
+    L = failure_lines(con, c=c) + waiting_lines(con)
+    captures = con.execute("SELECT COUNT(*) FROM captures WHERE status='포착만'").fetchone()[0]
+    if captures:
+        L.append("포착만 %d건 — 후보 없이 제안·답 원문 보존" % captures)
     if not c.get("llm_extract", False):
         n = con.execute("SELECT COUNT(*) FROM segments WHERE status!='성공'").fetchone()[0]
         L.append("전체 추출 꺼짐(설정) · 미처리 구간 %d · 정기 모델 검토 중지" % n)
@@ -114,7 +118,8 @@ def summary_lines(con, c, short=False):
     # 확인 필요 — 담당별 건수 + 가장 오래된 경과일
     rv = {}
     retro = _retro_unconfirmed(con)
-    for r in con.execute("SELECT page_id, review_owner, review_date FROM records WHERE review='확인 필요'"):
+    for r in con.execute("""SELECT page_id, review_owner, review_date FROM records WHERE review='확인 필요'
+                          AND NOT (db='todo' AND COALESCE(status,'') IN ('기다림','보류(조건 부족)'))"""):
         if r["page_id"] in retro:  # 소급 미확정은 대기열에서 뺀다(recall 보조 결과로만)
             continue
         k = r["review_owner"] or "미정"

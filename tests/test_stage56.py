@@ -1,6 +1,7 @@
 """기록 체계 단위 시험: 로컬 원본·가져오기 · 지식 발행 · 백업·복원 · POLICY 사본 · 대화 검색(시험 틀).
 모델·노션 호출은 전부 가짜. 실제 POLICY.md·노션·~/.claude 를 건드리지 않는다."""
 import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
+import io
 import json
 import os
 import sys
@@ -398,7 +399,15 @@ class TConv(unittest.TestCase):
     def test_rg_and_keywords(self):
         self.assertEqual(conv.keywords("노션 승인 훅 왜 뺐지"), ["노션", "승인"])
         self.assertEqual(conv.keywords("폴더 이름 뭐로 하기로 했지"), ["폴더", "이름"])
-        rs = conv.rg_search("폴더 이름", 5, files=[self.f1, self.f2], since_iso="2026-09-12T00:00:00")
+        output = []
+        for path in (self.f1, self.f2):
+            with open(path, 'rb') as source:
+                output.extend(os.fsencode(path) + b':' + str(n).encode() + b':' + raw
+                              for n, raw in enumerate(source, 1))
+        process = mock.Mock(stdout=io.BytesIO(b''.join(output)))
+        with mock.patch.object(conv, 'rg_binary', return_value=(['rg'], None)), \
+             mock.patch.object(conv.subprocess, 'Popen', return_value=process):
+            rs = conv.rg_search("폴더 이름", 5, files=[self.f1, self.f2], since_iso="2026-09-12T00:00:00")
         self.assertEqual(rs[0]["uuid"], "u1")
         self.assertNotIn("t1", [r["uuid"] for r in rs])  # 도구 결과는 메시지가 아님
         self.assertNotIn("u3", [r["uuid"] for r in rs])  # 기준 시각 밖

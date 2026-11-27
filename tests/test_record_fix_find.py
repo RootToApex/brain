@@ -333,7 +333,7 @@ class TExtractContract(Base):
         self.assertNotEqual(extract.req_key("u", 0, 1, "결정", 0), extract.req_key("u", 0, 1, "결정", 0, ver=1))
 
     def test_retract_and_reextract(self):
-        with mock.patch.object(extract, "run_extract", fake_extract([self.item(), self.item(kind="할 일", title="검색 화면 작업"),
+        with mock.patch.object(extract, "run_extract", fake_extract([self.item(), self.item(kind="할 일", title="검색 화면 작업", next_action="검색 화면 실행", done_criteria="검색 화면 확인"),
                                                                     self.item(kind="지식", title="저장 방법")])):
             extract.extract_segment(self.con, self.c, self.seg)
         rows.plan_rows(self.con, self.c, set())
@@ -345,7 +345,7 @@ class TExtractContract(Base):
         self.assertIn("재추출", json.loads(got["decision"]["props"])["철회 근거"])
         self.assertEqual(self.con.execute("SELECT status, attempts FROM segments").fetchone()[:], ("대기", 0))
         seg = dict(self.con.execute("SELECT * FROM segments").fetchone())
-        with mock.patch.object(extract, "run_extract", fake_extract([self.item(kind="할 일", title="검색 화면 작업")])):
+        with mock.patch.object(extract, "run_extract", fake_extract([self.item(kind="할 일", title="검색 화면 작업", next_action="검색 화면 실행", done_criteria="검색 화면 확인")])):
             extract.extract_segment(self.con, self.c, seg)  # 같은 메시지·같은 문구여도 새 키 → 새 행
         rows.plan_rows(self.con, self.c, set())
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records").fetchone()[0], 4)

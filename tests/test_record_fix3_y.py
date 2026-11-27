@@ -73,7 +73,8 @@ class TMissed(Base):
         add_msg(self.con, "m1", "user", "A 는 이렇게 하고 B 는 저렇게 하고 C 는 내일 하자", "2026-10-12T01:00:00Z")
         two = [{"missed": True, "kind": "결정", "title": "A 는 이렇게", "content": "A", "quote": "A 는 이렇게 하고"},
                {"missed": True, "kind": "결정", "title": "B 는 저렇게", "content": "B", "quote": "B 는 저렇게 하고"},
-               {"missed": True, "kind": "할 일", "title": "C 는 내일", "content": "C", "quote": "C 는 내일 하자"}]
+               {"missed": True, "kind": "할 일", "title": "C 는 내일", "content": "C", "quote": "C 는 내일 하자",
+                "next_action": "C 실행", "done_criteria": "C 완료"}]
         with mock.patch.object(review, "run_extract", self._fake({1: two})):
             st = review.find_missed(self.con, self.c, [])
         self.assertEqual(st["missed"], 3)

@@ -29,6 +29,71 @@ def rec_key(kind, axis, session, src_uuid, a, b, title, content):
     return hashlib.sha1(raw.encode()).hexdigest()[:20]
 
 
+def cmd_fill_todo(a, c):
+    """rec 할일 --id: 열린·기다림·옛 보류 행의 조건을 같은 행에 보완한다."""
+    from . import local
+    from .check import missing_fields
+    from .rows import ACTIVE_STATUS
+    con = connect(c["db"])
+    with tx(con):
+        r = local.get(con, a.id.upper())
+        if not r or r["db"] != "todo" or r["status"] not in ACTIVE_STATUS["todo"] + ("보류(조건 부족)",):
+            print("거부: --id 는 열린·기다림·기존 조건 부족 할 일에만 사용", file=sys.stderr)
+            return 1
+        p = json.loads(r["props"] or "{}")
+        up = {}
+        for name, value in (("다음 행동", a.next), ("끝남 기준", a.done)):
+            if value:
+                up[name] = value
+        if a.wait_date is not None or a.wait_until is not None:
+            up.update({"상태": "기다림", "시작 날짜": (a.wait_date or "").strip(),
+                       "시작 조건": (a.wait_until or "").strip()})
+        p.update(up)
+        up["상태"] = p["상태"] if p["상태"] in ACTIVE_STATUS["todo"] else "열림"
+        p.update(up)
+        miss = missing_fields("todo", p)
+        if miss:
+            return refuse_todo(miss)
+        local.update(con, r["page_id"], up, "조건 보완(rec)")
+    print("수정: %s (상태 %s)" % (r["display_id"], up["상태"]))
+    return 0
+
+
+def refuse_todo(miss):
+    print("거부: 할 일은 --next(다음 행동)와 --done(끝남 기준)이 둘 다 필요 — 빠진 것: " + ", ".join(miss), file=sys.stderr)
+    return 1
+
+
+def cmd_wait(a, c):
+    """기존 할 일의 날짜·조건 기다림 전환 또는 허브가 확인한 조건형 열기."""
+    from . import local
+    from .check import missing_fields
+    from .rows import ACTIVE_STATUS
+    con = connect(c["db"])
+    with tx(con):
+        r = local.get(con, a.id.upper())
+        if not r or r["db"] != "todo" or r["status"] not in ACTIVE_STATUS["todo"]:
+            print("거부: 열린·기다림 할 일만 전환 가능", file=sys.stderr)
+            return 1
+        if a.open and r["status"] != "기다림":
+            print("거부: 기다림 할 일만 열 수 있음", file=sys.stderr)
+            return 1
+        up = {"상태": "열림" if a.open else "기다림"}
+        if not a.open:
+            up.update({"시작 날짜": (a.date or "").strip() or None, "시작 조건": (a.until or "").strip() or None})
+        for name, value in (("다음 행동", a.next), ("끝남 기준", a.done)):
+            if value is not None:
+                up[name] = value
+        p = json.loads(r["props"] or "{}")
+        p.update(up)
+        miss = missing_fields("todo", p)
+        if miss:
+            return refuse_todo(miss)
+        local.update(con, r["page_id"], up, "기다림 해제(wait)" if a.open else "기다림 전환(wait)")
+    print("수정: %s (상태 %s)" % (r["display_id"], up["상태"]))
+    return 0
+
+
 def cmd_rec(a, c):
     """즉시 기록. 행은 '미확정'으로 만들고, 유효는 rows.make_valid(정산·confirm·주간 검토와 같은 함수)로만 올린다:
     결정자 오너 + 인용이 오너 원문 메시지에 실제로 있음(--message-uuid 의 그 메시지, 없으면 --session 의 최근 오너 메시지들 —
@@ -44,12 +109,44 @@ def cmd_rec(a, c):
     if not kind:
         print("거부: 종류는 결정/할일/지식/번복/철회/미결", file=sys.stderr)
         return 2
+    if getattr(a, "id", ""):
+        if kind != "할 일":
+            print("거부: --id 는 할일 조건 보완에만 사용", file=sys.stderr)
+            return 1
+        return cmd_fill_todo(a, c)
+    if kind == "할 일":
+        from .check import missing_fields
+        wait_date, wait_until = getattr(a, "wait_date", None), getattr(a, "wait_until", None)
+        waiting = wait_date is not None or wait_until is not None
+        miss = missing_fields("todo", {"근거": "입력 검사", "다음 행동": a.next, "끝남 기준": a.done,
+                                      "상태": "기다림" if waiting else "열림",
+                                      "시작 날짜": (wait_date or "").strip(), "시작 조건": (wait_until or "").strip()})
+        if miss:
+            return refuse_todo(miss)
+    if not a.title or not a.content:
+        print("거부: 새 기록은 --title/--content 가 필요", file=sys.stderr)
+        return 1
     if not (a.evidence or "").strip():
         print("거부: --evidence(근거: 세션·메시지·날짜·인용) 가 비었다", file=sys.stderr)
         return 1
     con = connect(c["db"])
-    quote = (a.quote or "").strip()
     axis = a.axis if a.axis in c["axes"] else "미정"
+    supersedes = (getattr(a, 'supersedes', '') or '').upper()
+    partial_remaining = getattr(a, 'partial_remaining', '') or ''
+    if (supersedes and kind != '결정') or (partial_remaining and not supersedes):
+        print('거부: --supersedes는 결정에만, --partial-remaining은 --supersedes와 함께 사용', file=sys.stderr)
+        return 1
+    suggestions, suggestion_error = [], False
+    if kind == '결정':
+        try:
+            from .history import is_current, similar
+            from .rows import current_search_body
+            existing = [dict(r) for r in con.execute("SELECT * FROM records WHERE db='decision' AND status IN ('유효','일부 대체')")]
+            existing = [r for r in existing if is_current(con, r) and current_search_body(r, json.loads(r['props'] or '{}'))]
+            suggestions = similar(existing, a.title + ' ' + a.content, axis, 3)
+        except Exception:
+            suggestion_error = True
+    quote = (a.quote or "").strip()
     ver = verify_owner_quote(con, c, quote, a.session or None, a.message_uuid) if quote else {"ok": False, "why": "인용 없음"}
     src_uuid, sa, sb, ts = a.message_uuid, 0, 0, None
     if ver["ok"]:
@@ -76,6 +173,8 @@ def cmd_rec(a, c):
         fail = "결정자가 오너가 아님(%s)" % a.decider
     confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
     key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
+    if supersedes:
+        key = hashlib.sha1((key + ':' + supersedes + ':' + partial_remaining).encode()).hexdigest()[:20]
     cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
             "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
             "speaker": "오너" if confirmed else "허브", "decider": a.decider,
@@ -85,6 +184,11 @@ def cmd_rec(a, c):
             "alternatives": a.alternatives or "", "next_action": a.next or "", "done_criteria": a.done or "",
             "related": a.related or "", "withdraw_reason": a.withdraw_reason or "", "knowledge_type": a.ktype or "",
             "remaining_scope": a.remaining or "", "partial": bool((a.remaining or "").strip())}
+    if kind == "할 일":
+        data.update(wait_date=wait_date, wait_until=wait_until)
+    if supersedes:
+        data.update(supersedes=supersedes, related=supersedes,
+                    remaining_scope=partial_remaining, partial=bool(partial_remaining.strip()))
     docs = [{"path": path, "status": "반영" if getattr(a, "doc_applied", False) else "미반영",
              "evidence": getattr(a, "doc_evidence", "")} for path in getattr(a, "doc", [])]
     if docs:
@@ -143,6 +247,15 @@ def cmd_rec(a, c):
                                          ", 원문 생략 " + props.get("원문 생략 사유", "") if props.get("원문 생략") else ""))
     if fail:
         print("주의: 유효로 넣지 못함(미확정) — %s" % fail, file=sys.stderr)
+    if kind == '결정':
+        if suggestion_error:
+            print('연결 확인 안 함 — 색인 조회 실패')
+        else:
+            print('연결 후보(같은 축+전역, 상위 3건):')
+            for r in suggestions:
+                print('- %s [%s] %s — history %s' % (r['display_id'], r['status'], r['title'], r['display_id']))
+            if not suggestions:
+                print('(후보 없음)')
     if not a.no_wake:
         wake_worker(c)
     return 0 if st in ("기록", "대기", "중복 요청") else 1
@@ -165,6 +278,9 @@ def cmd_recall(a, c):
     from .hooks import copy_time
     from .rows import ACTIVE_STATUS, CLOSED_STATUS as closed, RETRACT_MARK, shown_body
     con = connect(c["db"])
+    from .history import is_current, origin, previous, relations, walk
+    _, history_edges = relations(con)
+    displayed = set()
     # 공통 상태 필터: 기본은 살아 있는 행만(rows.ACTIVE_STATUS) — --closed 면 철회·대체·끝남·미실행 종결·반려도
     sts_of = {db: tuple(ACTIVE_STATUS[db]) + (closed[db] if getattr(a, "closed", False) else ()) for db in closed}
     kinds = [("결정", "decision", sts_of["decision"]), ("할 일", "todo", sts_of["todo"])]
@@ -193,8 +309,11 @@ def cmd_recall(a, c):
     def line(label, score, r):
         p = json.loads(r["props"] or "{}")
         cond = (" · 다시 꺼낼 조건: %s" % p["다시 꺼낼 조건"]) if p.get("다시 꺼낼 조건") else ""
-        return "- %s [%s·%s·%s] %s — %s%s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
-                                                     shown_body(r, p, 200), cond, (p.get("근거") or "")[:120])
+        displayed.add(r['display_id'])
+        text = "- %s [%s·%s·%s] %s — %s%s | 원문 날짜: %s | 근거: %s" % (r["display_id"], label, r["status"], r["axis"], r["title"],
+                                                     shown_body(r, p, 200), cond, origin(con, r)[1], (p.get("근거") or "")[:120])
+        n = len(previous(r['display_id'], history_edges)) if r['db'] == 'decision' else 0
+        return text + ('\n  이전 %d건 — history %s' % (n, r['display_id']) if n else '')
 
     from .usage import retro_unconfirmed_ids
     retro = retro_unconfirmed_ids(con)  # 소급 미확정은 본 결과에서 빼고 보조 결과로
@@ -249,10 +368,46 @@ def cmd_recall(a, c):
         print("## 보조: 소급 미확정 결정 중 일치 %d건(상위 10, 오너 확인 전)" % len(aux_retro))
         for ln in aux_retro:
             print(ln)
+    decision_rows, _ = relations(con)
+    live_ids = {did for did in displayed if did in decision_rows and is_current(con, decision_rows[did])}
+    while live_ids:
+        did = min(live_ids)
+        group = walk([did], history_edges, confirmed_only=True) & live_ids
+        live_ids -= group
+        if len(group) > 1:
+            print('함께 유효 — 확인 후보: ' + ', '.join(sorted(group)))
     if words and not total_hit:
         print("(일치 없음 — '%s' 와 겹치는 행이 없다. 결정이 없다는 뜻은 아니다: 낱말을 바꾸거나 --all 로 전부 본다)" % words)
     elif not words and not total_hit:
         print("(이 축 행 없음 — 로컬 원본 기준)")
+    return 0
+
+
+def cmd_history(a, c):
+    from .history import history
+    con = connect(c['db'])
+    try:
+        print(history(con, a.query))
+    finally:
+        con.close()
+    return 0
+
+
+def cmd_context(a, c):
+    from .history import context
+    from .local import get
+    con = connect(c['db'])
+    try:
+        row = get(con, a.id.upper())
+        if not row or row['db'] != 'decision':
+            print('결정 없음: ' + a.id)
+            return 1
+        if a.n < 0:
+            print('거부: --n은 0 이상')
+            return 1
+        print(context(con, row, a.n, a.more))
+    finally:
+        con.close()
     return 0
 
 
@@ -281,7 +436,8 @@ def cmd_supersede(a, c):
     from .rows import supersede
     con = connect(c["db"])
     with tx(con):
-        ok, msg = supersede(con, a.id.upper(), a.by.upper(), a.reason)
+        ok, msg = supersede(con, a.id.upper(), a.by.upper(), a.reason,
+                            partial_remaining=getattr(a, 'partial_remaining', None))
     print(msg)
     return 0 if ok else 1
 
@@ -736,7 +892,8 @@ def cmd_review(a, c):
         out.append("- 비용(목록가) $%s" % res.get("cost", 0))
         out.append("")
     out.append("## 확인 필요(로컬 원본, 담당별)")
-    for r in con.execute("SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요' GROUP BY review_owner"):
+    for r in con.execute("""SELECT review_owner, COUNT(*) n, MIN(review_date) d FROM records WHERE review='확인 필요'
+                          AND NOT (db='todo' AND COALESCE(status,'') IN ('기다림','보류(조건 부족)')) GROUP BY review_owner"""):
         out.append("- %s %d건 · 가장 오래된 %s" % (r["review_owner"] or "미정", r["n"], r["d"]))
     out.append("\n## 지난 7일 후보 → 상태")
     for r in con.execute("SELECT status, COUNT(*) n FROM candidates WHERE created_at >= date('now','-7 day') GROUP BY status"):
@@ -782,8 +939,11 @@ def main(argv=None):
     w.add_argument("--no-extract", action="store_true")
     r = sp.add_parser("rec")
     r.add_argument("kind")
-    r.add_argument("--title", required=True)
-    r.add_argument("--content", required=True)
+    r.add_argument("--title", default="")
+    r.add_argument("--content", default="")
+    r.add_argument("--id", default="", help="할 일 조건 보완: rec 할일 --id TSK-n --next … --done …")
+    r.add_argument("--wait-date", nargs="?", const="", default=None, help="기다림 시작 날짜 YYYY-MM-DD")
+    r.add_argument("--wait-until", nargs="?", const="", default=None, help="기다림 시작 조건 한 줄")
     r.add_argument("--evidence", default="")
     r.add_argument("--quote", default="")
     r.add_argument("--axis", default="미정")
@@ -799,6 +959,14 @@ def main(argv=None):
     r.add_argument("--doc", action="append", default=[], help="반영할 문서 경로(여러 번 지정 가능, 기본 미반영)")
     r.add_argument("--doc-applied", action="store_true", help="지정 문서의 반영 여부를 명시 표시")
     r.add_argument("--doc-evidence", default="", help="문서 반영 근거 위치")
+    r.add_argument('--supersedes', default='', help='결정: 대체할 DEC-id(기존 확정·시각 검사 적용)')
+    r.add_argument('--partial-remaining', default='', help='일부 대체 뒤 옛 결정의 남은 범위')
+    hi = sp.add_parser('history', help='결정의 양방향 대체 관계와 현재 상태')
+    hi.add_argument('query', help='낱말 또는 DEC-id')
+    cx = sp.add_parser('context', help='결정의 오너 원문·허브 제안 앞뒤 메시지')
+    cx.add_argument('id')
+    cx.add_argument('--n', type=int, default=6)
+    cx.add_argument('--more', action='store_true', help='앞뒤 범위를 두 배로, 본문 전체 표시')
     rc = sp.add_parser("recall")
     rc.add_argument("axis")
     rc.add_argument("words", nargs="*")
@@ -806,7 +974,15 @@ def main(argv=None):
     rc.add_argument("--note", action="store_true", help="지식(초안·검증됨)도")
     rc.add_argument("--kind", default="", help="결정 / 할일 / 지식 하나만")
     rc.add_argument("--all", action="store_true", help="일치 없음(점수 0) 행도 보여 준다")
-    rc.add_argument("--closed", action="store_true", help="철회·대체·끝남·미실행 종결·반려 행도(기본은 살아 있는 행만)")
+    rc.add_argument("--closed", action="store_true", help="철회·대체·끝남·미실행 종결·반려·보류(조건 부족) 행도")
+    wt = sp.add_parser("wait", help="할 일을 날짜·조건까지 기다림으로 전환하거나 허브 판단으로 열기")
+    wt.add_argument("id")
+    wg = wt.add_mutually_exclusive_group(required=True)
+    wg.add_argument("--date", help="시작 날짜 YYYY-MM-DD")
+    wg.add_argument("--until", help="시작 조건 한 줄")
+    wg.add_argument("--open", action="store_true", help="조건 충족을 확인한 허브가 열기")
+    wt.add_argument("--next", default=None)
+    wt.add_argument("--done", default=None)
     dn = sp.add_parser("done", help="할 일 끝남(근거 필수)")
     dn.add_argument("id")
     dn.add_argument("--evidence", required=True)
@@ -817,6 +993,7 @@ def main(argv=None):
     su.add_argument("id")
     su.add_argument("--by", required=True)
     su.add_argument("--reason", required=True)
+    su.add_argument('--partial-remaining', help='일부 대체 뒤 옛 결정의 남은 범위(빈 값 불가)')
     rt = sp.add_parser("retract", help="결정 철회(중복·잘못 들어감) → 철회됨(사유 필수)")
     rt.add_argument("id")
     rt.add_argument("--reason", required=True)
@@ -906,6 +1083,12 @@ def main(argv=None):
         return cmd_rec(a, c)
     if a.cmd == "recall":
         return cmd_recall(a, c)
+    if a.cmd == "wait":
+        return cmd_wait(a, c)
+    if a.cmd == 'history':
+        return cmd_history(a, c)
+    if a.cmd == 'context':
+        return cmd_context(a, c)
     if a.cmd == "status":
         return cmd_status(a, c)
     if a.cmd in ("done", "drop", "supersede", "retract", "fill-note-content", "reextract"):

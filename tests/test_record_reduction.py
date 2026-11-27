@@ -95,7 +95,7 @@ class TCaptureWithoutExtraction(Base):
         self.con.execute("INSERT INTO captures(path,session_id,ts,answer_uuid,answer_text,status,created_at) "
                          "VALUES('승인 신호','S1','x','u','해','대기','x')")
         self.assertEqual(rows.merge_captures(self.con, self.c), 1)
-        self.assertEqual(self.con.execute("SELECT status FROM captures").fetchone()[0], "단독 후보")
+        self.assertEqual(self.con.execute("SELECT status FROM captures").fetchone()[0], "포착만")
         self.assertEqual(self.con.execute("SELECT status FROM segments").fetchone()[0], "대기")
 
     def test_no_collected_uuid_stays_pending(self):
@@ -126,11 +126,11 @@ class TCaptureWithoutExtraction(Base):
         self.con.execute("INSERT INTO captures(path,session_id,proposal_uuid,answer_uuid,answer_text,status) "
                          "VALUES('승인 신호','S1','p','u','해','대기')")
         self.assertEqual(rows.merge_captures(self.con, self.c), 1)
-        self.assertEqual(self.con.execute("SELECT status FROM captures").fetchone()[0], "단독 후보")
+        self.assertEqual(self.con.execute("SELECT status FROM captures").fetchone()[0], "포착만")
 
     def test_rec_todo_on_answer_is_also_grouped(self):
         message(self.con, "u", "user", "해")
-        self.assertEqual(quiet(cli.cmd_rec, rec_ns(kind="할일", session="S1", message_uuid="u", quote="해"), self.c), 0)
+        self.assertEqual(quiet(cli.cmd_rec, rec_ns(kind="할일", session="S1", message_uuid="u", quote="해", next="실행", done="완료"), self.c), 0)
         self.con.execute("INSERT INTO captures(path,session_id,answer_uuid,answer_text,status) "
                          "VALUES('승인 신호','S1','u','해','대기')")
         self.assertEqual(rows.merge_captures(self.con, self.c), 1)
@@ -158,7 +158,7 @@ class TExtractionSetting(Base):
             probe = stack.enter_context(mock.patch.object(usage, "probe", side_effect=AssertionError("probe 호출")))
             auth = stack.enter_context(mock.patch.object(claude, "auth_method", side_effect=AssertionError("인증 호출")))
             stack.enter_context(mock.patch("brain.record.cfggit.run", return_value={}))
-            stack.enter_context(mock.patch.object(worker, "in_night", return_value=True))
+            stack.enter_context(mock.patch.object(worker, "_night_date", return_value="2026-11-25"))
             gh = stack.enter_context(mock.patch("brain.record.github.sync_github", return_value={"실패": 0}))
             conv = stack.enter_context(mock.patch("brain.conv.build", return_value={"pieces": 2, "messages": 2}))
             vec = stack.enter_context(mock.patch("brain.record.vectors.sync_records", return_value={"pending": 0}))

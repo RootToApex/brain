@@ -131,13 +131,13 @@ def build(c, text, sha, spec=None):
              "근거": "원본 %s · 게시 %s" % (loc, now_iso()[:16]), "검토": "없음"}
     if p.get("draft"):
         props["검증"] = "초안"
-    ok, props, content, flags, miss = check_payload("knowledge", props, text, loc, source_text=text)
+    ok, props, content, flags, miss = check_payload("knowledge", props, head + text, loc, source_text=text)
     flags["masked"] = masked
     if not ok:
         return False, props, [], flags, miss
     if flags.get("secret"):  # 정책 전문이 '원문 생략'으로 바뀌는 사본은 의미가 없다 — 게시하지 않고 알린다
         return False, props, [], flags, ["시크릿 의심:" + ",".join(flags["secret"])]
-    return True, props, split_md(head + content, p["chunk_chars"]), flags, miss
+    return True, props, split_md(content, p["chunk_chars"]), flags, miss
 
 
 def update_content(c, page_id, command, cost_box=None, **kw):
