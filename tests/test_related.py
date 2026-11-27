@@ -90,33 +90,76 @@ class RelatedTests(unittest.TestCase):
         self.assertEqual(annotated[0]['related'], [])
         self.assertEqual(annotated[0]['reason'], 'seed_vector_unavailable')
 
-    def test_vector_ranking_stops_at_the_original_block_boundary(self):
+    def test_vector_ranking_returns_every_candidate_or_nothing(self):
         rows = [self.row('docs', 'first', '앞쪽 후보', [.625, 0]),
                 self.row('conv', 'tie-z', '같은 점수 뒤', [.875, 0]),
                 self.row('conv', 'tie-a', '같은 점수 앞', [.875, 0]),
                 self.row('docs', 'top', '마지막 최상위 후보', [1, 0])]
         cases = [
             ([0] * 10, [('top', 1, 'vec'), ('tie-a', .875, 'vec'), ('tie-z', .875, 'vec')], None),
-            ([0, 0, 1], [('first', .625, 'vec')], 'display_budget'),
+            ([0, 0, 1], [], 'display_budget'),
             ([0, 1], [], 'display_budget'),
         ]
         for seed in (self.rows[0], self.rows[-1]):
             for ticks, expected, expected_reason in cases:
-                with self.subTest(seed=seed['key'], ticks=ticks), \
-                     patch.object(self.mod.time, 'monotonic', side_effect=iter(ticks + [1] * 10)), \
-                     patch('brain.search.bm25_rank', side_effect=AssertionError('벡터가 모두 있으면 BM25 불필요')):
-                    found, reason = self.mod.related(seed['key'], k=3, candidates=[seed, *rows], block_size=1,
-                                                     budget_sec=.000001, return_reason=True)
-                    self.assertEqual([(r['key'], r['score'], r['via']) for r in found], expected)
-                    self.assertEqual(reason, expected_reason)
-                    self.assertTrue(all(r['reason'] == expected_reason for r in found))
+                for _ in range(3):
+                    with self.subTest(seed=seed['key'], ticks=ticks), patch.dict('sys.modules', {'numpy': None}), \
+                         patch.object(self.mod.time, 'monotonic', side_effect=iter(ticks + [1] * 10)), \
+                         patch('brain.search.bm25_rank', side_effect=AssertionError('벡터가 모두 있으면 BM25 불필요')):
+                        found, reason = self.mod.related(seed['key'], k=3, candidates=[seed, *rows], block_size=1,
+                                                         budget_sec=.000001, return_reason=True)
+                        self.assertEqual([(r['key'], r['score'], r['via']) for r in found], expected)
+                        self.assertEqual(reason, expected_reason)
+                        self.assertTrue(all(r['reason'] == expected_reason for r in found))
+
+    def test_numpy_matches_old_block_scores_and_ties_or_times_out(self):
+        try:
+            import numpy as np
+        except ImportError:
+            self.skipTest('numpy 없음: 이전 float32 블록 내적과 비교할 수 없음')
+        rng = np.random.default_rng(12)
+        base = np.zeros(1024, dtype=np.float32)
+        base[0] = 1
+
+        def row(key, model_id, vector, text=None):
+            return dict(self.row('docs', key, text or key, memoryview(vector)), dim=1024, model_id=model_id)
+
+        seeds = [row('seed', model, vector, '출발 %s %d' % (model, i))
+                 for model in ('a', 'b') for i, vector in enumerate((base, rng.normal(size=1024).astype('f') / 32))]
+        candidates = [row('near', 'b', base * np.float32(.55)), row('tie', 'a', base, '앞쪽 동점'),
+                      row('tie', 'b', base, '이전 블록이 고르는 동점')]
+        candidates.extend(row(str(i), 'ab'[i % 2], (base * np.float32(.6 + i / 100)
+                             + rng.normal(size=1024).astype('f') / 100)) for i in range(20))
+        block_size = 4
+        old = []
+        for start in range(0, len(candidates), block_size):
+            block = {}
+            for candidate in candidates[start:start + block_size]:
+                block.setdefault(candidate['model_id'], []).append(candidate)
+            for model, rows in block.items():
+                matrix = np.asarray([r['vector'] for r in rows], dtype=np.float32)
+                seed_matrix = np.asarray([r['vector'] for r in seeds if r['model_id'] == model], dtype=np.float32)
+                values = np.einsum('ij,kj->ik', matrix, seed_matrix).max(axis=1)
+                old.extend((r['key'], r['text'], float(s)) for r, s in zip(rows, values) if s >= .55)
+        expected = {}
+        for key, text, score in sorted(old, key=lambda r: (-r[2], r[0])):
+            expected.setdefault(key, (key, text, score))
+        for _ in range(3):
+            with patch.object(self.mod.time, 'monotonic', return_value=0), patch.object(np, 'einsum', wraps=np.einsum) as dot:
+                result, reason = self.mod.rank_neighbors(seeds, seeds + candidates, k=len(candidates),
+                                                        block_size=block_size, return_reason=True)
+            self.assertEqual(dot.call_count, 2)
+            self.assertIsNone(reason)
+            self.assertEqual([(r['key'], r['text'], r['score']) for r in result], list(expected.values()))
+        with patch.object(self.mod.time, 'monotonic', side_effect=[0, 0, 1]):
+            self.assertEqual(self.mod.rank_neighbors(seeds, candidates, return_reason=True), ([], 'display_budget'))
 
     def test_annotation_filters_each_vector_seed_and_shares_display_budget(self):
         seeds = [self.rows[0], self.rows[-1]]
         # 첫 출발점은 후보 준비 뒤 한 블록을 계산한다. 두 번째는 남은 0.075초를 넘긴다.
-        ticks = iter([0, 0, .05, .06, .125, .15, .23])
+        ticks = iter([0, 0, .05, .05, .06, .125, .15, .23])
         samples = []
-        with patch.object(self.mod, 'text_hash', wraps=self.mod.text_hash) as hashes:
+        with patch.dict('sys.modules', {'numpy': None}), patch.object(self.mod, 'text_hash', wraps=self.mod.text_hash) as hashes:
             def now():
                 samples.append(hashes.call_count)
                 return next(ticks)
@@ -125,14 +168,14 @@ class RelatedTests(unittest.TestCase):
         self.assertEqual(len(found[0]['related']), 3)
         self.assertEqual((found[1]['related'], found[1]['reason']), ([], 'display_budget'))
         # 각 벡터 타이머는 해당 출발점의 후보 해시 다섯 개를 계산한 뒤 시작한다.
-        self.assertEqual(samples, [0, 0, 5, 5, 8, 13, 13])
+        self.assertEqual(samples, [0, 0, 5, 5, 8, 8, 13, 13])
 
-    def test_large_vector_pool_uses_blocks_without_python_dot_products(self):
+    def test_large_vector_pool_avoids_python_dot_products(self):
         import time
         try:
             import numpy as np
         except ImportError:
-            self.skipTest('numpy 없는 환경은 허브에서 성능 확인')
+            self.skipTest('numpy 없음: 일괄 벡터 계산 경로의 성능 시험')
         # 기본 모델과 같은 1024차원. 벡터가 있을 때 문자열 매칭은 필요 없다.
         vector = np.zeros(1024, dtype=np.float32)
         vector[0] = 1
@@ -142,7 +185,8 @@ class RelatedTests(unittest.TestCase):
         for row in rows:
             row['dim'] = 1024
         started = time.monotonic()
-        with patch('brain.search.bm25_rank', side_effect=AssertionError('정상 벡터는 BM25 금지')):
+        with patch('brain.search.bm25_rank', side_effect=AssertionError('정상 벡터는 BM25 금지')), \
+             patch.object(self.mod, 'mul', side_effect=AssertionError('numpy 경로에서 Python 내적 금지')):
             rs = self.mod.related('DEC-4', candidates=rows)
         elapsed = time.monotonic() - started
         self.assertEqual(len(rs), 6)

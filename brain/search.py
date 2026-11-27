@@ -58,6 +58,11 @@ def bm25_rank(query, docs_tokens, *, check_budget=None):
     return res
 
 
+class _VectorRanking(list):
+    """벡터 순위와 상위 후보에서 잘리기 전의 벡터 보유 행."""
+    __slots__ = ('available',)
+
+
 def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False, *, document_sources=None):
     """[(코사인, pool_idx)] 또는 None(임베딩 없음/쿼리 임베딩 실패)."""
     from .embed import document_hash, document_hashes, load_store, query_vector, text_hash, vec_rank
@@ -104,11 +109,18 @@ def _vec_ranked(query, pool, cfg, store, qvec, include_closed=False, *, document
           for i, c in enumerate(pool) if i in rows or id(c) in document_rows]
     ranked = [(s, i) for s, i in vec_rank(qv, store, hs, topn)
               if not pool[i]["path"].startswith("rec:")] if store else []
+    available = {i for i, c in enumerate(pool) if id(c) in document_rows and document_rows[id(c)] in lookup[0]
+                 and store['dim'] == len(qv)}
     if record_store:
         matched = matching_rows(records, record_store)
         ranked.extend(vec_rank(qv, record_store, [(r["pool_idx"], r["input_hash"]) for r in matched], topn))
+        if record_store['dim'] == len(qv):
+            hashes = set(record_store['hashes'])
+            available.update(r['pool_idx'] for r in matched if r['input_hash'] in hashes)
     ranked.sort(key=lambda x: (-x[0], x[1]))
-    return ranked[:topn] or None
+    result = _VectorRanking(ranked[:topn])
+    result.available = available
+    return result or None
 
 
 def axis_ok(axis, want):
@@ -165,6 +177,7 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
     scored.sort(key=lambda x: -x[0])
     via = "bm25"
     semantic_ids = set()
+    lexical_only = {}
     if mode in ("vec", "hybrid"):
         try:
             if document_sources is None:
@@ -180,15 +193,20 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
                 scored = vr + [(s, i) for s, i in scored if pool[i]["path"].startswith("rec:") and i not in semantic_ids]
             else:
                 topn = cfg.get("embed", {}).get("topn", 100)
-                fused = rrf([[i for _, i in scored[:topn]], [i for _, i in vr[:topn]]],
-                            cfg.get("embed", {}).get("rrf_k", 60),
-                            weights or cfg.get("embed", {}).get("weights", [1, 1]))
-                scored = fused
+                rrf_k = cfg.get("embed", {}).get("rrf_k", 60)
+                lexical = [i for _, i in scored[:topn]]
+                scored = rrf([lexical, [i for _, i in vr[:topn]]], rrf_k,
+                             weights or cfg.get("embed", {}).get("weights", [1, 1]))
+                available = getattr(vr, 'available', semantic_ids)
+                lexical_only = {i: 1.0 / (rrf_k + rank) for rank, i in enumerate(lexical, 1) if i not in available}
     # 복사본(내용 해시 동일)은 한 칸으로 접고 가장 최신 것만 보인다
     from .embed import content_key
     groups, order = {}, []
+    adjusted = {}
     for s_, i in scored:
         key = content_key(pool[i])
+        if lexical_only:
+            adjusted[key] = max(adjusted.get(key, float('-inf')), lexical_only.get(i, s_))
         if key not in groups:
             groups[key] = [s_, i, 0]
             order.append(key)
@@ -197,6 +215,12 @@ def search(query, k=8, axis=None, per_file=2, chunks=None, cfg=None, now=None,
             g[2] += 1
             if pool[i]["mtime"] > pool[g[1]]["mtime"]:
                 g[1] = i
+    if lexical_only:
+        # 복사본 중 벡터가 있는 대표 행은 기존 점수와 동점 순서를 보존한다.
+        for key, group in groups.items():
+            if group[1] not in available:
+                group[0] = adjusted[key]
+        order.sort(key=lambda key: -groups[key][0])
     out, cnt = SearchResults(), Counter()
     out.document_sources = document_sources
     for key in order:

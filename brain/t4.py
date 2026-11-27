@@ -12,6 +12,7 @@ from . import DATA, ROOT
 from . import conv
 
 QPATH = os.path.join(ROOT, "tests", "t4_questions.json")
+HOLDOUT_PATH = os.path.join(ROOT, "tests", "t4_holdout.json")
 
 
 def load_questions(path=QPATH):
@@ -108,7 +109,9 @@ def run(*a, **kw):
 
 def _run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus=None, all_corpus=None, log=print,
          qpath=None, tag=""):
-    qs = load_questions(qpath or QPATH)
+    question_sets = [(qpath or QPATH, load_questions(qpath or QPATH))]
+    if not qpath and os.path.isfile(HOLDOUT_PATH):
+        question_sets.append((HOLDOUT_PATH, load_questions(HOLDOUT_PATH)))
     t0 = time.time()
     corpus = corpus or conv.Corpus()
     if with_all and all_corpus is None:
@@ -120,6 +123,32 @@ def _run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus
     from .indexer import record_chunks
     from . import load_config
     nch = record_chunks(load_config())
+    reports = [_evaluate(path, qs, days, k, modes, with_all, corpus, all_corpus, nch) for path, qs in question_sets]
+    rep = reports[0]
+    md = render(rep)
+    if len(reports) == 2:
+        holdout = reports[1]
+        rep['holdout'] = holdout
+        comparison = ['# 조정셋과 보류셋 비교', '', '| 갈래 | 방식 | 조정셋 | 보류셋 |',
+                      '|---|---|---|---|']
+        for group, tune in rep['summary'].items():
+            for mode, result in tune.items():
+                if mode != 'n':
+                    comparison.append('| %s | %s | %s | %s |' % (group, mode, result, holdout['summary'][group][mode]))
+        md = '\n'.join(comparison) + '\n\n' + md + '\n' + render(holdout)
+    rep['sec'] = round(time.time() - t0, 1)
+    out_dir = out_dir or os.path.join(DATA, "t4")
+    os.makedirs(out_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S") + (("-" + tag) if tag else "")
+    with open(os.path.join(out_dir, "t4-%s.json" % stamp), "w", encoding="utf-8") as f:
+        json.dump(rep, f, ensure_ascii=False, indent=1)
+    with open(os.path.join(out_dir, "t4-%s.md" % stamp), "w", encoding="utf-8") as f:
+        f.write(md)
+    return rep, md
+
+
+def _evaluate(qpath, qs, days, k, modes, with_all, corpus, all_corpus, nch):
+    t0 = time.time()
     gw = gold_windows(qs, all_corpus or corpus)
     rows = []
     for q in qs:
@@ -141,19 +170,11 @@ def _run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus
             rec["res"]["bm25_all"] = {"pos": pos, "loose": loose, "win": win}
         rows.append(rec)
     rep = {"made_at": time.strftime("%Y-%m-%d %H:%M"), "k": k, "days": days, "corpus": corpus.meta,
-           "questions": os.path.relpath(qpath or QPATH, ROOT),
+           "questions": os.path.relpath(qpath, ROOT),
            "corpus_all": all_corpus.meta if all_corpus else None, "record_rows": len(nch), "rows": rows,
            "sec": round(time.time() - t0, 1)}
     rep["summary"] = summarize(rows, list(modes) + (["bm25_all"] if with_all else []))
-    out_dir = out_dir or os.path.join(DATA, "t4")
-    os.makedirs(out_dir, exist_ok=True)
-    stamp = time.strftime("%Y%m%d-%H%M%S") + (("-" + tag) if tag else "")
-    with open(os.path.join(out_dir, "t4-%s.json" % stamp), "w", encoding="utf-8") as f:
-        json.dump(rep, f, ensure_ascii=False, indent=1)
-    md = render(rep)
-    with open(os.path.join(out_dir, "t4-%s.md" % stamp), "w", encoding="utf-8") as f:
-        f.write(md)
-    return rep, md
+    return rep
 
 
 def summarize(rows, modes):

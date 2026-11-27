@@ -9,6 +9,7 @@ from .text import tokenize
 
 _STORE_CACHE = {}
 _DOCUMENT_CACHE = {}
+SIMILARITY_THRESHOLD = .55
 
 
 def _stamp(path):
@@ -153,12 +154,21 @@ def resolve_seed(seed, candidates):
     return rows
 
 
-def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_sec=.2, return_reason=False,
+def rank_neighbors(seeds, candidates, k=6, threshold=SIMILARITY_THRESHOLD, block_size=64, budget_sec=.2, return_reason=False,
                    *, contents=None):
-    """정규화된 출발 조각과 후보 저장 행의 최대 내적을 사용한다. 전체 쌍 행렬은 만들지 않는다."""
+    """정규화된 출발 조각과 후보 저장 행의 최대 내적을 사용한다."""
     from .search import bm25_rank
     identity = {(r['source'], r['key']) for r in seeds}
     seed_vectors = [s for s in seeds if s.get('vector') is not None]
+
+    def expired():
+        return time.monotonic() - started > budget_sec
+
+    def check_budget():
+        if expired():
+            raise TimeoutError
+
+    timeout = ([], 'display_budget') if return_reason else []
     if seed_vectors:
         # 출발점마다 복사본을 거른 뒤 타이머를 시작한다. annotate는 이 준비 시간도 공용 예산에서 차감한다.
         copies = {text_hash(clean_body(r['text']).strip()) for r in seeds}
@@ -178,10 +188,6 @@ def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_
 
         started = time.monotonic()
 
-        def check_budget():
-            if time.monotonic() - started > budget_sec:
-                raise TimeoutError
-
         copies = {content(r) for r in seeds}
         pool = []
         try:
@@ -192,7 +198,7 @@ def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_
                         and not row.get('skip') and content(row) not in copies):
                     pool.append(row)
         except TimeoutError:
-            return ([], 'display_budget') if return_reason else []
+            return timeout
     scores = []
     reason = None
     def signature(row):
@@ -204,49 +210,70 @@ def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_
         import numpy as np
     except ImportError:
         np = None
-    matrices = {key: np.asarray(vectors, dtype=np.float32) if np is not None else vectors
-                for key, vectors in groups.items()}
     missing = []
-    for start in range(0, len(pool) if seed_vectors else 0, block_size):
-        if time.monotonic() - started > budget_sec:
-            reason = 'display_budget'
-            break
-        block = {}
-        for i in range(start, min(start + block_size, len(pool))):
-            r = pool[i]
-            key = signature(r)
-            if r.get('vector') is not None and key in groups:
-                block.setdefault(key, []).append(i)
+    group_starts = {}
+
+    if seed_vectors and np is not None:
+        if expired():
+            return timeout
+        indices_by_signature = {}
+        for i, row in enumerate(pool):
+            key = signature(row)
+            if row.get('vector') is not None and key in groups:
+                indices_by_signature.setdefault(key, []).append(i)
+                group_starts.setdefault((i // block_size, key), i)
             else:
                 missing.append(i)
-        for key, indices in block.items():
-            if np is not None:
-                matrix = np.asarray([pool[i]['vector'] for i in indices], dtype=np.float32)
-                values = np.einsum('ij,kj->ik', matrix, matrices[key]).max(axis=1)
+        for key, indices in indices_by_signature.items():
+            # Keep the same float32 contraction as the former numpy blocks.
+            vectors = [pool[i]['vector'] for i in indices]
+            if all(isinstance(v, memoryview) and v.format == 'f' and v.c_contiguous
+                   and v.shape == (key[2],) for v in vectors):
+                matrix = np.frombuffer(b''.join(vectors), dtype=np.float32).reshape(len(indices), key[2])
             else:
-                values = [max(sum(map(mul, seed, pool[i]['vector'])) for seed in groups[key]) for i in indices]
+                matrix = np.asarray(vectors, dtype=np.float32)
+            seeds_matrix = np.asarray(groups[key], dtype=np.float32)
+            values = np.einsum('ij,kj->ik', matrix, seeds_matrix).max(axis=1)
             for i, score in zip(indices, values):
                 if score >= threshold:
                     scores.append((float(score), i, 'vec'))
-    if not reason and (not seed_vectors or missing):
+    elif seed_vectors:
+        for i, row in enumerate(pool):
+            if i % block_size == 0 and expired():
+                return timeout
+            key = signature(row)
+            if row.get('vector') is not None and key in groups:
+                score = max(sum(map(mul, seed, row['vector'])) for seed in groups[key])
+                if score >= threshold:
+                    scores.append((float(score), i, 'vec'))
+            else:
+                missing.append(i)
+    if not seed_vectors or missing:
         indices = missing if seed_vectors else range(len(pool))
         reason = 'candidate_vector_unavailable' if seed_vectors else 'seed_vector_unavailable'
         query = ' '.join(s.get('heading', '') + ' ' + s['text'] for s in seeds)
-        if seed_vectors:
-            ranked = bm25_rank(query, [tokenize(pool[i]['text']) for i in indices])
-        else:
-            try:
-                tokens = []
-                for i in indices:
+        try:
+            tokens = []
+            for offset, i in enumerate(indices):
+                if not seed_vectors or offset % block_size == 0:
                     check_budget()
-                    r = pool[i]
-                    tokens.append(tokenize(r.get('heading', '') + ' ' + r['text']))
-                ranked = bm25_rank(query, tokens, check_budget=check_budget)
-                check_budget()
-            except TimeoutError:
-                return ([], 'display_budget') if return_reason else []
+                r = pool[i]
+                text = r['text'] if seed_vectors else r.get('heading', '') + ' ' + r['text']
+                tokens.append(tokenize(text))
+            ranked = bm25_rank(query, tokens, check_budget=check_budget)
+            check_budget()
+        except TimeoutError:
+            return timeout
         scores.extend((score, indices[i], 'bm25') for score, i in ranked)
-    scores.sort(key=lambda item: (item[2] != 'vec', -item[0], pool[item[1]]['source'], pool[item[1]]['key'], pool[item[1]].get('start', 0)))
+
+    def sort_key(item):
+        score, i, via = item
+        row = pool[i]
+        # Exact ties used to follow block order, then signature insertion order within a block.
+        first = group_starts.get((i // block_size, signature(row)), i) if group_starts and via == 'vec' else i
+        return via != 'vec', -score, row['source'], row['key'], row.get('start', 0), first, i
+
+    scores.sort(key=sort_key)
     out, seen, seen_text = [], set(), set()
     for score, i, via in scores:
         row = pool[i]
@@ -258,6 +285,8 @@ def rank_neighbors(seeds, candidates, k=6, threshold=.55, block_size=64, budget_
         out.append(dict({key: value for key, value in row.items() if key != 'vector'}, score=score, via=via, reason=reason))
         if len(out) >= k:
             break
+    if seed_vectors and expired():
+        return timeout
     return (out, reason) if return_reason else out
 
 

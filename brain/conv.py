@@ -16,7 +16,9 @@ import math
 import os
 import pickle
 import re
+import signal
 import subprocess
+import sys
 import time
 import hashlib
 import uuid
@@ -842,8 +844,10 @@ def ce_server_start(cfg=None, wait=True, *, started=None):
     _CE_PROCESSES.add(process)
     if started is not None:
         started.append(process)
-    if not wait:
-        return True
+    return not wait or _ce_wait(rc)
+
+
+def _ce_wait(rc):
     t0 = time.time()
     while time.time() - t0 < rc["start_wait_sec"]:
         if ce_alive(rc):
@@ -867,6 +871,81 @@ def ce_server_stop(*, processes=None):
                 continue
         _CE_PROCESSES.discard(process)
     return stopped
+
+
+def _ce_start_time(pid):
+    """PID가 재사용되어도 구별할 수 있는 운영체제의 프로세스 시작 시각."""
+    try:
+        if sys.platform == 'darwin':
+            import ctypes
+
+            class BSDInfo(ctypes.Structure):
+                # <sys/proc_info.h>의 proc_bsdinfo. 끝의 두 필드는 초와 마이크로초다.
+                _fields_ = [('flags_and_ids', ctypes.c_uint32 * 12), ('names', ctypes.c_char * 48),
+                            ('file_and_job_info', ctypes.c_uint32 * 6),
+                            ('start_sec', ctypes.c_uint64), ('start_usec', ctypes.c_uint64)]
+
+            info = BSDInfo()
+            proc_pidinfo = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidinfo
+            proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+            length = proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if length == ctypes.sizeof(info):
+                return '%d.%06d' % (info.start_sec, info.start_usec)
+        elif sys.platform.startswith('linux'):
+            with open('/proc/%d/stat' % pid, encoding='utf-8') as f:
+                ticks = f.read().rsplit(')', 1)[1].split()[19]  # field 22, in clock ticks
+            with open('/proc/sys/kernel/random/boot_id', encoding='ascii') as f:
+                return f.read().strip() + ':' + ticks
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
+
+
+def ce_saved_server(action, cfg=None):
+    """별도 CLI 호출 사이에서 start가 남긴 서버 식별을 사용한다."""
+    import fcntl
+
+    rc = ce_cfg(cfg)
+    path = os.path.splitext(CE_LOG)[0] + '.json'
+    try:
+        if action == 'start':
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + '.lock', 'a', opener=private_open) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with open(path, encoding='utf-8') as f:
+                    saved = json.load(f)
+            except (OSError, ValueError):
+                saved = {}
+            if not isinstance(saved, dict):
+                saved = {}
+            pid, started_at = saved.get('pid'), saved.get('started_at')
+            matches = (type(pid) is int and 1 < pid <= 0x7fffffff and isinstance(started_at, str)
+                       and bool(started_at) and _ce_start_time(pid) == started_at)
+            if action == 'stop':
+                if not matches:
+                    return False
+                os.kill(pid, signal.SIGTERM)
+                return True
+            if matches:
+                return ce_alive(rc) or _ce_wait(rc)
+            started = []
+            if not ce_server_start(cfg, wait=False, started=started):
+                return False
+            if not started:  # 이미 준비된 서버는 이 호출이 시작한 서버가 아니다.
+                return True
+            process = started[0]
+            try:
+                started_at = _ce_start_time(process.pid)
+                if not started_at:
+                    raise OSError('프로세스 시작 시각 확인 실패')
+                _atomic(path, json.dumps(dict(pid=process.pid, started_at=started_at)))
+            except OSError:
+                ce_server_stop(processes=started)
+                return False
+            return _ce_wait(rc)
+    except OSError:
+        return False
 
 
 def parse_rerank(response, count, *, strict=True, error='ce_response'):

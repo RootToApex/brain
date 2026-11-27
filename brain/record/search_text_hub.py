@@ -9,14 +9,13 @@ compare: 같은 원문에서 context(전/후), search_text의 CE 점수를 표�
 import argparse
 import copy
 import json
-import math
 from pathlib import Path
 import random
 import sqlite3
 import sys
 from urllib.parse import quote
 
-sys.path.insert(0, str(Path.cwd()))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from brain import load_config
 from brain.record import cfg as record_cfg
@@ -92,15 +91,13 @@ def fill(con, c, args):
 
 
 def score(query, documents, cfg, batch=16):
+    from brain.conv import parse_rerank
     from brain.record.inject_vec import _ce_scores
     result = []
     for start in range(0, len(documents), batch):
         docs = documents[start:start + batch]
         response = _ce_scores(query, docs, cfg, 120)
-        scores = {int(item['index']): float(item['relevance_score']) for item in response['results']}
-        if (len(response['results']) != len(docs) or set(scores) != set(range(len(docs)))
-                or not all(math.isfinite(v) for v in scores.values())):
-            raise ValueError('재정렬 응답 수/점수 오류')
+        scores = parse_rerank(response, len(docs), error='재정렬 응답 수/점수 오류')
         result.extend(scores[i] for i in range(len(docs)))
     return result
 
@@ -169,9 +166,12 @@ def main(argv=None):
                     default=['none', 'short', 'full'])
     args = ap.parse_args(argv)
     db_path = Path(args.db).expanduser().resolve()
+    c = record_cfg()
+    if args.action == 'fill' and db_path == Path(c['db']).expanduser().resolve():
+        ap.error('fill에는 운영 기록 DB를 사용할 수 없다. 사본을 지정해야 한다.')
     if not db_path.is_file():
         ap.error('--db에는 이미 준비된 사본 DB 파일이 필요하다.')
-    c = dict(record_cfg(), db=str(db_path))
+    c = dict(c, db=str(db_path))
     if args.action == 'fill':
         con = connect(c['db'])
     else:

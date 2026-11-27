@@ -180,7 +180,7 @@ class SearchFixTests(unittest.TestCase):
             results = search.search('사과', axis='문서', cfg=cfg, qvec=[1, 0])
             self.assertEqual(load_chunks.call_count, 1)
             self.assertEqual(load_store.call_count, 1)
-            for ticks, sizes in [([0] * 7, [1, 1]), ([0, 0, 0, 0, 1, 1, 2], [1, 0])]:
+            for ticks, sizes in [([0] * 10, [1, 1]), ([0, 0, 0, 0, 0, 1, 1, 2], [1, 0])]:
                 load_chunks.reset_mock()
                 load_store.reset_mock()
                 with patch.object(related.time, 'monotonic', side_effect=iter(ticks + [2] * 10)):

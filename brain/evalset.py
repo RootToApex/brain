@@ -73,16 +73,17 @@ def evaluate(regen=False, k=5, log=print):
     rows = []
     qvecs = [query_vector(q["q"], cfg) for q in qs]
     for name, mode, w in configs:
-        hits, rr = 0, 0.0
+        hits, file_hits, rr = 0, 0, 0.0
         for q, qv in zip(qs, qvecs):
             rs = search(q["q"], k, chunks=chunks, cfg=cfg, mode=mode, qvec=qv, weights=w)
             pos = next((i for i, r in enumerate(rs, 1) if r["key"] in q["keys"]), None)
             if pos:
                 hits += 1
                 rr += 1.0 / pos
-        rows.append((name, hits / len(qs), rr / len(qs)))
+            file_hits += any(r['path'] == q['path'] for r in rs)
+        rows.append((name, hits / len(qs), file_hits / len(qs), rr / len(qs)))
         log("  %s 완료" % name)
-    lines = ["| 방식 | recall@%d | MRR |" % k, "|---|---|---|"]
-    for name, rc, m in rows:
-        lines.append("| %s | %.3f | %.3f |" % (name, rc, m))
+    lines = ["| 방식 | 해시 recall@%d | 파일 recall@%d | MRR |" % (k, k), "|---|---|---|---|"]
+    for name, rc, file_rc, m in rows:
+        lines.append("| %s | %.3f | %.3f | %.3f |" % (name, rc, file_rc, m))
     return "\n".join(lines), len(qs)

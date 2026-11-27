@@ -43,9 +43,9 @@ def main(argv=None):
     ca = sp.add_parser("claude-app-docs", help="claude.ai 프로젝트·메모리를 Markdown 문서로 내보내기")
     ca.add_argument("export_dir")
     ca.add_argument("out_dir")
-    t4 = sp.add_parser("t4", help="검색 시험(tests/t4_questions.json)")
+    t4 = sp.add_parser("t4", help="검색 시험(기본 조정셋과 보류셋 비교)")
     t4.add_argument("--modes", default="rg,bm25", help="rg,bm25,vec,hybrid,ce")
-    t4.add_argument("--qs", help="질문셋 경로(기본 tests/t4_questions.json, 새 검증 = tests/t4_holdout.json)")
+    t4.add_argument("--qs", help="지정한 질문셋만 평가")
     t4.add_argument("--no-all", action="store_true", help="bm25_all(남은 대화 전부 BM25 참고) 생략")
     t4.add_argument("--tag", default="", help="보고서 파일 이름 꼬리표")
     ev = sp.add_parser("eval", help="검색 평가(recall@5·MRR) — data/eval_queries.json 재사용")
@@ -97,8 +97,25 @@ def main(argv=None):
                     print(fmt(r))
         if args.json:
             print(json.dumps(rs, ensure_ascii=False))
-        elif not rs:
-            print("(결과 없음)")
+        else:
+            if not rs:
+                print("(결과 없음)")
+            paths = list(dict.fromkeys(r['via'] for r in rs if r.get('via')))
+            if args.mode == 'vec' and 'vec' in paths:
+                from .related import SIMILARITY_THRESHOLD
+                vectors = [r for r in rs if r.get('via') == 'vec']
+                if args.source == 'conv':
+                    from .conv import OWNER_BOOST
+                    low = all(
+                        r['score'] < SIMILARITY_THRESHOLD * (
+                            OWNER_BOOST if r['role'] == 'user' and r.get('source') != 'claude_app' else 1.0)
+                        for r in vectors
+                    )
+                else:
+                    low = max(r['score'] for r in vectors) < SIMILARITY_THRESHOLD
+                if low:
+                    print("(유사도 낮음)")
+            print("(via: %s)" % (", ".join(paths) or "없음"))
     elif args.cmd == 'related':
         from .related import related, fmt_related
         try:
@@ -124,9 +141,10 @@ def main(argv=None):
         from . import conv
         cfg = load_config()
         if args.action == "start":
-            print("재정렬 서버 %s" % ("준비됨" if conv.ce_server_start(cfg) else "못 띄움(모델 파일·llama-server 확인)"))
+            print("재정렬 서버 %s" % ("준비됨" if conv.ce_saved_server('start', cfg) else "못 띄움(모델 파일·llama-server 확인)"))
         elif args.action == "stop":
-            print("재정렬 서버 %s" % ("내림" if conv.ce_server_stop() else "떠 있지 않음"))
+            print("재정렬 서버 %s" % ("종료 신호 보냄" if conv.ce_saved_server('stop', cfg)
+                                      else "중단하지 않음(시작 기록의 프로세스 식별 또는 종료 권한 확인 실패)"))
         else:
             print("재정렬 서버 %s · %s" % ("떠 있음" if conv.ce_alive(conv.ce_cfg(cfg)) else "꺼짐", conv.ce_cfg(cfg)["url"]))
     elif args.cmd == "t4":
