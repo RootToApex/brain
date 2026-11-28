@@ -180,8 +180,7 @@ def _record(con, c, allowed_ids, r, at, key):
         props["원문 생략"] = "__YES__"
         props["원문 생략 사유"] = "시크릿 의심 파일 커밋 제외: " + ", ".join(r["excluded"])
     body += "\n\n## ConfigChange 기록\n" + ("\n".join("- %s %s %s" % (x["ts"][:19], x["source"] or "", x["file_path"] or "") for x in chg) or "- 없음")
-    st = enqueue(con, c, key, "create", "decision", c["notion"]["decision_ds"], props, body, None,
-                 "~/.claude git %s" % r["commit"][:10], allowed_ids)
+    st = enqueue(con, c, key, "create", "decision", c["notion"]["decision_ds"], props, body, None, allowed_ids)
     if st not in ("기록", "중복 요청"):
         raise RuntimeError("설정 변경 행 기록 실패: %s" % st)
     con.execute("UPDATE config_changes SET commit_hash=? WHERE ts>=? AND ts<=? AND commit_hash IS NULL", (r["commit"], t0, t1))

@@ -239,7 +239,7 @@ def _guarded_relay(cmd, prompt, timeout, kind="notion"):
     gc = _guard(kind)
     try:
         r = _relay_stream(_run(cmd, prompt, timeout))
-    except Exception as e:
+    except Exception:
         _note(gc, kind, None, False)
         raise
     _note(gc, kind, r.get("rate"), True)

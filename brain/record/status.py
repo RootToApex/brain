@@ -8,7 +8,7 @@ import stat
 import time
 from contextlib import contextmanager
 
-from . import DEFAULTS, local, parse_ts, today
+from . import DEFAULTS, local, today
 from .db import counter
 
 REQUESTION_KEY = "requestion_v2"  # rows.requestion_check 가 올린다(옛 카운터 requestion 과 분리)

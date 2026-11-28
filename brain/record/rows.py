@@ -7,7 +7,6 @@ import json
 import re
 
 from . import now_iso, parse_ts, today
-from .check import check_payload
 from .db import bump, changelog, tx
 from .local import props as row_props
 from ..text import jaccard, trigrams
@@ -445,7 +444,7 @@ def similar(con, db, text, thr=0.6, title=None, c=None):
     return best[1] if best[0] >= thr else None
 
 
-def enqueue(con, c, key, op, db, target, props, content, cand_id, location_s, allowed_ids, source_text=None):
+def enqueue(con, c, key, op, db, target, props, content, cand_id, allowed_ids, source_text=None):
     """기존 설정 이력·GitHub 갱신·주간 검토 호출을 로컬 기록 함수로 연결한다."""
     return write_local_row(con, key, op, db, props, content, cand_id, target=target)
 
@@ -867,7 +866,7 @@ def plan_rows(con, c, allowed_ids):
                 sim = None
             if sim:
                 review(props, "중복 의심: %s" % sim["display_id"])
-            target = resolve_target(con, cand["kind"], data, props)
+            resolve_target(con, cand["kind"], data, props)
             content = body_md(con, cand, paths)
             st = write_local_row(con, cand["req_key"], "create", db, props, content, cand["id"])
             if st == "기록" and (near_row or sim):

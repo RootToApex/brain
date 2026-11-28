@@ -70,7 +70,7 @@ def decide(row_props, gs, runner=None):
     return up, "GitHub 닫힘(완료) — 끝남 기준이 기계 판정 형식이 아님(자연어)", None
 
 
-def sync_github(con, c, runner=None, enqueue_fn=None):
+def sync_github(con, c, runner=None):
     """로컬 할 일 중 GitHub 링크가 있는 행 → 상태 비교 → 바뀐 것만 로컬 원본 갱신(노션 호출 없음)."""
     from .rows import enqueue
     from .send import allow_ids
@@ -102,7 +102,7 @@ def sync_github(con, c, runner=None, enqueue_fn=None):
             stats["검토"] += 1
         key = "gh:%s:%s:%s" % (r["page_id"], up["GitHub 상태 사본"], up.get("상태", ""))
         with tx(con):
-            enqueue(con, c, key, "update", "todo", r["page_id"], up, None, None, url, ids)
+            enqueue(con, c, key, "update", "todo", r["page_id"], up, None, None, ids)
             if ev:
                 changelog(con, ev, r["page_id"], {"github": gs})
         stats["갱신"] += 1

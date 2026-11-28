@@ -189,19 +189,6 @@ def release_reordered(con):
     return n
 
 
-def _brief(st):
-    if not isinstance(st, dict):
-        return str(st)
-    parts = []
-    for db, v in st.items():
-        if isinstance(v, dict):
-            parts.append("%s 새%d 바뀜%d 오너%d 삭제%d" % (db, v.get("new", 0), v.get("changed", 0), v.get("owner_edit", 0),
-                                                    v.get("deleted", 0)))
-        else:
-            parts.append("%s=%s" % (db, v))
-    return " · ".join(parts)
-
-
 def _sync_vectors(con, c, res):
     if not c.get("vectors", True) and not c.get('semantic_tick', False):
         return True

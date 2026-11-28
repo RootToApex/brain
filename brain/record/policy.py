@@ -18,7 +18,7 @@ import time
 from . import log, now_iso, parse_ts, today
 from .check import check_payload
 from .db import changelog, meta_get, meta_set, tx
-from .notion import T_CREATE, T_UPDATE, NotionError, create_pages, relay, update_page
+from .notion import T_UPDATE, NotionError, create_pages, relay, update_page
 
 KEY = "policy:ACME"
 REVIEW_RECHECK_SEC = 24 * 60 * 60

@@ -348,8 +348,7 @@ def find_missed(con, c, cost_box, model=None, days=7, batch=None, limit=None, si
                                 (key, kind, cand["quote"], m["uuid"], m["session_id"], m["ts"],
                                  json.dumps(x, ensure_ascii=False), json.dumps(["주간 검토"], ensure_ascii=False), now_iso()))
                     cid = con.execute("SELECT id FROM candidates WHERE req_key=?", (key,)).fetchone()["id"]
-                stt = enqueue(con, c, props["기록 키"], "create", db, "local", props, "## 인용\n> " + cand["quote"], cid,
-                              m["file"] if "file" in m else "", None)
+                stt = enqueue(con, c, props["기록 키"], "create", db, "local", props, "## 인용\n> " + cand["quote"], cid, None)
                 if cid is not None and stt != "조건 부족":
                     con.execute("UPDATE candidates SET status=? WHERE id=?", ("행됨" if stt in ("기록", "중복 요청") else stt, cid))
                 if stt == "기록":

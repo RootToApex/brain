@@ -50,7 +50,7 @@ class RecordGuardTests(Base):
                  "다음 행동": nxt, "끝남 기준": done, "상태": "열림"}
         rows.review(props, "원문 확인", owner="관문시험")
         props.update(extra)
-        self.assertEqual(rows.enqueue(self.con, self.c, key, "create", "todo", "local", props, "원문 본문", None, "시험", set()), "기록")
+        self.assertEqual(rows.enqueue(self.con, self.c, key, "create", "todo", "local", props, "원문 본문", None, set()), "기록")
         return dict(self.con.execute("SELECT * FROM records WHERE record_key=?", (key,)).fetchone())
 
     def test_capture_without_candidate_preserves_verbatim_without_new_rows(self):
@@ -107,7 +107,7 @@ class RecordGuardTests(Base):
                 key = str(i)
                 cid = self.candidate(key, kind="할 일")
                 p = {"제목": key, "내용": "원문", "근거": "시험", "다음 행동": nxt, "끝남 기준": done}
-                result = rows.enqueue(self.con, self.c, key, "create", "todo", "local", p, "본문", cid, "시험", set())
+                result = rows.enqueue(self.con, self.c, key, "create", "todo", "local", p, "본문", cid, set())
                 complete = bool(nxt.strip() and done.strip())
                 self.assertEqual(result, "기록" if complete else "조건 부족")
                 self.assertEqual(self.con.execute("SELECT COUNT(*) FROM records WHERE record_key=?", (key,)).fetchone()[0], int(complete))
@@ -207,15 +207,15 @@ class RecordGuardTests(Base):
         before = local.get(self.con, did)
         up = {"상태": "기다림", "시작 조건": "승인"}
         self.assertEqual(check.missing_fields("todo", dict(up, 근거="시험"), "update"), ["다음 행동", "끝남 기준"])
-        self.assertEqual(rows.enqueue(self.con, self.c, "invalid-update", "update", "todo", did, up, "", None, "시험", set()), "조건 부족")
+        self.assertEqual(rows.enqueue(self.con, self.c, "invalid-update", "update", "todo", did, up, "", None, set()), "조건 부족")
         self.assertEqual(local.get(self.con, did), before)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM queue").fetchone()[0], 0)
         up.update({"다음 행동": "실행", "끝남 기준": "완료"})
-        self.assertEqual(rows.enqueue(self.con, self.c, "valid-update", "update", "todo", did, up, "", None, "시험", set()), "기록")
+        self.assertEqual(rows.enqueue(self.con, self.c, "valid-update", "update", "todo", did, up, "", None, set()), "기록")
         after = local.get(self.con, did)
         self.assertEqual(after["status"], "기다림")
         self.assertEqual(json.loads(after["props"])["근거"], "시험")
-        self.assertEqual(rows.enqueue(self.con, self.c, "remove-condition", "update", "todo", did, {"시작 조건": " "}, "", None, "시험", set()), "조건 부족")
+        self.assertEqual(rows.enqueue(self.con, self.c, "remove-condition", "update", "todo", did, {"시작 조건": " "}, "", None, set()), "조건 부족")
         self.assertEqual(local.get(self.con, did), after)
 
     def test_wait_command_transition_and_open(self):

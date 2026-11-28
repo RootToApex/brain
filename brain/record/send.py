@@ -16,7 +16,6 @@ from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, NotionErr
 
 AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시각:start", "기록 키", "출처", "원문 생략",
             "원문 생략 사유", "포착 경로"}
-DB_NAME = {"decision": "결정", "todo": "할 일", "knowledge": "지식"}
 UNCERTAIN_ROUNDS = "notion_uncertain_rounds:"
 CONFIRMED_REJECTION = "확정 거부"
 

@@ -12,7 +12,7 @@ import sys
 import time
 import tempfile
 
-from . import cfg, log, now_iso, parse_ts
+from . import cfg, log, now_iso
 from .db import connect
 
 

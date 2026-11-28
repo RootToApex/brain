@@ -11,10 +11,7 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
 from contextlib import contextmanager
 
@@ -252,14 +249,6 @@ def _read(p, n=None):
         return t[:n] if n else t
     except OSError:
         return ""
-
-
-def load_rule_corpus(cfg):
-    """{출처이름: 본문} — ~/.claude/CLAUDE.md + skills/*/SKILL.md"""
-    corp = {"CLAUDE.md": _read(cfg["global_claude_md"])}
-    for p in sorted(glob.glob(expand(cfg["global_skills_glob"]))):
-        corp["skill:" + os.path.basename(os.path.dirname(p))] = _read(p)
-    return corp
 
 
 def _norm(s):

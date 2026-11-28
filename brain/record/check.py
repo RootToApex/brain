@@ -6,8 +6,6 @@
 허용 목록: 대상 ID 가 목록 밖이면 '대상 거부'(호출 안 함).
 """
 import datetime
-import json
-import os
 import re
 
 # 비밀 탐지 패턴 일부는 gitleaks(https://github.com/gitleaks/gitleaks)의 기본 규칙에서 옮겼다. 허가 고지:

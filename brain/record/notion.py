@@ -270,13 +270,6 @@ def rows_by_keys(c, db, keys, cost_box=None):
     return [r for r in rows if r.get("기록 키") in ks]
 
 
-def rows_query(c, ds, flt, limit=100, cost_box=None):
-    args = {"data": {"mode": "rows", "data_source_url": "collection://" + ds, "filter": flt, "limit": limit}}
-    calls = relay(c, T_QUERY, args, cost_box=cost_box)
-    d = jresult(calls[0]["result"])
-    return d.get("results", []), bool(d.get("has_more"))
-
-
 def read_view(c, view_url, cost_box=None, page_size=50):
     """view 모드로 끝까지(has_more 따라). → (행 목록, 완결 여부)."""
     args = {"data": {"mode": "view", "view_url": view_url, "page_size": page_size}}

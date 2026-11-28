@@ -425,7 +425,7 @@ def extract_segment(con, c, seg, mode=None):
         if jobs:
             bump(con, today(), "extract_calls", len(jobs))
     meta = {"cost": 0, "in_tokens": 0, "out_tokens": 0, "calls": len(jobs), "mode": mode}
-    items, unres_raw, allmap = [], [], {}
+    items, unres_raw = [], []
     update_unresolved = False
     for prompt, schema, jm in jobs:
         out, m = run_extract(prompt, schema, model, c["claude_timeout_sec"])

@@ -3,7 +3,7 @@ import json
 import os
 import random
 
-from . import DATA, load_config, short
+from . import DATA, load_config
 from .embed import content_key, query_vector
 from .llm import extract_json, require_llm_enabled, run_claude
 from .search import load_chunks, search
