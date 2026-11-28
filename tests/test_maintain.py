@@ -39,15 +39,30 @@ class T(unittest.TestCase):
         self.assertEqual(c2["kind"], "distinct")
         self.assertEqual(sorted(len(x) for x in c2["clusters"]), [1, 2])
 
-    def test_broken_paths_and_links(self):
+    def test_broken_paths(self):
         with tempfile.TemporaryDirectory() as td:  # td 를 가짜 홈으로
             open(os.path.join(td, "real.md"), "w").write("x")
             os.mkdir(os.path.join(td, "Dev"))
-            text = ("see ~/real.md and ~/real.md:12 and ~/gone/missing.md.\n[[Feedback_A]] [[nope-link]]\n"
+            text = ("see ~/real.md and ~/real.md:12 and ~/gone/missing.md.\n"
                     "경로 ~/Dev에서 와 ~/ 단독 ~/Dev/x.md#앵커")
-            bp, bl = M.broken_refs(text, {M._lk("feedback-a")}, home=td)
-            self.assertEqual(bp, ["~/gone/missing.md", "~/Dev/x.md"])
-            self.assertEqual(bl, ["nope-link"])  # Feedback_A 는 _→- 정규화로 일치
+            self.assertEqual(M.broken_refs(text, home=td), ["~/gone/missing.md", "~/Dev/x.md"])
+
+    def test_broken_refs_ignore_record_links_note_links_and_path_fragments(self):
+        cases = (
+            "[[DEC-1]] [[TSK-2]] [[KNW-3]]",
+            "[[메모]] [[긴-이름|별칭]]",
+            "예: `~/rec-`, ~/archive/_log/2026-01-02_폴더정리_, "
+            "~/.claude· ~/.claude·/Library ~/Developer·폴더",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            for text in cases:
+                with self.subTest(text=text):
+                    self.assertEqual(M.broken_refs(text, home=td), [])
+
+    def test_broken_refs_keep_missing_complete_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            paths = ["~/old-preview", "~/.claude/skills/_bak-old/"]
+            self.assertEqual(M.broken_refs(" ".join(paths), home=td), paths)
 
     def test_path_with_korean_particle(self):
         with tempfile.TemporaryDirectory() as td:
@@ -99,9 +114,9 @@ class T(unittest.TestCase):
 
     def test_split_broken(self):
         now = 1_000_000_000
-        B = [{"paths": ["a"], "links": [], "handoff": True, "mtime": 0},
-             {"paths": ["b"], "links": [], "handoff": False, "mtime": now - 86400},
-             {"paths": ["c"], "links": [], "handoff": False, "mtime": now - 90 * 86400}]
+        B = [{"paths": ["a"], "handoff": True, "mtime": 0},
+             {"paths": ["b"], "handoff": False, "mtime": now - 86400},
+             {"paths": ["c"], "handoff": False, "mtime": now - 90 * 86400}]
         act, old = M.split_broken(B, now)
         self.assertEqual((len(act), len(old)), (2, 1))
 
@@ -139,7 +154,7 @@ class T(unittest.TestCase):
              "rules": [{"rule": "아주 긴 규칙 문장 " * 10} for _ in range(5)],
              "rules_covered": [{"theme_id": "t"}] * 3,
              "handoff": [{"path": "/a/b%d.md" % i, "reasons": ["크기 16KB > 15KB"]} for i in range(6)],
-             "broken_refs": [{"paths": ["x"] * 9, "links": [], "handoff": True, "mtime": 0}] * 30}
+             "broken_refs": [{"paths": ["x"] * 9, "handoff": True, "mtime": 0}] * 30}
         st = {"sec": 1, "calls": 4, "max_calls": 8, "cost": 1.2, "deferred": "합침 3묶음"}
         out = M.render_report("2026-10-01", False, P, st, cfg)
         self.assertLessEqual(len(out.encode("utf-8")), cfg["report_max_bytes"])
@@ -266,8 +281,7 @@ class T(unittest.TestCase):
 
     def test_auto_runs_once_with_llm_disabled(self):
         with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
-            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False},
-                      "maintain": {"handoff_glob": os.path.join(td, "*.md")}}
+            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False}}
             with open(os.path.join(td, "index.json"), "w", encoding="utf-8") as fh:
                 json.dump({"records": []}, fh)
             with mock.patch.object(M, "DATA", td), mock.patch.object(M, "load_config", return_value=config), \
@@ -286,8 +300,7 @@ class T(unittest.TestCase):
 
     def test_mechanical_run_preserves_seen_and_done(self):
         with tempfile.TemporaryDirectory(dir=tests.TEST_ROOT) as td:
-            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False},
-                      "maintain": {"handoff_glob": os.path.join(td, "*.md")}}
+            config = {"dupe_jaccard": 0.5, "record": {"llm_extract": False}}
             os.mkdir(os.path.join(td, "maintain"))
             previous = {"seen": {"merge": ["merge-a"], "promote": ["promote-a"]},
                         "done": {"merge-a": "2025-01-01", "promote-a": "2026-09-01"},
@@ -315,7 +328,7 @@ class T(unittest.TestCase):
              "rules": [{"scope": "전역", "project": None, "rule_short": "전역 규칙이다."},
                        {"scope": "프로젝트", "project": "p", "rule_short": "프로젝트 규칙이다."}],
              "rules_covered": [],
-             "broken_refs": [{"paths": ["x"], "links": [], "handoff": True, "mtime": 0}]}
+             "broken_refs": [{"paths": ["x"], "handoff": True, "mtime": 0}]}
         st = {"sec": 1, "calls": 1, "max_calls": 8, "cost": 0.1, "deferred": ""}
         out = M.render_report("2026-10-01", False, P, st, dict(cfg, max_decisions=3))
         self.assertEqual(len([l for l in out.split("\n") if re.match(r"^\d+\. ", l)]), 3)
@@ -464,8 +477,7 @@ class MaintainRegressions(unittest.TestCase):
         self.root = Path(temp.name).resolve()
         self.cfg = dict(M.DEFAULTS, global_claude_md=str(self.root / "CLAUDE.md"),
                         global_skills_glob=str(self.root / "skills/*/SKILL.md"),
-                        themes_file=str(self.root / "themes.json"),
-                        handoff_glob=str(self.root / "Developer/*/HANDOFF/*.md"))
+                        themes_file=str(self.root / "themes.json"))
         self.source_cfg = {"dupe_jaccard": 0.5, "rules_dir": "", "record": {"llm_extract": False},
                            "maintain": self.cfg}
         self.stats = dict(sec=1, calls=0, max_calls=8, cost=0, errors=[])
@@ -665,11 +677,13 @@ class MaintainRegressions(unittest.TestCase):
         self.assertNotIn("project2", report)
 
     def test_broken_refs_skip_legacy_handoff_sources(self):
-        top = self.write("Developer/HANDOFF/top.md", "[[missing]]")
-        self.write("Developer/axis/HANDOFF/nested.md", "[[missing]]")
-        reference = self.write("reference.md", "[[top]] [[nested]]")
-        self.index(reference, top)
-        self.assertEqual(M.broken_ref_proposals(self.cfg), [])
+        top = self.write("Developer/HANDOFF/top.md", "~/missing-top")
+        nested = self.write("Developer/axis/HANDOFF/nested.md", "~/missing-nested")
+        reference = self.write("reference.md", "[[top]] [[nested]] ~/missing-reference")
+        self.index(reference, top, nested)
+        self.assertEqual(M.broken_ref_proposals(), [
+            {"file": str(reference), "paths": ["~/missing-reference"], "mtime": reference.stat().st_mtime},
+        ])
 
     def test_run_and_auto_share_exclusive_lock(self):
         self.index()
@@ -716,7 +730,7 @@ class MaintainRegressions(unittest.TestCase):
 
     def test_details_use_configured_limits(self):
         self.cfg.update(active_days=7, rules_per_week=2)
-        self.proposals["broken_refs"] = [{"file": "note.md", "paths": ["missing"], "links": [],
+        self.proposals["broken_refs"] = [{"file": "note.md", "paths": ["missing"],
                                            "mtime": M.time.time() - 8 * 86400}]
         self.proposals["promote_stats"]["closed"] = [dict(project="p", name="n", score=2, paths=["note.md"])]
         details = M.render_details(str(self.today), False, self.proposals, self.stats, self.cfg)

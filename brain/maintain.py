@@ -46,7 +46,6 @@ DEFAULTS = {
     "global_skills_glob": "~/.claude/skills/*/SKILL.md",
     "global_claude_md": "~/.claude/CLAUDE.md",
     "themes_file": "~/skill-loop/data/themes_merged.json",
-    "handoff_glob": "~/Developer/*/HANDOFF/*.md",
 }
 
 
@@ -160,12 +159,6 @@ def build_dupe_proposals(docs, cfg):
 
 # ───────────────────────── 4. 깨진 참조 ─────────────────────────
 _PATH = re.compile(r"(?<![\w/.])(?:~|/Users/dev)/[^\s`'\"<>()\[\]{}|,;*?$\\]+")
-_LINK = re.compile(r"\[\[([^\[\]\n]+?)\]\]")
-
-
-def _lk(name):
-    """[[링크]]·파일명 비교용 정규화: 소문자, '_' → '-'."""
-    return name.lower().replace("_", "-")
 
 
 def extract_paths(text):
@@ -175,6 +168,8 @@ def extract_paths(text):
         p = re.sub(r"#.*$", "", p)
         p = re.sub(r":\d+(-\d+)?$", "", p)
         if "..." in p or "…" in p or p in ("~", "~/"):
+            continue
+        if p.endswith(("-", "_")) or "·" in p:
             continue
         out.append(p)
     return out
@@ -193,8 +188,8 @@ def path_exists(p, home=None):
     return any(p.endswith(s) and len(p) > len(s) and ex(p[:-len(s)]) for s in _PARTICLES)
 
 
-def broken_refs(text, known_names, home=None):
-    """(깨진 경로 목록, 깨진 [[링크]] 목록). LLM 없이 기계 판정."""
+def broken_refs(text, home=None):
+    """본문에서 존재하지 않는 경로를 찾는다."""
     bp, seen = [], set()
     for p in extract_paths(text):
         if p in seen:
@@ -202,31 +197,16 @@ def broken_refs(text, known_names, home=None):
         seen.add(p)
         if not path_exists(p, home):
             bp.append(p)
-    bl = []
-    for m in _LINK.finditer(text):
-        name = m.group(1).split("|")[0].strip()
-        if name and _lk(name) not in known_names and name not in bl:
-            bl.append(name)
-    return bp, bl
+    return bp
 
 
-def broken_ref_proposals(cfg):
-    """메모의 참조를 점검한다. 읽기 전용 인계 문서는 링크의 대상 이름만 제공한다."""
+def broken_ref_proposals():
+    """인계 문서를 제외한 메모의 경로를 점검한다."""
     from .indexer import document_generation
     with open(os.path.join(document_generation(DATA), "index.json"), encoding="utf-8") as f:
         recs = json.load(f)["records"]
     mem = [r["path"] for r in recs if r["axis"].startswith("memory:")]
     files = sorted({p for p in mem if "HANDOFF" not in p.split(os.sep)})
-    handoff_glob = expand(cfg["handoff_glob"])
-    handoff = glob.glob(handoff_glob)
-    nested = "*/HANDOFF/*.md"
-    if handoff_glob.endswith(nested):
-        handoff += glob.glob(handoff_glob[:-len(nested)] + "HANDOFF/*.md")
-    known = set()
-    for p in files + handoff:
-        b = os.path.basename(p)
-        known.add(_lk(b))
-        known.add(_lk(b[:-3] if b.endswith(".md") else b))
     out = []
     for p in files:
         try:
@@ -235,9 +215,9 @@ def broken_ref_proposals(cfg):
                 mtime = os.fstat(f.fileno()).st_mtime
         except OSError:
             continue
-        bp, bl = broken_refs(t, known)
-        if bp or bl:
-            out.append({"file": p, "paths": bp, "links": bl, "mtime": mtime})
+        paths = broken_refs(t)
+        if paths:
+            out.append({"file": p, "paths": paths, "mtime": mtime})
     return out
 
 
@@ -673,7 +653,7 @@ def split_broken(B, now=None, active_days=30):
 
 
 def _n(b):
-    return len(b["paths"]) + len(b["links"])
+    return len(b["paths"])
 
 
 # ───────────────────────── 리포트 ─────────────────────────
@@ -813,7 +793,7 @@ def render_details(date, dry, P, stats, cfg=None):
     L.append("")
     L.append("## 4. 깨진 참조 — 현역 문서 %d개(최근 %d일 수정 메모)" % (len(act), cfg["active_days"]))
     for b in act:
-        items = ["`%s`" % p for p in b["paths"][:8]] + ["`[[%s]]`" % x for x in b["links"][:8]]
+        items = ["`%s`" % p for p in b["paths"][:8]]
         more = _n(b) - len(items)
         L.append("- `%s`: %s%s" % (short(b["file"]), ", ".join(items), " … 외 %d건" % more if more > 0 else ""))
     L.append("")
@@ -898,7 +878,7 @@ def _run(dry_run, max_calls, runner, today, state_path):
     archive, merges = build_dupe_proposals(docs, cfg)
     moves, kept_active = plan_archive(archive)
     idx_lines = write_archive_scripts(moves, out_dir, date)
-    broken = broken_ref_proposals(cfg)
+    broken = broken_ref_proposals()
     rules, covered, pstats, rejected = [], [], {}, 0
     if use_llm:
         cands = promote_groups(docs, cfg["copy_body_jaccard"])
@@ -961,7 +941,7 @@ def mechanical_check(cfg, today, state):
     mk = [m["key"] for m in merges if not _merge_too_large(m, cfg)]
     seeded = "seen" not in state
     seen = state.get("seen") or {"merge": mk, "promote": pk}
-    act, _old = split_broken(broken_ref_proposals(cfg), active_days=cfg["active_days"])
+    act, _old = split_broken(broken_ref_proposals(), active_days=cfg["active_days"])
     done = set(state.get("done", {}))
     return {"new_merge": len(set(mk) - set(seen["merge"])), "new_promote": len(set(pk) - set(seen["promote"])),
             "deferred": len([k for k in mk + pk if k not in done]),
