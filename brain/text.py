@@ -1,4 +1,5 @@
 """토큰화·trigram·frontmatter·heading 청크 (순수 함수)."""
+import math
 import os
 import re
 import sys
@@ -13,6 +14,7 @@ _FM_FIELD = re.compile(r"^\s*(name|description|type)\s*:\s*(.*)$")
 TERMS_FILE = 'terms.sqlite3'
 LEGACY_TERMS_FILE = 'terms.json'
 TERMS_VERSION = 1
+K1, B = 1.5, 0.75
 
 
 def record_query(query):
@@ -55,6 +57,44 @@ def add_terms(body, *fields):
     return length, counts
 
 
+def bm25_rank(query, docs_tokens, *, check_budget=None, term_stats=False, query_words=None):
+    """낱말 목록 또는 (길이, 빈도) 행 → [(점수, idx)] 내림차순(0점 제외)."""
+    q = list(dict.fromkeys(tokenize(query))) if query_words is None else query_words
+    n = len(docs_tokens)
+    if not n or not q:
+        return []
+    stats = docs_tokens
+    if not term_stats:
+        stats = []
+        for i, tokens in enumerate(docs_tokens):
+            if check_budget and i % 64 == 0:
+                check_budget()
+            stats.append((len(tokens), Counter(tokens)))
+    avg = sum(length for length, _ in stats) / n or 1
+    df = Counter()
+    for i, (_, tf) in enumerate(stats):
+        if check_budget and i % 64 == 0:
+            check_budget()
+        for w in q:
+            if w in tf:
+                df[w] += 1
+    res = []
+    for i, (dl, tf) in enumerate(stats):
+        if check_budget and i % 64 == 0:
+            check_budget()
+        s = 0.0
+        for w in q:
+            f = tf.get(w, 0)
+            if not f:
+                continue
+            idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
+            s += idf * f * (K1 + 1) / (f + K1 * (1 - B + B * dl / avg))
+        if s > 0:
+            res.append((s, i))
+    res.sort(key=lambda x: -x[0])
+    return res
+
+
 def pack_term_numbers(numbers):
     values = array('I', numbers)
     if sys.byteorder != 'little':
@@ -87,6 +127,18 @@ def read_jsonl(path):
             rows.extend(json.loads(line) for line in block.splitlines() if line.strip())
         start = end
     return rows, raw
+
+
+def read_document_chunks(directory, *, with_raw=False):
+    """정해진 문서 세대의 조각을 읽고, 요청하면 통계 검증용 원본 바이트도 반환한다."""
+    import json
+    p = os.path.join(directory, 'chunks.jsonl')
+    if not os.path.exists(p):
+        raise SystemExit("data/chunks.jsonl 없음 — 먼저 `brain index`")
+    if not with_raw:
+        with open(p, encoding='utf-8') as f:
+            return [json.loads(line) for line in f if line.strip()]
+    return read_jsonl(p)
 
 
 def trigrams(text):
@@ -123,6 +175,18 @@ def parse_frontmatter(text):
                 v = v[1:-1]
             fm[m.group(1)] = v
     return fm, end + 1
+
+
+def clean_body(text):
+    """frontmatter 키 줄(name/metadata/...)은 빼고 description 문장만 맨 앞에 둔다."""
+    if not text.startswith("---"):
+        return text
+    fm, start = parse_frontmatter(text)
+    if not start:
+        return text
+    body = "\n".join(text.split("\n")[start:]).strip()
+    d = fm.get("description", "")
+    return (d + "\n" + body) if d else body
 
 
 def _description_start(lines, fm_end):
@@ -178,10 +242,18 @@ def chunk_lines(lines, max_lines=80, preamble_title=""):
     return chunks
 
 
+def chunk_id(c):
+    if 'vector_id' in c:
+        return c['vector_id']
+    key = "%s:%d-%d" % (c["path"], c["start"], c["end"])
+    if 'start_char' in c:
+        key += '@%d-%d' % (c['start_char'], c['end_char'])
+    return key
+
+
 def split_to_budget(chunk, cfg=None, overlap=None):
     """문서만 재분할한다. offset은 문자 단위이며 표시 좌표는 원문 줄이다."""
     import os
-    from .embed import chunk_id, clean_body
     cfg = cfg or {}
     limit = cfg.get('embed', {}).get('max_chars', 2000)
     prefix = chunk['heading'] + '\n' + os.path.basename(chunk['path']) + '\n'

@@ -1,31 +1,15 @@
 """낮 로컬 전용 의미 갱신. 외부 전송·추출·worker 진입점과 분리한다."""
-import fcntl
 import json
 import os
 import time
 import uuid
 import sqlite3
 from array import array
-from contextlib import contextmanager
-from itertools import chain
 
 from .. import conv, load_config
-from ..embed import _validate_vectors, private_open, save_store, text_hash
-
-
-@contextmanager
-def writer_lock(out_dir):
-    conv.restrict_conversation_files(out_dir)
-    with open(os.path.join(out_dir, 'semantic.lock'), 'a', opener=private_open) as f:
-        try:
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            fcntl.flock(f, fcntl.LOCK_UN)
+from ..conv import pending_hashes as pending_hashes
+from ..conv import update_pending as update_pending, writer_lock as writer_lock
+from ..embed import _validate_vectors, save_store, text_hash
 
 
 def publish_vectors(out_dir, state, cache, cfg):
@@ -46,22 +30,6 @@ def _request(texts, cfg, timeout):
     """같은 프로세스에서 남은 예산을 HTTP timeout으로 전달한다. 마감은 호출 뒤 확인한다."""
     from ..embed import ollama_embed
     return ollama_embed(texts, cfg, timeout=timeout)
-
-
-def pending_hashes(queued, wanted, have):
-    missing = set(wanted) - have
-    return list(dict.fromkeys(h for h in chain(queued, wanted) if h in missing))
-
-
-def update_pending(state, wanted, have, now):
-    wanted = list(wanted)
-    queued = set(state['pending'])
-    pending = pending_hashes(state['pending'], wanted, have)
-    since = state.get('pending_since', {})
-    state['pending'] = pending
-    state['pending_since'] = {h: since.get(h, state.get('queue_since', now)) if h in queued else now
-                              for h in pending}
-    state['queue_since'] = min(state['pending_since'].values(), default=now)
 
 
 def drain_pending(state, pieces, store, cfg, out_dir, embed_fn=None, clock=time.monotonic,

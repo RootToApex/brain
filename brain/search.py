@@ -1,7 +1,6 @@
 """BM25 검색 (한글 bigram 토큰화, 최근 문서 가중)."""
 import hashlib
 import json
-import math
 import os
 import sqlite3
 import time
@@ -12,9 +11,7 @@ from pathlib import Path
 
 from . import DATA, load_config, short, text
 from .embed import rrf
-from .text import record_query
-
-K1, B = 1.5, 0.75
+from .text import B as B, K1 as K1, bm25_rank as bm25_rank, record_query
 
 
 class _Chunks(list):
@@ -67,13 +64,9 @@ class _TermIndex:
 def load_chunks(directory=None, *, with_terms=False):
     from .indexer import document_generation
     directory = directory or document_generation(DATA)
-    p = os.path.join(directory, 'chunks.jsonl')
-    if not os.path.exists(p):
-        raise SystemExit("data/chunks.jsonl 없음 — 먼저 `brain index`")
     if not with_terms:
-        with open(p, encoding='utf-8') as f:
-            return [json.loads(line) for line in f if line.strip()]
-    rows, raw = text.read_jsonl(p)
+        return text.read_document_chunks(directory)
+    rows, raw = text.read_document_chunks(directory, with_raw=True)
     chunks = _Chunks(rows)
     digest = hashlib.sha256(raw).hexdigest()
     chunks.term_index = None
@@ -97,44 +90,6 @@ def _load_terms(directory, chunks, digest):
     if not isinstance(rows, list) or len(rows) != len(chunks):
         return {}
     return {id(chunk): row for chunk, row in zip(chunks, rows) if row is not None}
-
-
-def bm25_rank(query, docs_tokens, *, check_budget=None, term_stats=False, query_words=None):
-    """낱말 목록 또는 (길이, 빈도) 행 → [(점수, idx)] 내림차순(0점 제외)."""
-    q = list(dict.fromkeys(text.tokenize(query))) if query_words is None else query_words
-    n = len(docs_tokens)
-    if not n or not q:
-        return []
-    stats = docs_tokens
-    if not term_stats:
-        stats = []
-        for i, tokens in enumerate(docs_tokens):
-            if check_budget and i % 64 == 0:
-                check_budget()
-            stats.append((len(tokens), Counter(tokens)))
-    avg = sum(length for length, _ in stats) / n or 1
-    df = Counter()
-    for i, (_, tf) in enumerate(stats):
-        if check_budget and i % 64 == 0:
-            check_budget()
-        for w in q:
-            if w in tf:
-                df[w] += 1
-    res = []
-    for i, (dl, tf) in enumerate(stats):
-        if check_budget and i % 64 == 0:
-            check_budget()
-        s = 0.0
-        for w in q:
-            f = tf.get(w, 0)
-            if not f:
-                continue
-            idf = math.log(1 + (n - df[w] + 0.5) / (df[w] + 0.5))
-            s += idf * f * (K1 + 1) / (f + K1 * (1 - B + B * dl / avg))
-        if s > 0:
-            res.append((s, i))
-    res.sort(key=lambda x: -x[0])
-    return res
 
 
 class _VectorRanking(list):
@@ -378,10 +333,21 @@ def index_time():
         return None
 
 
+def fmt_related(rows, reason=None):
+    def label(r):
+        if r['source'] in ('decision', 'note'):
+            return ('결정 ' if r['source'] == 'decision' else '지식 ') + r['key']
+        if r['source'] == 'conv':
+            return '대화 %s %s-%s/%s' % (r['key'], r.get('start', 0), r.get('end', 0), r.get('origin', 'claude_code'))
+        return '문서 %s:%s' % (r['path'], r.get('start', 1))
+    text = ' · '.join('%s %.3f(%s)' % (label(r), r['score'], r['via']) for r in rows)
+    return '  관련: ' + (text or ('시간 초과' if reason == 'display_budget'
+                               else '사용 불가(bm25 폴백)' if reason else '없음'))
+
+
 def fmt(r):
     value = _fmt(r)
     if 'related' in r:
-        from .related import fmt_related
         value += '\n' + fmt_related(r['related'], r.get('reason'))
     return value
 

@@ -10,6 +10,7 @@
 색인: data/conv/semantic.json이 base 조각, delta, 벡터 세대를 가리킨다.
 이전 형식인 data/conv/{meta.json, pieces.jsonl, bm25.pkl}도 읽는다.
 """
+import fcntl
 import glob
 import json
 import math
@@ -25,6 +26,7 @@ import uuid
 import shutil
 from array import array
 from collections import Counter
+from contextlib import contextmanager
 from itertools import chain
 
 from . import DATA, load_config
@@ -163,6 +165,21 @@ def restrict_conversation_files(directory):
     private_makedirs(directory)
     restrict_files(os.path.join(directory, name) for name in ('pieces.jsonl', 'bm25.pkl', 'meta.json'))
     restrict_store_files(os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'))
+
+
+@contextmanager
+def writer_lock(out_dir):
+    restrict_conversation_files(out_dir)
+    with open(os.path.join(out_dir, 'semantic.lock'), 'a', opener=private_open) as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 class Corpus:
@@ -509,9 +526,24 @@ def piece_store_hash(p, cfg, stale, have):
     return stale.get(piece_id(p), h) if stale and h not in have else h
 
 
+def pending_hashes(queued, wanted, have):
+    missing = set(wanted) - have
+    return list(dict.fromkeys(h for h in chain(queued, wanted) if h in missing))
+
+
+def update_pending(state, wanted, have, now):
+    wanted = list(wanted)
+    queued = set(state['pending'])
+    pending = pending_hashes(state['pending'], wanted, have)
+    since = state.get('pending_since', {})
+    state['pending'] = pending
+    state['pending_since'] = {h: since.get(h, state.get('queue_since', now)) if h in queued else now
+                              for h in pending}
+    state['queue_since'] = min(state['pending_since'].values(), default=now)
+
+
 def compact(out_dir=None, cfg=None, locked=False, state=None, *, snapshot=None):
     """모델 호출 없이 base+delta를 완성 세대에 복사한 뒤 포인터를 교체한다."""
-    from .record.semantic import writer_lock
     out_dir = out_dir or CONV_DIR
     if not locked:
         with writer_lock(out_dir) as got:
@@ -541,7 +573,6 @@ def compact(out_dir=None, cfg=None, locked=False, state=None, *, snapshot=None):
 
 
 def _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir):
-    from .record.semantic import writer_lock
     from .embed import save_store
     with writer_lock(out_dir) as got:
         if not got:
@@ -551,7 +582,6 @@ def _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir):
         directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
         meta = build(days, directory, files, now, size, ctx_chars, export_dir)
         corpus = Corpus(directory)
-        from .record.semantic import update_pending
         wanted = {piece_id(p): piece_hash(p) for p in corpus.pieces}
         state['stale_hashes'] = stale_piece_hashes(previous, wanted, store, state, None)
         if store:
@@ -587,7 +617,6 @@ def embed_sync(corpus=None, cfg=None, log=None, embed_fn=None):
 
 
 def _embed_semantic(out_dir, cfg, log, embed_fn):
-    from .record.semantic import writer_lock
     from .embed import save_store, sync
     with writer_lock(out_dir) as got:
         if not got:

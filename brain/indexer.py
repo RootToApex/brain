@@ -287,7 +287,7 @@ def publish_documents(pointer):
 
 
 def embed_documents(cfg, log=None, all_pending=False, *, deadline=None, daytime=False):
-    from .search import load_chunks
+    from .text import read_document_chunks
     # CLI는 이미 색인 잠금을 잡고, 작업자 단계는 여기서 잡는다.
     with (nullcontext(True) if deadline is None else index_lock()) as got:
         if not got:
@@ -296,7 +296,7 @@ def embed_documents(cfg, log=None, all_pending=False, *, deadline=None, daytime=
         if deadline is not None and not os.path.exists(os.path.join(directory, 'chunks.jsonl')):
             return dict(new=0, pending=0)
         _restrict_document_files(directory)
-        chunks = load_chunks(directory)
+        chunks = read_document_chunks(directory)
         if any(c.get('input_version') != 'docs-v2' for c in chunks if not c['path'].startswith('rec:')):
             raise ValueError('먼저 brain index로 문서 v2 재분할 필요')
         # 문서는 그대로 두고 벡터 매니페스트만 원자적으로 공개한다.

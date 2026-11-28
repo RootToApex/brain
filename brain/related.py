@@ -8,6 +8,7 @@ from operator import mul
 
 from .embed import clean_body, document_hash, document_hashes, text_hash
 from . import text
+from .search import fmt_related as fmt_related
 from .text import add_terms, tokenize
 
 _STORE_CACHE = {}
@@ -638,15 +639,3 @@ def annotate(results, cfg=None, candidates=None):
             reason = ';'.join(errors) or reason
         out.append(dict(result, related=neighbors, reason=reason))
     return out
-
-
-def fmt_related(rows, reason=None):
-    def label(r):
-        if r['source'] in ('decision', 'note'):
-            return ('결정 ' if r['source'] == 'decision' else '지식 ') + r['key']
-        if r['source'] == 'conv':
-            return '대화 %s %s-%s/%s' % (r['key'], r.get('start', 0), r.get('end', 0), r.get('origin', 'claude_code'))
-        return '문서 %s:%s' % (r['path'], r.get('start', 1))
-    text = ' · '.join('%s %.3f(%s)' % (label(r), r['score'], r['via']) for r in rows)
-    return '  관련: ' + (text or ('시간 초과' if reason == 'display_budget'
-                               else '사용 불가(bm25 폴백)' if reason else '없음'))

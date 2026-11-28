@@ -18,7 +18,7 @@ from array import array
 from operator import mul
 
 from . import DATA, load_config
-from .text import parse_frontmatter
+from .text import chunk_id as chunk_id, clean_body as clean_body
 
 VEC_PATH = os.path.join(DATA, "vectors.f32")
 META_PATH = os.path.join(DATA, "vectors_meta.json")
@@ -26,15 +26,6 @@ META_PATH = os.path.join(DATA, "vectors_meta.json")
 
 def _opt(cfg, key, default):
     return (cfg or {}).get("embed", {}).get(key, default)
-
-
-def chunk_id(c):
-    if 'vector_id' in c:
-        return c['vector_id']
-    key = "%s:%d-%d" % (c["path"], c["start"], c["end"])
-    if 'start_char' in c:
-        key += '@%d-%d' % (c['start_char'], c['end_char'])
-    return key
 
 
 def embed_text(c, cfg=None):
@@ -47,18 +38,6 @@ def embed_text(c, cfg=None):
             raise ValueError('docs-v2 임베딩 입력 예산 초과')
         return value
     return (c["heading"] + "\n" + os.path.basename(c["path"]) + "\n" + clean_body(c["text"]))[:mx]
-
-
-def clean_body(text):
-    """frontmatter 키 줄(name/metadata/...)은 빼고 description 문장만 맨 앞에 둔다."""
-    if not text.startswith("---"):
-        return text
-    fm, start = parse_frontmatter(text)
-    if not start:
-        return text
-    body = "\n".join(text.split("\n")[start:]).strip()
-    d = fm.get("description", "")
-    return (d + "\n" + body) if d else body
 
 
 def content_key(c):

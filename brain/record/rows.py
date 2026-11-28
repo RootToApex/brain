@@ -538,8 +538,7 @@ def requestion_check(con, cand, thr=6.0, cover=0.5):
     ① 질문 시각보다 앞선 결정만 비교(날짜가 아니라 시각 — 결정의 원문 메시지 ts 를 알면 그 ts < 질문 ts,
     ts 를 모르면 날짜가 질문 날짜보다 앞설 때만) ② BM25 점수가 thr 이상이고 ③ 그 결정의 제목 낱말 절반 이상(cover)이 질문에 나올 때만.
     옛 규칙보다 잘못 걸리는 일이 적다. 걸리면 새 규칙 카운터(requestion_v2)를 올린다."""
-    from ..search import bm25_rank
-    from ..text import tokenize
+    from ..text import bm25_rank, tokenize
     qts = parse_ts(cand.get("ts"))
     qday = (cand.get("ts") or "")[:10]
     ts_of = {r["page_id"]: parse_ts(r["ts"]) for r in con.execute(
