@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from brain import load_config
 from brain.record import cfg as record_cfg
-from brain.record.db import connect
+from brain.record.db import connect, is_operating_db
 from brain.record.search_text import backfill, fingerprint, fresh, options
 from brain.record.vectors import record_vector_rows
 
@@ -167,7 +167,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     db_path = Path(args.db).expanduser().resolve()
     c = record_cfg()
-    if args.action == 'fill' and db_path == Path(c['db']).expanduser().resolve():
+    if args.action == 'fill' and is_operating_db(db_path, c):
         ap.error('fill에는 운영 기록 DB를 사용할 수 없다. 사본을 지정해야 한다.')
     if not db_path.is_file():
         ap.error('--db에는 이미 준비된 사본 DB 파일이 필요하다.')

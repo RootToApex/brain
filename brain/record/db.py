@@ -61,6 +61,18 @@ MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited
            ("files", "ident", "TEXT"), ("files", "tail_hash", "TEXT")]  # 파일 정체(inode·수정 시각)와 처리 지점 앞 조각의 지문
 
 
+def is_operating_db(path, c=None):
+    """path 가 운영 기록 DB(설정의 db 와 기본 위치)와 같은 파일인가 — 심볼릭·하드 링크 별칭도 같은 파일로 본다."""
+    default = os.path.expanduser("~/.local/state/brain/record.db")
+    for op in {default, os.path.expanduser((c or {}).get("db") or default)}:
+        try:
+            if os.path.samefile(path, op):
+                return True
+        except OSError:  # 둘 중 하나가 없으면 같은 파일일 수 없다
+            continue
+    return False
+
+
 def connect(path, timeout=5, *, readonly=False):
     if readonly:
         from pathlib import Path
