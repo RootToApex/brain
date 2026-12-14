@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 from unittest import mock
@@ -223,6 +224,34 @@ class TRecordR3(Base):
                                 cwd=self.tmp, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('pending', json.loads(result.stdout))
+
+    def test_29_brain_cli_uses_own_root_and_caller_directory(self):
+        wrapper = Path(record.ROOT).resolve() / 'bin' / 'brain'
+        link = Path(self.tmp) / 'brain-link'
+        link.symlink_to(wrapper)
+        doc = Path(self.tmp) / 'rel.md'
+        doc.write_text('# 문서\n', encoding='utf-8')
+        for path in (wrapper, link):
+            result = subprocess.run([str(path), 'chunk-audit', '--json', '--paths', 'rel.md'],
+                                    cwd=self.tmp, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)['files'], 1)
+        # 사본의 래퍼는 사본의 모듈을 쓰고, 부른 폴더의 brain 폴더에 가려지지 않는다.
+        copy = Path(self.tmp) / 'copy'
+        (copy / 'bin').mkdir(parents=True)
+        (copy / 'brain').mkdir()
+        shutil.copy(wrapper, copy / 'bin' / 'brain')
+        (copy / 'brain' / '__init__.py').write_text('')
+        (copy / 'brain' / '__main__.py').write_text(
+            'import os\ndef main():\n    print("copy", os.getcwd())\n    return 0\n')
+        other = Path(self.tmp) / 'other'
+        (other / 'brain').mkdir(parents=True)
+        (other / 'brain' / '__init__.py').write_text('')
+        (other / 'brain' / '__main__.py').write_text('def main():\n    print("WRONG")\n    return 0\n')
+        result = subprocess.run([str(copy / 'bin' / 'brain')], cwd=other, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.split()[0], 'copy')
+        self.assertEqual(os.path.realpath(result.stdout.split(None, 1)[1].strip()), os.path.realpath(other))
 
     def test_30_axis_change_and_shared_reason_parser(self):
         mkdec(self.con, 'DEC-1', {'제목': '검토 중', '상태': '미확정',

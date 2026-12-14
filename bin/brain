@@ -1,3 +1,10 @@
 #!/bin/sh
-cd /Users/dev/Developer/projects/brain || exit 1
-PYTHONPATH=/Users/dev/Developer/projects/brain exec python3 -m brain "$@"
+# 링크를 따라 실제 위치의 모듈 루트를 구한다. 작업 폴더는 부른 곳 그대로 둔다.
+p=$0
+while [ -L "$p" ]; do
+  t=$(readlink "$p")
+  case $t in /*) p=$t ;; *) p=$(dirname "$p")/$t ;; esac
+done
+ROOT=$(cd "$(dirname "$p")/.." && pwd -P) || exit 1
+# 부른 폴더의 brain 이 먼저 잡히지 않도록 모듈 루트를 맨 앞에 둔다.
+exec python3 -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from brain.__main__ import main; sys.exit(main())' "$ROOT" "$@"
