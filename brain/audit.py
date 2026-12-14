@@ -299,16 +299,23 @@ class GrepCorpus:
         now = now or time.time()
         fs = files if files is not None else [p for p, _ in collect(cfg)]
         self.docs = []
+        self._masked = {}
         for p in fs:
             try:
                 if now - os.path.getmtime(p) > days * 86400:
                     continue
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    lines = mask_secrets(f.read()).split("\n")
+                lines = self.doc_lines(p)
             except OSError:
                 continue
             self.docs.append((p, lines, [l.lower() for l in lines]))
         self.nlines = sum(len(d[1]) for d in self.docs) or 1
+
+    def doc_lines(self, p):
+        """문서 전체를 한 번 읽어 가린 줄 목록(문서마다 한 번만). 읽을 수 없으면 OSError."""
+        if p not in self._masked:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                self._masked[p] = mask_secrets(f.read()).split("\n")
+        return self._masked[p]
 
     def hits(self, kws, top=5, per_file=2, max_df=200, ctx=3):
         """[(path, start, end, matched_kws, text, score)] — 검색어 여러 개가 가까이 모인 곳 우선."""
@@ -564,7 +571,7 @@ def judge_batch(batch, allowed, rules, meter, shared=None, session_list="", retr
         sh = "=== 이 세션에서 뽑힌 전체 항목(최종 상태 판단용 — 판정 대상 아님. 구간 번호가 클수록 뒤) ===\n%s\n\n%s" % (
             session_list, sh)
     try:
-        text = meter.ask(JUDGE % (len(batch), mask_secrets(rules), "\n".join(short(x) for x in allowed),
+        text = meter.ask(JUDGE % (len(batch), rules, "\n".join(short(x) for x in allowed),
                                   sh + "\n\n" + "\n\n".join(blocks)))
         out = _verdicts(text)
     except CallLimitReached as e:
@@ -596,7 +603,11 @@ def candidates(it, corpus, chunks, cfg, a):
     except Exception:  # noqa
         hs = []
     for h in hs:
-        body = "\n".join("%d| %s" % (h["start"] + n, l) for n, l in enumerate(mask_secrets(h["text"])[:1500].split("\n")))
+        try:  # 검색 조각은 이미 잘려 있으므로 원본 문서를 통째로 가린 뒤 그 줄 범위를 쓴다
+            text = "\n".join(corpus.doc_lines(h["path"])[h["start"] - 1:h["end"]])
+        except OSError:
+            text = mask_secrets(h["text"])
+        body = "\n".join("%d| %s" % (h["start"] + n, l) for n, l in enumerate(text[:1500].split("\n")))
         parts.append("--- [검색] %s:%d-%d [%s]\n%s" % (short(h["path"]), h["start"], h["end"], h["heading"], body))
         paths.append(h["path"])
     return parts, paths, kws, fscore
