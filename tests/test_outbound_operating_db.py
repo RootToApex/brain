@@ -47,3 +47,14 @@ class OperatingDb(unittest.TestCase):
             with self.assertRaises(SystemExit) as stop:
                 search_text_hub.main(["fill", "--db", str(hardlink), "--out", str(self.root / "out")])
         self.assertEqual(stop.exception.code, 2)
+
+    def test_usage_measure_refuses_the_operating_db_and_its_hard_link_before_connecting(self):
+        from brain.record import usage
+        hardlink = self.root / "h.db"
+        os.link(self.operating, hardlink)
+        for path in (self.operating, hardlink):
+            with mock.patch("brain.record.cfg", return_value=dict(self.c)), \
+                    mock.patch("brain.record.db.connect", side_effect=AssertionError("연결하면 안 됨")), \
+                    mock.patch("sys.stderr"), self.assertRaises(SystemExit) as stop:
+                usage.measure(str(path), 1)
+            self.assertEqual(stop.exception.code, 2)

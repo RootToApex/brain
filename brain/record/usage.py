@@ -225,9 +225,12 @@ def measure(db, n, model=None, mode=None, out=None):
     """사용량 실측: 직접 조회 → 대기 구간 n개 추출 → 직접 조회. 정수 % 차이와 토큰 합계(구간당)를 낸다.
     db 는 시험용 사본을 줄 것(운영 DB 를 주면 실제로 후보가 쌓인다)."""
     from . import cfg
-    from .db import connect
+    from .db import connect, is_operating_db
     from .extract import extract_segment
     c = cfg()
+    if is_operating_db(db, c):
+        print("운영 DB 는 안 됨", file=sys.stderr)
+        raise SystemExit(2)
     c["db"] = os.path.abspath(db)
     if model:
         c["extract_model"] = model

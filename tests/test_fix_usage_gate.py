@@ -99,7 +99,7 @@ class UsageGate(Base):
         after = dict(before, w_pct=17, w_util=0.17)
         with mock.patch.object(record, "cfg", return_value=dict(self.c)), \
                 mock.patch.object(usage, "probe", side_effect=(before, after)), redirect_stdout(io.StringIO()):
-            measured = usage.measure(self.c["db"], 0)
+            measured = usage.measure(str(Path(self.tmp) / "measure-copy.db"), 0)  # 운영 설정 DB 와 다른 사본
         self.assertEqual(measured["weekly_delta_pct"], 2)
         self.assertNotIn("five_hour_delta_pct", measured)
         self.assertNotIn("five_hour_delta_util", measured)
