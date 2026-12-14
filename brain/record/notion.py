@@ -272,24 +272,19 @@ def rows_by_keys(c, db, keys, cost_box=None):
 
 def read_view(c, view_url, cost_box=None, page_size=50):
     """view 모드로 끝까지(has_more 따라). → (행 목록, 완결 여부)."""
-    args = {"data": {"mode": "view", "view_url": view_url, "page_size": page_size}}
-    calls = relay(c, T_QUERY, args, paginate=True, cost_box=cost_box)
-    rows, complete, cursor = [], False, None
-    for x in calls:
-        if x["is_error"]:
-            continue
-        if "exceeds maximum allowed tokens" in (x["result"] or "")[:300]:
-            raise NotionError("응답 잘림", "MCP 출력 상한 초과 — page_size 를 줄일 것")
-        d = jresult(x["result"])
-        rows.extend(d.get("results", []))
-        complete = not d.get("has_more")
-        cursor = d.get("next_cursor")
+    calls = relay(c, T_QUERY, view_args(view_url, page_size), paginate=True, cost_box=cost_box)
+    rows, more, cursor = view_result(calls[0])
+    for x in calls[1:]:
+        # 같은 보기를 직전 커서로 이은 쪽만 받는다. 어긋난 호출부터는 버리고 아래에서 커서로 직접 잇는다
+        if not more or x["is_error"] or not _same(x["input"], view_args(view_url, page_size, cursor)):
+            break
+        more_rows, more, cursor = view_result(x)
+        rows.extend(more_rows)
     # 결과가 파일로 빠지면 모델은 next_cursor 를 못 본다 → 남은 쪽은 여기서 커서로 이어 읽는다
     pages = 0
-    while not complete and cursor and pages < 60:
+    while more and pages < 60:
         more_rows, more, cursor = read_view_page(c, view_url, page_size, cursor, cost_box)
         rows.extend(more_rows)
-        complete = not more
         pages += 1
     # 같은 행이 두 번 오면 하나로
     seen, out = set(), []
@@ -299,7 +294,7 @@ def read_view(c, view_url, cost_box=None, page_size=50):
             continue
         seen.add(u)
         out.append(r)
-    return out, complete
+    return out, not more
 
 
 def relay_multi(c, items, cost_box=None):
@@ -340,12 +335,17 @@ def view_args(view_url, page_size, cursor=None):
 
 
 def view_result(call):
-    """view 호출 결과 → (행, has_more, next_cursor)."""
+    """view 호출 결과 → (행, has_more, next_cursor). 필수 칸이 빠진 응답을 '0행'이나 '마지막 쪽'으로 보지 않는다."""
     call = dict(call, result=unpersist(call["result"]))
     if "exceeds maximum allowed tokens" in (call["result"] or "")[:300]:
         raise NotionError("응답 잘림", "MCP 출력 상한 초과 — page_size 를 줄일 것")
     d = jresult(call["result"])
-    return d.get("results", []), bool(d.get("has_more")), d.get("next_cursor")
+    d = d if isinstance(d, dict) else {}
+    rows, more, cursor = d.get("results"), d.get("has_more"), d.get("next_cursor")
+    if (not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows) or not isinstance(more, bool)
+            or (more and not (isinstance(cursor, str) and cursor))):
+        raise NotionError("응답 형식 오류", "보기 응답의 results·has_more·next_cursor 를 확인할 수 없음")
+    return rows, more, cursor
 
 
 def read_view_page(c, view_url, page_size, cursor=None, cost_box=None):
