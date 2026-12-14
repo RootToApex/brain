@@ -11,12 +11,13 @@
 import json
 import re
 import sqlite3
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
 from . import backup, now_iso
-from .db import changelog, tx
+from .db import changelog
 from .local import PREFIX, REL_KEYS
 from .notion import fetch_many, page_id_of, read_view, unescape
 
@@ -112,6 +113,17 @@ class ImportRefused(Exception):
     pass
 
 
+def check_read(data, keep, idmap):
+    """끝까지 읽었고 페이지마다 표시 ID 가 하나씩인지 — 아니면 거부."""
+    partial = [db for db, (_, complete) in data.items() if not complete]
+    if partial:
+        raise ImportRefused("노션 보기를 끝까지 읽지 못함(%s)" % ", ".join(partial))
+    ids = Counter(idmap[_pid32(r.get("url"))] for rows in keep.values() for r in rows)
+    shared = [did for did, n in ids.items() if n > 1]
+    if shared:
+        raise ImportRefused("여러 페이지의 표시 ID 가 같음(%s)" % ", ".join(shared[:20]))
+
+
 def check_overwrite(con, overwrite):
     existing = con.execute("SELECT 1 FROM records LIMIT 1").fetchone() is not None
     if existing and not overwrite:
@@ -120,58 +132,65 @@ def check_overwrite(con, overwrite):
 
 
 def apply(con, keep, idmap, bodies=None, *, overwrite_config=None):
-    """로컬 원본이 비어 있거나, 명시적으로 덮어쓰기를 요청해 백업을 마친 뒤에만 넣는다."""
+    """로컬 원본이 비어 있거나, 명시적으로 덮어쓰기를 요청해 백업을 마친 뒤에만 넣는다.
+    호출부 트랜잭션 안에서 — 대조(verify)까지 끝나야 확정한다."""
     from .local import _cols
     st = {"rows": 0, "dangling": [], "dup_keys": 0}
     bodies = bodies or {}
     used = set()
-    with tx(con):
-        if check_overwrite(con, overwrite_config is not None):
-            # 쓰기 트랜잭션이 원본을 고정하는 동안 별도 연결로 백업한다.
-            db_path = con.execute("PRAGMA database_list").fetchone()[2]
-            if not db_path:
-                raise ImportRefused("파일에 저장된 로컬 원본만 백업할 수 있습니다.")
-            try:
-                with closing(sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)) as source:
-                    source.row_factory = con.row_factory
-                    name = "import-%s-%s" % (now_iso()[:10], uuid4().hex)
-                    st["backup"], _ = backup.make(source, overwrite_config, day=name)
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                raise ImportRefused("로컬 원본 백업 실패: %s" % exc) from exc
-        for db, rows in keep.items():
-            ldb = TARGET[db]
-            for r in rows:
-                did, pid, props, dang = convert(r, db, idmap)
-                st["dangling"] += dang
-                cc = _cols(props)
-                if cc["record_key"] in used:  # 기록 키가 겹치면(옮기기 때 같은 줄에서 두 행) 뒤 행은 키 열을 비운다 — props 엔 남김
-                    cc["record_key"] = None
-                    st["dup_keys"] += 1
-                if cc["record_key"]:
-                    used.add(cc["record_key"])
-                con.execute("DELETE FROM records WHERE page_id=?", (did,))
-                con.execute("""INSERT INTO records(page_id,db,display_id,title,axis,status,kind,always_read,review,review_owner,
-                  review_date,record_key,props,body,notion_page_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                            (did, ldb, did, cc["title"], cc["axis"], cc["status"], cc["kind"], cc["always_read"], cc["review"],
-                             cc["review_owner"], cc["review_date"], cc["record_key"] if cc["record_key"] else None,
-                             json.dumps(props, ensure_ascii=False), bodies.get(pid), pid, cc["source"], now_iso(), now_iso()))
-                st["rows"] += 1
-        changelog(con, "노션에서 가져오기", None, {"rows": st["rows"], "dangling": len(st["dangling"])})
+    if check_overwrite(con, overwrite_config is not None):
+        # 쓰기 트랜잭션이 원본을 고정하는 동안 별도 연결로 백업한다.
+        db_path = con.execute("PRAGMA database_list").fetchone()[2]
+        if not db_path:
+            raise ImportRefused("파일에 저장된 로컬 원본만 백업할 수 있습니다.")
+        try:
+            with closing(sqlite3.connect(Path(db_path).as_uri() + "?mode=ro", uri=True)) as source:
+                source.row_factory = con.row_factory
+                name = "import-%s-%s" % (now_iso()[:10], uuid4().hex)
+                st["backup"], _ = backup.make(source, overwrite_config, day=name)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            raise ImportRefused("로컬 원본 백업 실패: %s" % exc) from exc
+    for db, rows in keep.items():
+        ldb = TARGET[db]
+        for r in rows:
+            did, pid, props, dang = convert(r, db, idmap)
+            st["dangling"] += dang
+            cc = _cols(props)
+            if cc["record_key"] in used:  # 기록 키가 겹치면(옮기기 때 같은 줄에서 두 행) 뒤 행은 키 열을 비운다 — props 엔 남김
+                cc["record_key"] = None
+                st["dup_keys"] += 1
+            if cc["record_key"]:
+                used.add(cc["record_key"])
+            con.execute("DELETE FROM records WHERE page_id=?", (did,))
+            con.execute("""INSERT INTO records(page_id,db,display_id,title,axis,status,kind,always_read,review,review_owner,
+              review_date,record_key,props,body,notion_page_id,source,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (did, ldb, did, cc["title"], cc["axis"], cc["status"], cc["kind"], cc["always_read"], cc["review"],
+                         cc["review_owner"], cc["review_date"], cc["record_key"] if cc["record_key"] else None,
+                         json.dumps(props, ensure_ascii=False), bodies.get(pid), pid, cc["source"], now_iso(), now_iso()))
+            st["rows"] += 1
+    changelog(con, "노션에서 가져오기", None, {"rows": st["rows"], "dangling": len(st["dangling"])})
     return st
 
 
 def fetch_bodies(c, keep, cost_box, batch=5):
     want = [page_id_of(r.get("url")) for rs in keep.values() for r in rs if need_body(r)]
-    out, fail = {}, []
+    out = {}
     for i in range(0, len(want), batch):
         got = fetch_many(c, want[i:i + batch], cost_box)
         for pid, x in got.items():
-            if isinstance(x, tuple):
-                m = _CONTENT.search(x[0] or "")
+            if isinstance(x, tuple) and x[0]:  # 응답에 본문 글이 없으면 못 받은 것
+                m = _CONTENT.search(x[0])
                 out[pid] = m.group(1) if m else x[0]
-            else:
-                fail.append(pid)
-    return out, fail, len(want)
+    missing = [pid for pid in want if pid not in out]
+    if missing:
+        raise ImportRefused("본문 %d건을 받지 못함(%s)" % (len(missing), ", ".join(missing[:20])))
+    return out
+
+
+def mismatch(rep):
+    """대조 보고 → 어긋난 것 한 줄."""
+    return "대조 불일치 — 빠진 행 %s · 속성 차이 %s · 건수 노션 %s / 로컬 %s · 근거 %d/%d" % (
+        rep["missing"][:20], rep["props_diff"][:20], rep["kept"], rep["local"], rep["evidence_ok"], rep["evidence"])
 
 
 def verify(con, data, keep, idmap):

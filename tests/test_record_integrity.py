@@ -11,7 +11,7 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli, local, rows
+from brain.record import __main__ as cli, importer, local, notion, rows
 from tests.test_record import Base, mkdec
 
 
@@ -106,3 +106,55 @@ class SourceTimes(CliBase):
         self.assertEqual(rows.time_order(self.con, "DEC-2", "DEC-1"), "앞")
         self.assertEqual(self.cli("supersede", "DEC-1", "--by", "DEC-2", "--reason", "새 규칙")[0], 1)
         self.assertEqual(local.get(self.con, "DEC-1")["status"], "유효")
+
+
+def page(n):
+    return "%08d-1111-1111-1111-111111111111" % n
+
+
+def notion_row(n, did, **props):
+    return dict({"url": "https://app.notion.com/p/" + page(n).replace("-", ""), "표시 ID": did, "제목": "노션 %d" % n}, **props)
+
+
+class ImportKeepsOriginal(CliBase):
+    def run_import(self, rows_, *args, complete=True, fetched=None):
+        data = {"decision": (rows_, complete), "todo": ([], True), "knowledge": ([], True)}
+        with mock.patch.object(importer, "read_all", return_value=data), \
+                mock.patch.object(importer, "fetch_many", side_effect=fetched or AssertionError("본문 조회")), \
+                mock.patch.object(brain, "DATA", self.tmp):
+            return self.cli("import-notion", *args)
+
+    def snapshot(self):
+        return [tuple(r) for r in self.con.execute("SELECT * FROM records ORDER BY page_id")]
+
+    def refused(self, *args, expect, **kwargs):
+        before = self.snapshot()
+        code, _, err = self.run_import(*args, **kwargs)
+        self.assertEqual(code, 1)
+        self.assertIn(expect, err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_partial_read_changes_nothing_and_can_be_retried(self):
+        self.refused([notion_row(1, "1")], complete=False, expect="끝까지")
+        ok = lambda c, ids, cost: {pid: ("<content>\n본문\n</content>", "t") for pid in ids}
+        self.assertEqual(self.run_import([notion_row(1, "1")], fetched=ok)[0], 0)
+        self.assertEqual(local.get(self.con, "DEC-1")["body"], "본문")
+        self.refused([notion_row(1, "1", 내용="바뀜")], "--overwrite", complete=False, expect="끝까지")
+
+    def test_pages_sharing_a_display_id_are_refused(self):
+        self.refused([notion_row(1, "1"), notion_row(2, "DEC-1")], expect="DEC-1")
+
+    def test_missing_body_is_refused_but_requested_omission_is_not(self):
+        local.create(self.con, "decision", {"제목": "로컬"}, body="로컬 본문")
+        pages = [notion_row(1, "1"), notion_row(2, "2")]
+        for failed in (notion.NotionError("시간 초과", "응답 없음"), ("", None)):
+            with self.subTest(failed=failed):
+                fetched = lambda c, ids, cost: {page(1): failed, page(2): ("<content>\n둘\n</content>", "t")}
+                self.refused(pages, "--overwrite", fetched=fetched, expect=page(1))
+        self.assertEqual(self.run_import(pages, "--overwrite", "--no-bodies")[0], 0)
+        self.assertIsNone(local.get(self.con, "DEC-1")["body"])
+
+    def test_verification_failure_rolls_back(self):
+        local.create(self.con, "decision", {"제목": "로컬"}, body="로컬 본문", display_id="DEC-1")
+        local.create(self.con, "decision", {"제목": "로컬에만 있는 결정"}, display_id="DEC-9")
+        self.refused([notion_row(1, "1")], "--overwrite", "--no-bodies", expect="건수")

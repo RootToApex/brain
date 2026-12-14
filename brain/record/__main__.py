@@ -929,17 +929,21 @@ def cmd_import(a, c):
         importer.check_overwrite(con, a.overwrite)
         data = importer.read_all(c, cb, page_size=a.page_size)
         keep, skipped, idmap = importer.plan(data)
-        bodies, fail, want = ({}, [], 0) if a.no_bodies else importer.fetch_bodies(c, keep, cb)
-        st = importer.apply(con, keep, idmap, bodies, overwrite_config=c if a.overwrite else None)
-        rep = importer.verify(con, data, keep, idmap)
+        importer.check_read(data, keep, idmap)
+        bodies = {} if a.no_bodies else importer.fetch_bodies(c, keep, cb)
+        with tx(con):
+            st = importer.apply(con, keep, idmap, bodies, overwrite_config=c if a.overwrite else None)
+            rep = importer.verify(con, data, keep, idmap)
+            if not rep["ok"]:
+                raise importer.ImportRefused(importer.mismatch(rep))
     except importer.ImportRefused as exc:
-        print("거부: %s" % exc, file=sys.stderr)
+        print("거부: %s — 로컬 원본은 그대로" % exc, file=sys.stderr)
         return 1
     finally:
         con.close()
     if "backup" in st:
         rep["backup"] = st["backup"]
-    rep.update({"skipped": skipped, "bodies_wanted": want, "bodies_got": len(bodies), "bodies_failed": fail,
+    rep.update({"skipped": skipped, "bodies_got": len(bodies),
                 "dangling": st["dangling"][:50], "dangling_n": len(st["dangling"]), "dup_keys": st["dup_keys"],
                 "model_calls": len(cb), "cost": round(sum(cb), 3)})
     from .. import DATA
@@ -949,7 +953,7 @@ def cmd_import(a, c):
         json.dump(rep, f, ensure_ascii=False, indent=1, default=str)
     print(json.dumps({k: v for k, v in rep.items() if k not in ("dangling",)}, ensure_ascii=False, default=str)[:3000])
     print(p)
-    return 0 if rep["ok"] else 1
+    return 0
 
 
 def cmd_status(a, c):
