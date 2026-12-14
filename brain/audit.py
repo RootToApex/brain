@@ -299,23 +299,34 @@ class GrepCorpus:
         now = now or time.time()
         fs = files if files is not None else [p for p, _ in collect(cfg)]
         self.docs = []
-        self._masked = {}
+        self._texts = {}
         for p in fs:
             try:
                 if now - os.path.getmtime(p) > days * 86400:
                     continue
-                lines = self.doc_lines(p)
+                lines = self.texts(p)[1].split("\n")
             except OSError:
                 continue
             self.docs.append((p, lines, [l.lower() for l in lines]))
         self.nlines = sum(len(d[1]) for d in self.docs) or 1
 
-    def doc_lines(self, p):
-        """문서 전체를 한 번 읽어 가린 줄 목록(문서마다 한 번만). 읽을 수 없으면 OSError."""
-        if p not in self._masked:
+    def texts(self, p):
+        """문서의 (원문, 통째로 가린 글) — 글자 수가 같다. 문서마다 한 번만 읽는다. 읽을 수 없으면 OSError."""
+        if p not in self._texts:
             with open(p, encoding="utf-8", errors="replace") as f:
-                self._masked[p] = mask_secrets(f.read()).split("\n")
-        return self._masked[p]
+                raw = f.read()
+            self._texts[p] = raw, mask_secrets(raw)
+        return self._texts[p]
+
+    def masked_piece(self, p, piece):
+        """색인 조각의 가린 글. 조각 경계에 걸친 시크릿은 조각만 봐서는 못 가리므로 원본에서 그 자리를 찾아 쓴다.
+        파일이 아니거나(rec:) 그사이 바뀌어 못 찾으면 조각 자체를 가린다."""
+        try:
+            raw, masked = self.texts(p)
+        except OSError:
+            return mask_secrets(piece)
+        i = raw.find(piece)
+        return masked[i:i + len(piece)] if i >= 0 else mask_secrets(piece)
 
     def hits(self, kws, top=5, per_file=2, max_df=200, ctx=3):
         """[(path, start, end, matched_kws, text, score)] — 검색어 여러 개가 가까이 모인 곳 우선."""
@@ -603,10 +614,7 @@ def candidates(it, corpus, chunks, cfg, a):
     except Exception:  # noqa
         hs = []
     for h in hs:
-        try:  # 검색 조각은 이미 잘려 있으므로 원본 문서를 통째로 가린 뒤 그 줄 범위를 쓴다
-            text = "\n".join(corpus.doc_lines(h["path"])[h["start"] - 1:h["end"]])
-        except OSError:
-            text = mask_secrets(h["text"])
+        text = corpus.masked_piece(h["path"], h["text"])
         body = "\n".join("%d| %s" % (h["start"] + n, l) for n, l in enumerate(text[:1500].split("\n")))
         parts.append("--- [검색] %s:%d-%d [%s]\n%s" % (short(h["path"]), h["start"], h["end"], h["heading"], body))
         paths.append(h["path"])
