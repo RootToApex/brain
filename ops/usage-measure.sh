@@ -22,8 +22,9 @@ if not c.get("llm_extract", False):
     print("전체 추출이 꺼져 있어 사용량을 실측할 수 없음", file=sys.stderr)
     sys.exit(2)
 db = os.path.realpath(db)
-operating = (c["db"], os.path.expanduser("~/.local/state/brain/record.db"))
-if db in {os.path.realpath(path) for path in operating}:
+from brain.record.db import is_operating_db
+
+if is_operating_db(db, c):
     print("운영 DB 는 안 됨", file=sys.stderr)
     sys.exit(2)
 if not os.path.isfile(db):

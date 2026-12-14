@@ -411,7 +411,8 @@ class ShellB(Base):
         script = root / "ops" / "usage-measure.sh"
         shutil.copyfile(OPS / script.name, script)
         (root / "brain" / "record" / "__init__.py").write_text(
-            "import os\ndef cfg():\n    return {'llm_extract': os.environ['EXTRACT'] == '1', 'db': os.environ['OPERATING_DB']}\n")
+            "import os\ndef now_iso():\n    return ''\ndef cfg():\n    return {'llm_extract': os.environ['EXTRACT'] == '1', 'db': os.environ['OPERATING_DB']}\n")
+        shutil.copyfile(Path(__file__).resolve().parents[1] / "brain" / "record" / "db.py", root / "brain" / "record" / "db.py")
         (root / "brain" / "record" / "usage.py").write_text(
             "import os\nfrom pathlib import Path\n"
             "def main(argv=None):\n    Path(os.environ['CALLED']).touch()\n    return 0\n"
@@ -422,6 +423,8 @@ class ShellB(Base):
         copy.touch()
         alias = root / "alias.db"
         alias.symlink_to(os.path.relpath(operating.resolve(), alias.parent.resolve()))
+        hard = root / "hard.db"
+        os.link(operating, hard)
         marker = root / "called"
 
         def run(extract, path):
@@ -429,7 +432,7 @@ class ShellB(Base):
                        CALLED=str(marker), TMPDIR=self.tmp, PYTHONDONTWRITEBYTECODE="1")
             return subprocess.run(["/bin/sh", str(script), path], cwd=root, env=env, capture_output=True, text=True)
 
-        for extract, path, reason in (("0", copy.name, "전체 추출"), ("1", alias.name, "운영 DB"),
+        for extract, path, reason in (("0", copy.name, "전체 추출"), ("1", alias.name, "운영 DB"), ("1", hard.name, "운영 DB"),
                                       ("1", operating.name, "운영 DB")):
             with self.subTest(path=path):
                 result = run(extract, path)
