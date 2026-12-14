@@ -5,6 +5,7 @@
 import datetime
 import json
 import os
+import re
 
 from .. import ROOT, ConfigError, load_config, read_config
 
@@ -154,12 +155,19 @@ def today():
     return datetime.datetime.now().strftime("%Y-%m-%d")
 
 
+_TS = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(?:Z|([+-]\d\d):?(\d\d))?")
+
+
 def parse_ts(s):
-    if not s:
+    """ISO 시각 → UTC datetime(소수 초는 마이크로초까지, 오프셋이 없으면 UTC). 형식이 다르면 None."""
+    m = _TS.fullmatch(s or "")
+    if not m:
         return None
+    sec, frac, hours, minutes = m.groups()
     try:
-        return datetime.datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
+        return datetime.datetime.fromisoformat("%s.%s%s:%s" % (
+            sec, (frac or "")[:6].ljust(6, "0"), hours or "+00", minutes or "00")).astimezone(datetime.timezone.utc)
+    except (ValueError, OverflowError):
         return None
 
 

@@ -11,8 +11,8 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli
-from tests.test_record import Base
+from brain.record import __main__ as cli, local, rows
+from tests.test_record import Base, mkdec
 
 
 class CliBase(Base):
@@ -84,3 +84,25 @@ class BrokenConfig(Base):
         self.assertIn("설정", lines[0])
         self.assertIn("config.json", lines[0])
         self.assertEqual(list(home.iterdir()), [])
+
+
+class SourceTimes(CliBase):
+    def test_fraction_and_offset_are_kept(self):
+        base = record.parse_ts("2026-10-12T01:00:00Z")
+        for text, seconds in (("2026-10-12T01:00:00", 0), ("2026-10-12T01:00:00.100Z", 0.1),
+                              ("2026-10-12T01:00:00.123456789Z", 0.123456), ("2026-10-12T10:00:00.5+09:00", 0.5),
+                              ("2026-10-12T10:00:00+0900", 0), ("2026-10-11T20:30:00-04:30", 0)):
+            with self.subTest(text=text):
+                self.assertAlmostEqual((record.parse_ts(text) - base).total_seconds(), seconds, places=6)
+        for text in ("", None, "2026-10-12", "2026-10-12 01:00:00", "2026-13-12T01:00:00Z", "2026-10-12T01:00:00 어제"):
+            with self.subTest(text=text):
+                self.assertIsNone(record.parse_ts(text))
+
+    def test_later_decision_in_same_second_is_not_replaced(self):
+        for did, ts in (("DEC-1", "2026-10-12T01:00:00.900Z"), ("DEC-2", "2026-10-12T01:00:00.100Z")):
+            mkdec(self.con, did, {"제목": did, "상태": "유효", "기록 키": did})
+            self.con.execute("INSERT INTO candidates(req_key,ts) VALUES(?,?)", (did, ts))
+        self.assertEqual(rows.time_order(self.con, "DEC-1", "DEC-2"), "역전")
+        self.assertEqual(rows.time_order(self.con, "DEC-2", "DEC-1"), "앞")
+        self.assertEqual(self.cli("supersede", "DEC-1", "--by", "DEC-2", "--reason", "새 규칙")[0], 1)
+        self.assertEqual(local.get(self.con, "DEC-1")["status"], "유효")
