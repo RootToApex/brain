@@ -323,19 +323,34 @@ def write_archive_scripts(moves, out_dir, date):
     from .indexer import atomic_write
     q = shlex.quote
     A = ["#!/bin/sh", "# 복사본 보관(%d개): 각 memory 폴더의 _보관/%s/ 로 mv. 되돌리기 = undo-archive.sh" % (len(moves), date),
-         "set -e"]
-    U = ["#!/bin/sh", "# apply-archive.sh 되돌리기", "set -e"]
+         "# 보관 위치에 이미 있거나 계획 뒤 내용이 바뀐 메모는 옮기지 않고 알린다(끝에 종료 코드 1).",
+         "rc=0"]
+    U = ["#!/bin/sh", "# apply-archive.sh 되돌리기. 원래 위치에 새 메모가 있으면 옮기지 않고 알린다(끝에 종료 코드 1).", "rc=0"]
     todo = []
     for m in moves:
         d = os.path.join(os.path.dirname(m["path"]), "_보관", date)
         dst = os.path.join(d, os.path.basename(m["path"]))
-        A += ["mkdir -p %s" % q(d), "[ -e %s ] && mv %s %s" % (q(m["path"]), q(m["path"]), q(dst))]
-        U += ["[ -e %s ] && mv %s %s" % (q(dst), q(dst), q(m["path"]))]
+        try:
+            with open(m["path"], "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            digest = ""
+        src_q, dst_q = q(m["path"]), q(dst)
+        A += ["if [ -e %s ]; then" % src_q,
+              "  if [ -e %s ]; then echo \"충돌: 보관 위치에 이미 있어 건너뜀: \"%s; rc=1" % (dst_q, src_q),
+              "  elif [ \"$(shasum -a 256 < %s | cut -d' ' -f1)\" != %s ]; then echo \"건너뜀: 계획 뒤 내용이 바뀜: \"%s; rc=1" % (src_q, q(digest), src_q),
+              "  else mkdir -p %s && mv %s %s || rc=1; fi" % (q(d), src_q, dst_q),
+              "fi"]
+        U += ["if [ -e %s ]; then" % dst_q,
+              "  if [ -e %s ]; then echo \"충돌: 원래 위치에 새 파일이 있어 건너뜀: \"%s; rc=1" % (src_q, dst_q),
+              "  else mv %s %s || rc=1; fi" % (dst_q, src_q),
+              "fi"]
         for ln in _memory_index_lines(m["path"]):
             todo.append("%s: %s" % (short(os.path.join(os.path.dirname(m["path"]), "MEMORY.md")), ln[:120]))
-    A += ["echo '보관 %d개 완료. MEMORY.md 에서 아래 줄은 지우지 않았다 — 직접 정리(%d줄):'" % (len(moves), len(todo))]
+    A += ["echo '보관 %d개 처리 끝. MEMORY.md 에서 아래 줄은 지우지 않았다 — 직접 정리(%d줄):'" % (len(moves), len(todo))]
     A += ["echo %s" % q(t) for t in todo]
-    U.append("exit 0")
+    A.append("exit $rc")
+    U.append("exit $rc")
     for name, lines in (("apply-archive.sh", A), ("undo-archive.sh", U)):
         p = os.path.join(out_dir, name)
         atomic_write(p, "\n".join(lines) + "\n")

@@ -751,6 +751,49 @@ class MaintainRegressions(unittest.TestCase):
         self.assertEqual(run(["/bin/sh", str(self.root / "undo-archive.sh")], capture_output=True).returncode, 0)
         self.assertEqual(note.read_text(), "메모")
 
+    def _archive(self, note):
+        from subprocess import run
+        M.write_archive_scripts([{"path": str(note)}], str(self.root), str(self.today))
+        return lambda name: run(["/bin/sh", str(self.root / name)], capture_output=True, text=True)
+
+    def test_archive_apply_and_undo_round_trip(self):
+        note = self.write("memory/a.md", "메모")
+        script = self._archive(note)
+        done = self.root / "memory" / "_보관" / str(self.today) / "a.md"
+        self.assertEqual(script("apply-archive.sh").returncode, 0)
+        self.assertEqual((done.read_text(), note.exists()), ("메모", False))
+        self.assertEqual(script("undo-archive.sh").returncode, 0)
+        self.assertEqual((note.read_text(), done.exists()), ("메모", False))
+
+    def test_archive_apply_keeps_both_when_destination_exists_or_note_changed(self):
+        note = self.write("memory/a.md", "새 메모")
+        script = self._archive(note)
+        done = self.root / "memory" / "_보관" / str(self.today) / "a.md"
+        done.parent.mkdir(parents=True)
+        done.write_text("이전 보관본")
+        result = script("apply-archive.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("충돌", result.stdout)
+        self.assertEqual((note.read_text(), done.read_text()), ("새 메모", "이전 보관본"))
+        done.unlink()
+        note.write_text("계획 뒤에 고친 메모")
+        result = script("apply-archive.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("바뀜", result.stdout)
+        self.assertEqual(note.read_text(), "계획 뒤에 고친 메모")
+        self.assertFalse(done.exists())
+
+    def test_archive_undo_keeps_both_when_new_note_appeared(self):
+        note = self.write("memory/a.md", "메모")
+        script = self._archive(note)
+        self.assertEqual(script("apply-archive.sh").returncode, 0)
+        note.write_text("그 사이 새로 쓴 메모")
+        result = script("undo-archive.sh")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("충돌", result.stdout)
+        done = self.root / "memory" / "_보관" / str(self.today) / "a.md"
+        self.assertEqual((note.read_text(), done.read_text()), ("그 사이 새로 쓴 메모", "메모"))
+
     def test_unset_rules_dir_never_globs_root(self):
         glob = self.patch(M.glob, "glob", return_value=[])
         M.RuleIndex(self.cfg)
