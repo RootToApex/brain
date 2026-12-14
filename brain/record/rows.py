@@ -825,7 +825,10 @@ def _undo(con, did, by, caused, settled, hold=""):
               or any(p.get(k) != v for k, v in d["후"].items())):
             hold = "그 뒤 고친 행"
     if not hold:
-        return local.update(con, did, {k: d["전"].get(k) for k in d["후"]}, "재추출 되돌림(이력 %d)" % eid)
+        up = {k: d["전"].get(k) for k in d["후"]}
+        if p.get("검색 문장"):
+            up["검색 문장 상태"] = "최신"  # 되돌린 원문과 지문이 다르면 local.update 가 다시 '갱신 필요'로 내린다
+        return local.update(con, did, up, "재추출 되돌림(이력 %d)" % eid)
     rp = {}
     review(rp, "재추출로 거둔 %s 이(가) 바꾼 상태를 되돌리지 않음(%s)" % (by, hold), owner="허브",
            nxt="지금 상태·관계가 맞는지 보고 고치거나 그대로 둔다")

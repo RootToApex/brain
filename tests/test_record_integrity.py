@@ -13,7 +13,7 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli, extract, github, history, importer, local, notion, rows
+from brain.record import __main__ as cli, extract, github, history, importer, local, notion, rows, search_text
 from brain.record.db import tx
 from tests.test_record import Base, line, mkdec, write_tr
 
@@ -419,6 +419,23 @@ class RetractRestores(CliBase):
         self.cand(1, "b", "번복", "DEC-1")
         self.assertEqual(self.cli("set-axis", "DEC-1", "backend")[0], 0)
         self.assert_held("DEC-1", "대체됨", "그 뒤 고친 행")
+
+    def test_search_sentence_is_current_again(self):
+        row = local.get(self.con, "DEC-1")
+        local.update(self.con, "DEC-1", search_text.properties(dict(row, props=local.props(row)), "옛 규칙 문장"), "검색 문장 채움")
+        before = self.props("DEC-1")
+        self.cand(1, "b", "번복", "DEC-1")
+        self.assertEqual(self.props("DEC-1")["검색 문장 상태"], "갱신 필요")
+        self.retract(1)
+        self.assertEqual(self.props("DEC-1"), before)
+
+    def test_outdated_search_sentence_stays_outdated(self):
+        row = local.get(self.con, "DEC-1")
+        local.update(self.con, "DEC-1", search_text.properties(dict(row, props=local.props(row)), "옛 규칙 문장"), "검색 문장 채움")
+        local.update(self.con, "DEC-1", {"내용": "고친 내용"})
+        self.cand(1, "b", "번복", "DEC-1")
+        self.retract(1)
+        self.assertEqual((self.props("DEC-1")["상태"], self.props("DEC-1")["검색 문장 상태"]), ("유효", "갱신 필요"))
 
     def test_chain(self):
         for segs in ((1,), (1, 2), (2, 1), None):
