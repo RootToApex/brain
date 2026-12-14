@@ -11,8 +11,8 @@ import time
 from . import DEFAULTS, log, now_iso, parse_ts
 from .check import allowed, check_payload, load_allowlist
 from .db import changelog, tx
-from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, NotionError, confirmed_page_id, create_pages,
-                     legacy_rejection, rows_by_keys, unescape)
+from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, WRITE_DENIED, NotionError, confirmed_page_id,
+                     create_pages, legacy_rejection, rows_by_keys, unescape)
 
 AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시각:start", "기록 키", "출처", "원문 생략",
             "원문 생략 사유", "포착 경로"}
@@ -278,8 +278,8 @@ def send_creates(con, c, cost_box, stop_at=None):
             try:
                 out = create_pages(c, ds, pages, cost_box)
             except NotionError as e:
-                if e.kind == INPUT_REJECTED and not e.uncertain and len(batch) > 1:
-                    # 전체가 입력 검증에서 거부된 경우만 개별 시도로 바꾼다.
+                if e.kind in (INPUT_REJECTED, WRITE_DENIED) and not e.uncertain and len(batch) > 1:
+                    # 전체가 입력 검증에서 거부됐거나 실행 전에 막힌 경우만 개별 시도로 바꾼다.
                     with tx(con):
                         for it in batch:
                             con.execute("""UPDATE queue SET status='대기', attempts=attempts-1, sent_at=NULL, updated_at=?

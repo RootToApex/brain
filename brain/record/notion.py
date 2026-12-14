@@ -16,6 +16,7 @@ T_FETCH = "mcp__claude_ai_Notion__notion-fetch"
 INPUT_REJECTED = "입력 검증 거부"
 TARGET_MISSING = "노션 대상 없음"
 REQUEST_REJECTED = "노션 요청 거부"
+WRITE_DENIED = "쓰기 전 차단"
 _WRITE_UNKNOWN = "노션 쓰기 결과 미확인"
 
 
@@ -70,12 +71,17 @@ def legacy_rejection(error):
     return None
 
 
+_HOOK_BLOCK = re.compile(r"PreToolUse:\S+ hook error: ")  # 실행 전에 막힌 호출에 Claude Code 가 돌려주는 결과
+
+
 def _write_result(r, tool, args, calls):
     uses = r.get("uses", [x["name"] for x in calls])
     if r.get("incomplete") or r.get("is_error"):
         raise NotionError("쓰기 중계 미완료", "도구 호출의 전체 결과를 확인할 수 없음", uncertain=True, calls=calls)
     if not uses and not calls:
         raise NotionError("호출 안 됨", "도구를 부르지 않음")
+    if len(uses) == len(r["calls"]) and all(x["is_error"] and _HOOK_BLOCK.match(x["result"]) for x in r["calls"]):
+        raise NotionError(WRITE_DENIED, "모델이 인자를 바꿔 호출해 실행 전에 막음", calls=calls)
     if uses != [tool] or len(calls) != 1 or r["denials"]:
         raise NotionError("쓰기 호출 불일치", "요청한 도구 한 건의 결과를 확인할 수 없음", uncertain=True, calls=calls)
     call = calls[0]
@@ -109,7 +115,7 @@ def relay(c, tool, args, paginate=False, cost_box=None):
     last = None
     for model in models:
         try:
-            r = run_notion(tool, args, model, c["claude_timeout_sec"], paginate=paginate)
+            r = run_notion(tool, args, model, c["claude_timeout_sec"], paginate=paginate, write=write)
         except ClaudeError as e:  # 시간 초과 등: 보냈는지 모름
             # 사용량 예산에 막힌 건 보내기 전이라 '결과 미확인'이 아니다
             raise NotionError("노션 호출 실패", str(e), uncertain=(write and e.kind != "사용량 예산")) from e

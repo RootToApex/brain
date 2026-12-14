@@ -3,12 +3,16 @@
 추출용: --safe-mode + 훅 끔 + 도구 없음 + MCP 금지 + --json-schema + --no-session-persistence
 노션용: 훅 끔 + 내장 도구 없음 + --allowedTools(그 호출의 노션 도구만) + --permission-mode dontAsk
        + --no-session-persistence. --safe-mode 금지(MCP 를 끈다). 모델은 페이로드를 그대로 호출만.
+       쓰기는 훅을 끄는 대신 쓰기 직전 관문(write_guard.py)만 남긴다 — 사용자·프로젝트 설정은 읽지 않는다.
 두 호출 모두 자식 환경에서 ANTHROPIC_API_KEY·ANTHROPIC_AUTH_TOKEN 을 뺀다(구독 인증만).
 """
 import json
 import os
 import re
 import subprocess
+import sys
+
+from .write_guard import fingerprint
 
 NO_HOOKS = '{"disableAllHooks":true}'
 STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
@@ -44,10 +48,16 @@ def extract_cmd(model, schema):
             "--output-format", "stream-json", "--verbose", "--json-schema", json.dumps(schema, ensure_ascii=False)]
 
 
-def notion_cmd(model, tools):
-    return ["claude", "-p", "--model", model, "--settings", NO_HOOKS, "--no-session-persistence",
-            "--tools", "", "--allowedTools", ",".join(tools), "--permission-mode", "dontAsk",
-            "--output-format", "stream-json", "--verbose"]
+def notion_cmd(model, tools, approved=None):
+    """approved = 쓰기 호출 하나의 지문. 주면 그 호출이 아닌 도구 실행을 실행 전에 막는다(훅이 못 떠도 막힘: onFailure)."""
+    settings = ["--settings", NO_HOOKS]
+    if approved:
+        guard = {"type": "command", "command": sys.executable, "timeout": 30, "onFailure": "block",
+                 "args": ["-I", os.path.join(os.path.dirname(os.path.abspath(__file__)), "write_guard.py"), approved]}
+        settings = ["--settings", json.dumps({"hooks": {"PreToolUse": [{"hooks": [guard]}]}}), "--setting-sources", ""]
+    return ["claude", "-p", "--model", model] + settings + [
+        "--no-session-persistence", "--tools", "", "--allowedTools", ",".join(tools), "--permission-mode", "dontAsk",
+        "--output-format", "stream-json", "--verbose"]
 
 
 def _run(cmd, prompt, timeout):
@@ -212,8 +222,9 @@ def _check_extract(p, d, rate):
                 "out_tokens": u.get("output_tokens") or 0, "rate": rate}
 
 
-def run_notion(tool, args, model, timeout, paginate=False):
+def run_notion(tool, args, model, timeout, paginate=False, write=False):
     """노션 MCP 도구 하나를 페이로드 그대로 호출시키고, 모델 말이 아니라 실제 tool_use 입력·tool_result 를 돌려준다.
+    write=True 면 인자가 args 와 다른 호출은 실행 전에 막힌다.
     → {"calls": [(input, result_text, is_error)], "cost": x}"""
     prompt = ("You are a relay. Call the tool `%s` with EXACTLY the JSON arguments below — do not change, "
               "translate, reorder or add anything. %s Do not call any other tool. After the tool returns, reply only DONE.\n\n"
@@ -221,7 +232,7 @@ def run_notion(tool, args, model, timeout, paginate=False):
         tool,
         "If the result has has_more=true, call the same tool again with the same arguments plus start_cursor=next_cursor until has_more is false." if paginate else "Call it once.",
         json.dumps(args, ensure_ascii=False))
-    return _guarded_relay(notion_cmd(model, [tool]), prompt, timeout)
+    return _guarded_relay(notion_cmd(model, [tool], fingerprint(tool, args) if write else None), prompt, timeout)
 
 
 def run_notion_multi(items, model, timeout):
