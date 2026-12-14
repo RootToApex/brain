@@ -33,6 +33,20 @@ NOT_OWNER_PREFIX = {
 OWNER_ORIGINS = (None, "human")   # 오너가 친 줄: origin 없음(옛 형식) 또는 origin.kind=human(새 형식)
 
 
+class ParseError(Exception):
+    pass
+
+
+def _typed(obj, key, kind):
+    """obj[key] 를 kind 자료형으로. 없거나 비었으면 빈 값, 자료형이 다르면 그 줄만 ParseError."""
+    if not isinstance(obj, dict):
+        raise ParseError("%s 를 담은 객체 형식" % key)
+    value = obj.get(key) or kind()
+    if not isinstance(value, kind):
+        raise ParseError("%s 형식" % key)
+    return value
+
+
 def owner_body(txt):
     """오너 원문 = 하네스가 붙인 블록(<system-reminder> 등)을 떼어낸 본문 하나.
     판별(text_role·is_owner_text)·저장(수집 parse_line·프롬프트 훅 meta)·인용 대조(rows.owner_messages) 모두 이 함수를 쓴다."""
@@ -57,7 +71,7 @@ def owner_role(o, txt):
     """jsonl 사용자 줄 하나의 역할(오너 판별 한 곳). → user(오너) / agent / meta / shell / summary / system / None(수집 안 함).
     오너 = type=user · 사이드체인 아님 · origin 없음 또는 human · isMeta·isCompactSummary 아님 · tool_result 없음(단 선택지 답은
     오너가 고른 답이라 오너) · 본문이 NOT_OWNER_PREFIX 로 시작하지 않음."""
-    kind = (o.get("origin") or {}).get("kind")
+    kind = _typed(o, "origin", dict).get("kind")
     blocks = (o.get("message") or {}).get("content")
     tool_res = isinstance(blocks, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in blocks)
     tr = text_role(txt)
@@ -90,14 +104,10 @@ def _skill_args(txt):
 
 def _ask_text(inp):
     out = []
-    for q in (inp or {}).get("questions", []):
-        opts = " / ".join(o.get("label", "") for o in q.get("options", []))
+    for q in _typed(inp, "questions", list):
+        opts = " / ".join(_typed(o, "label", str) for o in _typed(q, "options", list))
         out.append("%s (선택지: %s)" % (q.get("question", ""), opts))
     return "[선택지 질문] " + " | ".join(out)
-
-
-class ParseError(Exception):
-    pass
 
 
 def parse_line(o):
@@ -108,7 +118,7 @@ def parse_line(o):
     typ = o.get("type")
     if typ not in ("user", "assistant") or o.get("isSidechain"):
         return None
-    uuid = o.get("uuid")
+    uuid = _typed(o, "uuid", str)
     msg = o.get("message")
     if not uuid or not isinstance(msg, dict):
         raise ParseError("uuid/message 없음")
@@ -123,20 +133,20 @@ def parse_line(o):
                 raise ParseError("블록 형식")
             bt = b.get("type")
             if bt == "text":
-                parts.append(b.get("text", ""))
+                parts.append(_typed(b, "text", str))
             elif bt == "tool_use" and b.get("name") == "AskUserQuestion":
-                parts.append(_ask_text(b.get("input")))
-                extra["ask_tool_use_id"] = b.get("id")
+                parts.append(_ask_text(_typed(b, "input", dict)))
+                extra["ask_tool_use_id"] = _typed(b, "id", str)
             elif bt == "tool_result":
                 tur = o.get("toolUseResult")
                 if isinstance(tur, dict) and "answers" in tur:
                     ans = tur.get("answers")
                     parts.append("[선택지 답] " + json.dumps(ans, ensure_ascii=False))
-                    extra["ask_result_id"] = b.get("tool_use_id")
+                    extra["ask_result_id"] = _typed(b, "tool_use_id", str)
         txt = "\n".join(p for p in parts if p)
     else:
         raise ParseError("content 형식")
-    txt = owner_body(txt)
+    txt = owner_body(txt).encode("utf-8", "replace").decode("utf-8")  # 짝 잃은 대리 문자는 DB·색인에 못 쓴다
     if not txt:
         return None
     role = typ
@@ -153,8 +163,8 @@ def parse_line(o):
             txt = txt[:SHELL_MAX]
     if not txt:
         return None
-    return {"uuid": uuid, "role": role, "text": txt, "ts": o.get("timestamp") or "",
-            "session_id": o.get("sessionId") or "", "extra": extra}
+    return {"uuid": uuid, "role": role, "text": txt, "ts": _typed(o, "timestamp", str),
+            "session_id": _typed(o, "sessionId", str), "extra": extra}
 
 
 def _project_dir(path):
@@ -245,7 +255,12 @@ def collect(con, c, since):
     tot_new = tot_err = 0
     bad = []
     for p in list_files(c):
-        n, e = scan_file(con, c, p, since)
+        try:
+            n, e = scan_file(con, c, p, since)
+        except OSError as error:  # 못 읽은 파일은 지점을 옮기지 않아 다음 회차에 다시 읽는다. DB 오류는 그대로 올린다
+            tot_err += 1
+            bad.append((p, type(error).__name__))
+            continue
         tot_new += n
         tot_err += e
         if e:
