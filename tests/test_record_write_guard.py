@@ -87,14 +87,12 @@ class TWriteGuard(Base):
         self.assertTrue(caught.exception.uncertain)  # 막힌 뒤 다시 불러 실행됐으면 결과 확인 대상
 
     def test_blocked_batch_is_retried_one_page_at_a_time(self):
-        ds = self.c["notion"]["knowledge_ds"]
-        for key in ("bad", "good"):
-            self.con.execute("""INSERT INTO queue(req_key,op,db,target,payload,status,created_at,updated_at)
-              VALUES(?,'create','knowledge',?,?,'대기','t','t')""", (key, ds, json.dumps({"props": {"기록 키": key}, "content": ""})))
+        for did in ("KNW-1", "KNW-2"):
+            self.enqueue_knowledge(did)
 
         def run(tool, args, *unused, **kwargs):
             keys = [p["properties"]["기록 키"] for p in args["pages"]]
-            if "bad" in keys:
+            if "pub:KNW-1" in keys:
                 return self.denied(args)
             made = {"pages": [{"id": "11111111-1111-1111-1111-111111111111", "properties": {"기록 키": keys[0]}}]}
             return {"calls": [{"name": tool, "input": args, "result": json.dumps(made), "is_error": False}], "cost": 0, "denials": []}
@@ -102,4 +100,4 @@ class TWriteGuard(Base):
         with mock.patch.object(notion, "run_notion", side_effect=run):
             self.assertEqual(send.send_creates(self.con, self.c, []), (1, 1))
         self.assertEqual([tuple(r) for r in self.con.execute("SELECT req_key,status,attempts FROM queue ORDER BY id")],
-                         [("bad", "실패", 1), ("good", "완료", 1)])
+                         [("pub:KNW-1", "실패", 1), ("pub:KNW-2", "완료", 1)])

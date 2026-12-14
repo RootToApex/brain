@@ -29,19 +29,12 @@ def result(tool, args, response, is_error=True, **kwargs):
 
 
 class TNotionReject(Base):
-    def enqueue(self, key, axis="전역"):
-        props = {"기록 키": key, "제목": key, "축": axis}
-        payload = json.dumps({"props": props, "content": "본문"})
-        cur = self.con.execute("""INSERT INTO queue(req_key,op,db,payload,status)
-          VALUES(?,'create','knowledge',?,'대기')""", (key, payload))
-        return cur.lastrowid
-
-    def queue(self, key):
-        return self.con.execute("SELECT * FROM queue WHERE req_key=?", (key,)).fetchone()
+    def queue(self, did):
+        return self.con.execute("SELECT * FROM queue WHERE req_key=?", ("pub:" + did,)).fetchone()
 
     def test_three_page_batch_isolates_actual_notion_validation_error(self):
-        for key, axis in (("good1", "전역"), ("pub:KNW-2", "research"), ("good2", "ACME")):
-            self.enqueue(key, axis)
+        for key, axis in (("KNW-1", "전역"), ("KNW-2", "research"), ("KNW-3", "ACME")):
+            self.enqueue_knowledge(key, axis)
         attempted = []
 
         def run(tool, args, *unused, **kwargs):
@@ -49,7 +42,7 @@ class TNotionReject(Base):
             attempted.append([p["기록 키"] for p in props])
             if any(p["축"] == "research" for p in props):
                 return result(tool, args, api_error(400, "validation_error"))
-            pid = PAGE if props[0]["기록 키"] == "good1" else PAGE.replace("1", "2")
+            pid = PAGE if props[0]["기록 키"] == "pub:KNW-1" else PAGE.replace("1", "2")
             return result(tool, args, json.dumps({"pages": [{"id": pid, "properties": props[0]}]}), False)
 
         with mock.patch.object(notion, "run_notion", side_effect=run), mock.patch.object(send, "rows_by_keys") as lookup:
@@ -58,10 +51,11 @@ class TNotionReject(Base):
             send.resolve_uncertain(self.con, self.c, [], wait=0)
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))
         lookup.assert_not_called()
-        self.assertEqual(attempted, [["good1", "pub:KNW-2", "good2"], ["good1"], ["pub:KNW-2"], ["good2"]])
-        self.assertEqual([self.queue(k)["status"] for k in ("good1", "pub:KNW-2", "good2")], ["완료", "차단", "완료"])
-        self.assertEqual(self.queue("pub:KNW-2")["attempts"], 1)
-        self.assertIn('property "축": "research"', self.queue("pub:KNW-2")["last_error"])
+        self.assertEqual(attempted, [["pub:KNW-1", "pub:KNW-2", "pub:KNW-3"], ["pub:KNW-1"], ["pub:KNW-2"],
+                                     ["pub:KNW-3"]])
+        self.assertEqual([self.queue(k)["status"] for k in ("KNW-1", "KNW-2", "KNW-3")], ["완료", "차단", "완료"])
+        self.assertEqual(self.queue("KNW-2")["attempts"], 1)
+        self.assertIn('property "축": "research"', self.queue("KNW-2")["last_error"])
 
     def test_write_error_classes(self):
         cases = [
@@ -87,18 +81,18 @@ class TNotionReject(Base):
 
     def test_ambiguous_creates_stay_unconfirmed_after_the_next_round(self):
         responses = {
-            "server": (api_error(500, "internal_server_error"), True, {}),
-            "empty": ("", False, {}),
-            "incomplete": (api_error(400, "validation_error"), True, {"incomplete": True}),
-            "truncated": (api_error(400, "validation_error")[:300], True, {}),
+            "KNW-1": (api_error(500, "internal_server_error"), True, {}),
+            "KNW-2": ("", False, {}),
+            "KNW-3": (api_error(400, "validation_error"), True, {"incomplete": True}),
+            "KNW-4": (api_error(400, "validation_error")[:300], True, {}),
         }
         self.c["notion_batch"] = 1
         for key in responses:
-            self.enqueue(key)
+            self.enqueue_knowledge(key)
 
         def run(tool, args, *unused, **kwargs):
             key = args["pages"][0]["properties"]["기록 키"]
-            response, is_error, extra = responses[key]
+            response, is_error, extra = responses[key[4:]]
             return result(tool, args, response, is_error, **extra)
 
         with mock.patch.object(notion, "run_notion", side_effect=run) as relay, \
@@ -116,17 +110,17 @@ class TNotionReject(Base):
         codes = {401: "unauthorized", 403: "restricted_resource", 409: "conflict_error", 429: "rate_limited"}
         self.c.update(notion_batch=1, max_attempts=2)
         for code in codes:
-            self.enqueue(str(code))
+            self.enqueue_knowledge("KNW-%d" % code)
 
         def run(tool, args, *unused, **kwargs):
-            code = int(args["pages"][0]["properties"]["기록 키"])
+            code = int(args["pages"][0]["properties"]["기록 키"][len("pub:KNW-"):])
             return result(tool, args, api_error(code, codes[code]))
 
         with mock.patch.object(notion, "run_notion", side_effect=run) as relay, \
                 mock.patch.object(send, "rows_by_keys") as lookup:
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 4))
             for code in codes:
-                self.assertEqual((self.queue(str(code))["status"], self.queue(str(code))["attempts"]), ("실패", 1))
+                self.assertEqual((self.queue("KNW-%d" % code)["status"], self.queue("KNW-%d" % code)["attempts"]), ("실패", 1))
             self.assertEqual(send.retry_failed(self.con, self.c), 0)
             self.con.execute("UPDATE queue SET updated_at='2000-01-01T00:00:00Z'")
             self.assertEqual(send.retry_failed(self.con, self.c), 4)
@@ -135,18 +129,18 @@ class TNotionReject(Base):
         self.assertEqual(relay.call_count, 8)
         lookup.assert_not_called()
         for code in codes:
-            row = self.queue(str(code))
+            row = self.queue("KNW-%d" % code)
             self.assertEqual((row["status"], row["attempts"]), ("차단", 2))
             self.assertIn("재시도 소진", row["last_error"])
 
     def test_legacy_truncated_rejection_stops_without_lookup_and_shows_reason(self):
-        self.enqueue("pub:KNW-2", "research")
+        self.enqueue_knowledge("KNW-2", "research")
         error = ("노션 쓰기 결과 미확인: " + api_error(400, "validation_error"))[:300]
         self.con.execute("UPDATE queue SET status='결과 미확인', last_error=?", (error,))
         with mock.patch.object(send, "rows_by_keys") as lookup:
             send.resolve_uncertain(self.con, self.c, [], wait=0)
         lookup.assert_not_called()
-        self.assertEqual(self.queue("pub:KNW-2")["status"], "차단")
+        self.assertEqual(self.queue("KNW-2")["status"], "차단")
         with mock.patch("brain.maintain.index_refresh_warning", return_value=None), \
                 mock.patch.object(status, "_embedding_backlog_lines", return_value=[]):
             lines = "\n".join(status.summary_lines(self.con, self.c, short=True))
@@ -158,7 +152,8 @@ class TNotionReject(Base):
         for entry in ("오래된 보냄", "이전 실패", "이전 대기", "생성 오류", "생성 응답 누락"):
             with self.subTest(entry=entry):
                 self.con.execute("DELETE FROM queue")
-                row_id = self.enqueue(entry)
+                self.con.execute("DELETE FROM records")
+                row_id = self.enqueue_knowledge("KNW-1")
                 counter_key = send.UNCERTAIN_ROUNDS + str(row_id)
                 self.con.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,6)", (counter_key,))
 
@@ -179,7 +174,7 @@ class TNotionReject(Base):
                     with mock.patch.object(send, "create_pages", return_value=[]):
                         send.send_creates(self.con, self.c, [])
 
-                self.assertEqual(self.queue(entry)["status"], "결과 미확인")
+                self.assertEqual(self.queue("KNW-1")["status"], "결과 미확인")
                 counter = self.con.execute("SELECT v FROM meta WHERE k=?", (counter_key,)).fetchone()
                 self.assertEqual(int(counter["v"]) if counter else 0, 0)
                 with mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup:
@@ -187,7 +182,7 @@ class TNotionReject(Base):
                 self.assertEqual(lookup.call_count, 2)
 
     def test_lookup_stops_at_six_rounds_and_does_not_recreate(self):
-        row_id = self.enqueue("key")
+        row_id = self.enqueue_knowledge("KNW-1")
         self.con.execute("UPDATE queue SET status='결과 미확인', last_error='응답 유실'")
         with mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup, \
                 mock.patch.object(notion, "run_notion") as relay:
@@ -204,12 +199,12 @@ class TNotionReject(Base):
             self.assertIn("자동 확인 중단 1건", "\n".join(status.summary_lines(self.con, self.c, short=True)))
         with mock.patch("brain.record.__main__.cfg", return_value=self.c), redirect_stderr(io.StringIO()):
             self.assertEqual(main(["retry-queue", str(row_id), "--reason", "수정"]), 1)
-        self.assertEqual(self.queue("key")["status"], "결과 미확인")
-        self.assertEqual(self.queue("key")["last_error"], "응답 유실")
+        self.assertEqual(self.queue("KNW-1")["status"], "결과 미확인")
+        self.assertEqual(self.queue("KNW-1")["last_error"], "응답 유실")
 
     def test_lookup_cap_counts_only_completed_query_rounds(self):
         self.c["uncertain_max_rounds"] = 1
-        self.enqueue("key")
+        self.enqueue_knowledge("KNW-1")
         self.con.execute("UPDATE queue SET status='결과 미확인'")
         with mock.patch.object(send, "rows_by_keys", side_effect=notion.NotionError("부분 응답", "시험")) as lookup:
             with self.assertRaises(notion.NotionError):
@@ -219,11 +214,11 @@ class TNotionReject(Base):
             send.resolve_uncertain(self.con, self.c, [], wait=0)
             send.resolve_uncertain(self.con, self.c, [], wait=0)
         self.assertEqual(lookup.call_count, 2)
-        self.assertEqual(self.queue("key")["status"], "결과 미확인")
+        self.assertEqual(self.queue("KNW-1")["status"], "결과 미확인")
 
     def test_budget_denial_before_lookup_does_not_use_a_round(self):
         self.c["uncertain_max_rounds"] = 1
-        self.enqueue("key")
+        self.enqueue_knowledge("KNW-1")
         self.con.execute("UPDATE queue SET status='결과 미확인'")
         with mock.patch.object(notion, "run_notion", side_effect=notion.ClaudeError("사용량 예산", "시험")):
             with self.assertRaises(notion.NotionError):
@@ -234,16 +229,14 @@ class TNotionReject(Base):
         self.assertEqual(lookup.call_count, 2)
 
     def test_retry_queue_rebuilds_payload_and_logs_reason(self):
-        key, _ = local.create(self.con, "knowledge", {"제목": "지식", "종류": "TIL", "검증": "검증됨",
-                                                     "근거": "시험", "축": "research"})
-        req_key = "pub:" + key
-        row_id = self.enqueue(req_key, "research")
+        key = "KNW-1"
+        row_id = self.enqueue_knowledge(key, "research")
         self.con.execute("UPDATE queue SET status='차단', attempts=1, last_error='확정 거부', sent_at='t'")
         local.update(self.con, key, {"축": "ACME"})
         self.assertEqual(send.publish_verified(self.con, self.c)["대기"], 0)
         with mock.patch("brain.record.__main__.cfg", return_value=self.c), redirect_stdout(io.StringIO()):
             self.assertEqual(main(["retry-queue", str(row_id), "--reason", "축 수정"]), 0)
-        row = self.queue(req_key)
+        row = self.queue(key)
         self.assertEqual((row["status"], row["attempts"], row["last_error"], row["sent_at"]), ("대기", 0, None, None))
         self.assertEqual(json.loads(row["payload"])["props"]["축"], "ACME")
         event = self.con.execute("SELECT detail FROM changelog WHERE page_id=? ORDER BY id DESC", ("queue:%d" % row_id,)).fetchone()
@@ -251,16 +244,18 @@ class TNotionReject(Base):
 
     def test_skip_axes_excludes_new_and_already_queued_rows_without_model(self):
         self.assertEqual(self.c["notion_skip_axes"], ["testDemo"])
-        self.c["notion_skip_axes"].append("시험 축")
         did, _ = local.create(self.con, "knowledge", {"제목": "지식", "종류": "TIL", "검증": "검증됨",
                                                      "근거": "시험", "축": "testDemo"})
-        self.enqueue("existing", "시험 축")
+        self.c["notion_skip_axes"] = []
+        self.enqueue_knowledge("KNW-2", "시험 축")
+        self.con.execute("DELETE FROM queue WHERE req_key=?", ("pub:" + did,))
+        self.c["notion_skip_axes"] = ["testDemo", "시험 축"]
         with mock.patch("brain.record.usage.gate") as gate, mock.patch.object(notion, "run_notion") as relay:
             self.assertEqual(send.publish_verified(self.con, self.c)["노션 제외"], 1)
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))
         gate.assert_not_called()
         relay.assert_not_called()
-        for key, axis in (("pub:" + did, "testDemo"), ("existing", "시험 축")):
+        for key, axis in ((did, "testDemo"), ("KNW-2", "시험 축")):
             row = self.queue(key)
             self.assertEqual((row["status"], row["attempts"]), ("노션 제외", 0))
             self.assertIn(axis, row["last_error"])

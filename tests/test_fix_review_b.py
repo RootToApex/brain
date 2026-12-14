@@ -100,20 +100,13 @@ class QueueReviewTests(Base):
         self.c["notion_skip_axes"] = ["testDemo"]
         self.assertEqual(send.publish_verified(self.con, self.c)["노션 제외"], 1)
         published = self.con.execute("SELECT id FROM queue WHERE req_key=?", ("pub:" + did,)).fetchone()[0]
-        queued = self.enqueue("key", status="노션 제외", axis="testDemo")
-        for queue_id in (published, queued):
-            with self.subTest(queue_id=queue_id):
-                self.assertEqual(self.command("retry-queue", queue_id),
-                                 (1, "", "대기열 %d · 노션 제외 축: testDemo\n" % queue_id))
-                self.assertEqual(self.queue(queue_id)["status"], "노션 제외")
+        self.assertEqual(self.command("retry-queue", published),
+                         (1, "", "대기열 %d · 노션 제외 축: testDemo\n" % published))
+        self.assertEqual(self.queue(published)["status"], "노션 제외")
         self.c["notion_skip_axes"] = []
-        for queue_id in (published, queued):
-            with self.subTest(queue_id=queue_id):
-                self.assertEqual(self.command("retry-queue", queue_id),
-                                 (0, "대기열 %d · 대기로 변경\n" % queue_id, ""))
-                row = self.queue(queue_id)
-                self.assertEqual((row["status"], row["attempts"], row["last_error"], row["sent_at"]),
-                                 ("대기", 0, None, None))
+        self.assertEqual(self.command("retry-queue", published), (0, "대기열 %d · 대기로 변경\n" % published, ""))
+        row = self.queue(published)
+        self.assertEqual((row["status"], row["attempts"], row["last_error"], row["sent_at"]), ("대기", 0, None, None))
 
 
 class OwnerQuoteReviewTests(Base):

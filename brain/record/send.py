@@ -18,6 +18,7 @@ AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시�
             "원문 생략 사유", "포착 경로"}
 UNCERTAIN_ROUNDS = "notion_uncertain_rounds:"
 CONFIRMED_REJECTION = "확정 거부"
+NOT_PUBLISH = "지식 발행 요청이 아님 — 원본은 로컬에만 둔다"
 
 
 def allow_ids(con, c):
@@ -150,24 +151,6 @@ def resolve_uncertain(con, c, cost_box, wait=None):
     return res
 
 
-def _resolve_refs(con, props):
-    """'@q:<요청 키>' 관계 자리를 실제 노션 ID 로. 못 풀면 None(다음에)."""
-    out = dict(props)
-    for k, v in props.items():
-        if isinstance(v, list) and any(isinstance(x, str) and x.startswith("@q:") for x in v):
-            ids = []
-            for x in v:
-                if isinstance(x, str) and x.startswith("@q:"):
-                    r = con.execute("SELECT notion_id FROM queue WHERE req_key=? AND status='완료'", (x[3:],)).fetchone()
-                    if not r:
-                        return None
-                    ids.append(r["notion_id"])
-                else:
-                    ids.append(x)
-            out[k] = ids
-    return out
-
-
 def _block_create(con, c, queue_id, error, why="재시도 소진"):
     detail = "%s: %s" % (why, error or "전송 실패")
     con.execute("UPDATE queue SET status='차단', last_error=?, updated_at=? WHERE id=?", (detail, now_iso(), queue_id))
@@ -226,14 +209,19 @@ def send_creates(con, c, cost_box, stop_at=None):
         it = dict(r)
         pl = json.loads(it["payload"])
         axis = pl["props"].get("축")
-        if skip_axes and axis not in skip_axes and it["req_key"].startswith("pub:"):
+        refused = None
+        if not it["req_key"].startswith("pub:"):
+            refused = NOT_PUBLISH
+        elif skip_axes and axis not in skip_axes:
             record = con.execute("SELECT axis FROM records WHERE page_id=?", (it["req_key"][4:],)).fetchone()
             if record:
                 axis = record["axis"]
-        if axis in skip_axes:
+        if not refused and axis in skip_axes:
+            refused = "노션 제외 축: " + axis
+        if refused:
             con.execute("""UPDATE queue SET status='노션 제외', last_error=?, updated_at=?
-              WHERE id=? AND status='대기' AND attempts=?""",
-                        ("노션 제외 축: " + axis, now_iso(), it["id"], it["attempts"]))
+              WHERE id=? AND status='대기' AND attempts=?""", (refused, now_iso(), it["id"], it["attempts"]))
+            changelog(con, "노션 전송 제외", "queue:%d" % it["id"], {"사유": refused})
             continue
         it["_payload"] = pl
         items.append(it)
@@ -245,88 +233,79 @@ def send_creates(con, c, cost_box, stop_at=None):
         if not okb:
             log(c, "노션 전송 쉼: %s" % why)
             return 0, 0
-    by_db = {}
-    for it in items:
-        by_db.setdefault(it["db"], []).append(it)
-    for db, its in by_db.items():
-        ds = c["notion"]["%s_ds" % db]
-        if not allowed(ds, ids):
-            with tx(con):
-                for it in its:
-                    con.execute("UPDATE queue SET status='대상 거부', last_error=? WHERE id=?", ("허용 목록 밖: " + ds, it["id"]))
+    ds = c["notion"]["knowledge_ds"]
+    if not allowed(ds, ids):
+        with tx(con):
+            for it in items:
+                con.execute("UPDATE queue SET status='대상 거부', last_error=? WHERE id=?", ("허용 목록 밖: " + ds, it["id"]))
+        return 0, 0
+    size = c["notion_batch"]
+    batches = deque(items[i:i + size] for i in range(0, len(items), size))
+    while batches:
+        if stop_at and time.time() > stop_at:
+            return sent, failed
+        batch, pages = [], []
+        with tx(con):
+            for it in batches.popleft():
+                pl = it["_payload"]
+                updated = con.execute("""UPDATE queue SET status='보냄', attempts=attempts+1, sent_at=?, updated_at=?
+                  WHERE id=? AND status='대기' AND attempts=?""", (now_iso(), now_iso(), it["id"], it["attempts"]))
+                if updated.rowcount:
+                    batch.append(it)
+                    pages.append({"properties": pl["props"], "content": pl["content"] or ""})
+        if not batch:
             continue
-        size = c["notion_batch"]
-        batches = deque(its[i:i + size] for i in range(0, len(its), size))
-        while batches:
-            if stop_at and time.time() > stop_at:
-                return sent, failed
-            batch, pages = [], []
-            with tx(con):
-                for it in batches.popleft():
-                    pl = it["_payload"]
-                    props = _resolve_refs(con, pl["props"])
-                    if props is None:
-                        continue
-                    updated = con.execute("""UPDATE queue SET status='보냄', attempts=attempts+1, sent_at=?, updated_at=?
-                      WHERE id=? AND status='대기' AND attempts=?""", (now_iso(), now_iso(), it["id"], it["attempts"]))
-                    if updated.rowcount:
-                        it["_props"] = props
-                        batch.append(it)
-                        pages.append({"properties": props, "content": pl["content"] or ""})
-            if not batch:
-                continue
-            try:
-                out = create_pages(c, ds, pages, cost_box)
-            except NotionError as e:
-                if e.kind in (INPUT_REJECTED, WRITE_DENIED) and not e.uncertain and len(batch) > 1:
-                    # 전체가 입력 검증에서 거부됐거나 실행 전에 막힌 경우만 개별 시도로 바꾼다.
-                    with tx(con):
-                        for it in batch:
-                            con.execute("""UPDATE queue SET status='대기', attempts=attempts-1, sent_at=NULL, updated_at=?
-                              WHERE id=?""", (now_iso(), it["id"]))
-                    batches.extendleft([it] for it in reversed(batch))
-                    continue
-                permanent = not e.uncertain and e.kind in (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING)
-                detail = str(e) if permanent else str(e)[:300]
-                if e.uncertain:
-                    # 새 미확인 기록의 잘린 응답을 예전 확정 거부로 다시 해석하지 않는다.
-                    detail = "기록 키 확인 필요: " + detail
-                st = "결과 미확인" if e.uncertain else "실패"
+        try:
+            out = create_pages(c, ds, pages, cost_box)
+        except NotionError as e:
+            if e.kind in (INPUT_REJECTED, WRITE_DENIED) and not e.uncertain and len(batch) > 1:
+                # 전체가 입력 검증에서 거부됐거나 실행 전에 막힌 경우만 개별 시도로 바꾼다.
                 with tx(con):
                     for it in batch:
-                        if permanent:
-                            _block_create(con, c, it["id"], detail, CONFIRMED_REJECTION)
-                            continue
-                        if not e.uncertain and it["attempts"] + 1 >= c["max_attempts"]:
-                            _block_create(con, c, it["id"], detail)
-                            continue
-                        if e.uncertain:
-                            _mark_create_uncertain(con, it["id"], detail)
-                        else:
-                            con.execute("UPDATE queue SET status='실패', last_error=?, updated_at=? WHERE id=?",
-                                        (detail, now_iso(), it["id"]))
-                failed += len(batch)
-                if not permanent:
-                    log(c, "노션 생성 %s %s" % (st, e))
+                        con.execute("""UPDATE queue SET status='대기', attempts=attempts-1, sent_at=NULL, updated_at=?
+                          WHERE id=?""", (now_iso(), it["id"]))
+                batches.extendleft([it] for it in reversed(batch))
                 continue
-            got = {o["key"]: o for o in out if o.get("key")}
+            permanent = not e.uncertain and e.kind in (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING)
+            detail = str(e) if permanent else str(e)[:300]
+            if e.uncertain:
+                # 새 미확인 기록의 잘린 응답을 예전 확정 거부로 다시 해석하지 않는다.
+                detail = "기록 키 확인 필요: " + detail
+            st = "결과 미확인" if e.uncertain else "실패"
             with tx(con):
                 for it in batch:
-                    o = got.get(it["req_key"])
-                    if not o:
-                        _mark_create_uncertain(con, it["id"], "생성 응답에서 기록 키와 페이지 ID 를 확인할 수 없음")
+                    if permanent:
+                        _block_create(con, c, it["id"], detail, CONFIRMED_REJECTION)
                         continue
-                    con.execute("UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=? WHERE id=?",
-                                (o["id"], now_iso(), it["id"]))
-                    copy_upsert(con, db, o["id"], it["_props"], _ai_part(it["_props"]))
-                    body = it["_payload"].get("content") or ""
-                    con.execute("""INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at)
-                      VALUES(?,?,?,?,?,?)""", (o["id"], db, body, "작업자 보냄", now_iso(), now_iso()))
-                    add_allowed(con, c, o["id"], it["_props"].get("제목", ""))
-                    if it["req_key"].startswith("pub:"):  # 로컬 지식 → 노션 발행 완료 표시
-                        con.execute("UPDATE records SET notion_page_id=? WHERE page_id=?", (o["id"], it["req_key"][4:]))
-                    changelog(con, "AI 쓰기", o["id"], {"key": it["req_key"], "db": db})
-                    sent += 1
+                    if not e.uncertain and it["attempts"] + 1 >= c["max_attempts"]:
+                        _block_create(con, c, it["id"], detail)
+                        continue
+                    if e.uncertain:
+                        _mark_create_uncertain(con, it["id"], detail)
+                    else:
+                        con.execute("UPDATE queue SET status='실패', last_error=?, updated_at=? WHERE id=?",
+                                    (detail, now_iso(), it["id"]))
+            failed += len(batch)
+            if not permanent:
+                log(c, "노션 생성 %s %s" % (st, e))
+            continue
+        got = {o["key"]: o for o in out if o.get("key")}
+        with tx(con):
+            for it in batch:
+                o = got.get(it["req_key"])
+                if not o:
+                    _mark_create_uncertain(con, it["id"], "생성 응답에서 기록 키와 페이지 ID 를 확인할 수 없음")
+                    continue
+                con.execute("UPDATE queue SET status='완료', notion_id=?, last_error=NULL, updated_at=? WHERE id=?",
+                            (o["id"], now_iso(), it["id"]))
+                copy_upsert(con, "knowledge", o["id"], it["_payload"]["props"], _ai_part(it["_payload"]["props"]))
+                body = it["_payload"].get("content") or ""
+                con.execute("""INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at)
+                  VALUES(?,?,?,?,?,?)""", (o["id"], "knowledge", body, "작업자 보냄", now_iso(), now_iso()))
+                add_allowed(con, c, o["id"], it["_payload"]["props"].get("제목", ""))
+                con.execute("UPDATE records SET notion_page_id=? WHERE page_id=?", (o["id"], it["req_key"][4:]))  # 발행 완료 표시
+                changelog(con, "AI 쓰기", o["id"], {"key": it["req_key"], "db": "knowledge"})
+                sent += 1
     return sent, failed
 
 
@@ -369,7 +348,9 @@ def retry_blocked_create(con, c, queue_id, reason):
             return "노션 생성 차단 건이 아님"
         payload, flags = row["payload"], row["flags"]
         key = row["req_key"]
-        record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone() if key.startswith("pub:") else None
+        if not key.startswith("pub:"):
+            return NOT_PUBLISH
+        record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
         skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
         if record:
             if record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:

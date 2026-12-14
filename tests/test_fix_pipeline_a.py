@@ -17,12 +17,6 @@ OTHER = "22222222-2222-2222-2222-222222222222"
 
 
 class PipelineFixes(Base):
-    def enqueue(self, key):
-        ds = self.c["notion"]["knowledge_ds"]
-        payload = json.dumps({"props": {"기록 키": key, "제목": key}, "content": "본문"})
-        self.con.execute("""INSERT INTO queue(req_key,op,db,target,payload,status,created_at,updated_at)
-          VALUES(?,'create','knowledge',?,?,'대기','t','t')""", (key, ds, payload))
-
     def queue(self):
         return [tuple(r) for r in self.con.execute("SELECT req_key,status,attempts FROM queue ORDER BY id")]
 
@@ -33,14 +27,15 @@ class PipelineFixes(Base):
             ("unreadable output", "<persisted-output>\nsaved to: " + missing, False, False),
             ("invalid JSON", "broken", False, False),
             ("invalid shape", "[]", False, False),
-            ("missing ID", '{"pages":[{"properties":{"기록 키":"key"}}]}', False, False),
+            ("missing ID", '{"pages":[{"properties":{"기록 키":"pub:KNW-1"}}]}', False, False),
             ("ambiguous MCP error", "Validation service timed out", True, False),
             ("empty result", "", False, False),
         )
         for label, result, is_error, changed in responses:
             with self.subTest(label=label):
                 self.con.execute("DELETE FROM queue")
-                self.enqueue("key")
+                self.con.execute("DELETE FROM records")
+                self.enqueue_knowledge("KNW-1")
 
                 def run(tool, args, *unused, **kwargs):
                     inp = dict(args, allow_async=True) if changed else args
@@ -50,12 +45,12 @@ class PipelineFixes(Base):
                 with mock.patch.object(notion, "run_notion", side_effect=run) as relay, \
                         mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup:
                     send.send_creates(self.con, self.c, [])
-                    self.assertEqual(self.queue(), [("key", "결과 미확인", 1)])
+                    self.assertEqual(self.queue(), [("pub:KNW-1", "결과 미확인", 1)])
                     send.resolve_uncertain(self.con, self.c, [], wait=0)
                     self.assertEqual(lookup.call_count, 2)
                     send.retry_failed(self.con, self.c)
                     send.send_creates(self.con, self.c, [])
-                    self.assertEqual(self.queue(), [("key", "결과 미확인", 1)])
+                    self.assertEqual(self.queue(), [("pub:KNW-1", "결과 미확인", 1)])
                     relay.assert_called_once()
 
     def test_relay_distinguishes_unfinished_write_from_no_tool_use(self):
@@ -80,28 +75,28 @@ class PipelineFixes(Base):
                 run.assert_called_once()
 
     def test_legacy_ambiguous_failures_cannot_reenter_the_send_queue(self):
-        self.enqueue("failed")
-        self.enqueue("waiting")
-        self.con.execute("UPDATE queue SET status='실패' WHERE req_key='failed'")
+        self.enqueue_knowledge("KNW-1")
+        self.enqueue_knowledge("KNW-2")
+        self.con.execute("UPDATE queue SET status='실패' WHERE req_key='pub:KNW-1'")
         self.con.execute("UPDATE queue SET attempts=1, last_error=?",
                          ("결과 파싱 실패: 결과 파싱 실패: broken",))
         with mock.patch.object(notion, "run_notion", side_effect=notion.ClaudeError("사용량 예산", "시험")) as relay:
             self.assertEqual(send.retry_failed(self.con, self.c), 0)
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))
-        self.assertEqual(self.queue(), [("failed", "결과 미확인", 1), ("waiting", "결과 미확인", 1)])
+        self.assertEqual(self.queue(), [("pub:KNW-1", "결과 미확인", 1), ("pub:KNW-2", "결과 미확인", 1)])
         relay.assert_not_called()
 
     def test_validation_rejection_isolates_pages_and_blocks_immediately(self):
-        self.enqueue("bad")
-        self.enqueue("good")
+        self.enqueue_knowledge("KNW-1")
+        self.enqueue_knowledge("KNW-2")
         attempted = []
 
         def run(tool, args, *unused, **kwargs):
             keys = [p["properties"]["기록 키"] for p in args["pages"]]
             attempted.append(keys)
-            rejected = "bad" in keys
+            rejected = "pub:KNW-1" in keys
             result = ("InputValidationError: 잘못된 속성" if rejected else
-                      json.dumps({"pages": [{"id": PAGE, "properties": {"기록 키": "good"}}]}))
+                      json.dumps({"pages": [{"id": PAGE, "properties": {"기록 키": "pub:KNW-2"}}]}))
             return {"calls": [{"name": tool, "input": args, "result": result, "is_error": rejected}],
                     "cost": 0, "denials": []}
 
@@ -109,9 +104,9 @@ class PipelineFixes(Base):
             self.assertEqual(send.send_creates(self.con, self.c, []), (1, 1))
             self.assertEqual(send.retry_failed(self.con, self.c), 0)
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))
-        self.assertEqual(attempted, [["bad", "good"], ["bad"], ["good"]])
-        self.assertEqual(self.queue(), [("bad", "차단", 1), ("good", "완료", 1)])
-        error = self.con.execute("SELECT last_error FROM queue WHERE req_key='bad'").fetchone()[0]
+        self.assertEqual(attempted, [["pub:KNW-1", "pub:KNW-2"], ["pub:KNW-1"], ["pub:KNW-2"]])
+        self.assertEqual(self.queue(), [("pub:KNW-1", "차단", 1), ("pub:KNW-2", "완료", 1)])
+        error = self.con.execute("SELECT last_error FROM queue WHERE req_key='pub:KNW-1'").fetchone()[0]
         self.assertIn("확정 거부", error)
         self.assertIn("InputValidationError", error)
 
@@ -146,7 +141,7 @@ class PipelineFixes(Base):
         self.assertEqual((result["f_pct"], result["w_pct"]), (0, None))
 
     def test_send_and_review_gate_log_probe_calls(self):
-        self.enqueue("key")
+        self.enqueue_knowledge("KNW-1")
         self.c["budget"] = {"enabled": True}
         with mock.patch.object(usage, "current", return_value=None), mock.patch.object(usage, "probe", return_value=None) as probe:
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))

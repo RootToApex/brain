@@ -67,6 +67,13 @@ class Base(unittest.TestCase):
         self.con = connect(self.c["db"])
         self.addCleanup(self.con.close)
 
+    def enqueue_knowledge(self, did, axis="전역"):
+        """검증된 로컬 지식 한 행을 만들어 실제 경로로 발행 대기열에 넣는다. → 대기열 번호."""
+        from brain.record import local
+        local.create(self.con, "knowledge", {"제목": did, "종류": "TIL", "검증": "검증됨", "근거": "시험", "축": axis}, display_id=did)
+        send.publish_verified(self.con, self.c)
+        return self.con.execute("SELECT id FROM queue WHERE req_key=?", ("pub:" + did,)).fetchone()["id"]
+
     def collect_all(self):
         n, e, _ = collect.collect(self.con, self.c, SINCE)
         collect.segment(self.con, self.c, settle_sec=0, min_chars=0)
@@ -385,25 +392,25 @@ class TSend(Base):
                           status, "x", "x", "2000-01-01T00:00:00Z"))
 
     def test_create_ok_and_lost_response(self):
-        self.q("k1", {"제목": "a", "기록 키": "k1", "상태": "유효"})
-        self.q("k2", {"제목": "b", "기록 키": "k2", "상태": "유효"})
-        out = [{"id": "aaaaaaaa-0000-0000-0000-000000000001", "key": "k1", "properties": {}}]  # k2 응답 유실
+        self.enqueue_knowledge("KNW-1")
+        self.enqueue_knowledge("KNW-2")
+        out = [{"id": "aaaaaaaa-0000-0000-0000-000000000001", "key": "pub:KNW-1", "properties": {}}]  # KNW-2 응답 유실
         with mock.patch.object(send, "create_pages", return_value=out):
             s, f = send.send_creates(self.con, self.c, [])
         st = dict(self.con.execute("SELECT req_key, status FROM queue").fetchall())
-        self.assertEqual(st, {"k1": "완료", "k2": "결과 미확인"})
+        self.assertEqual(st, {"pub:KNW-1": "완료", "pub:KNW-2": "결과 미확인"})
         with open(self.c["allowlist"]) as allowlist:
             self.assertIn("aaaaaaaa-0000-0000-0000-000000000001", allowlist.read())
         calls = []
 
         def lookup(c, ds, keys, cb):
             calls.append(list(keys))
-            return [{"기록 키": "k2", "url": "https://app.notion.com/p/bbbbbbbb000000000000000000000002"}] if len(calls) == 2 else []
+            return [{"기록 키": "pub:KNW-2", "url": "https://app.notion.com/p/bbbbbbbb000000000000000000000002"}] if len(calls) == 2 else []
         with mock.patch.object(send, "rows_by_keys", lookup):
             r = send.resolve_uncertain(self.con, self.c, [], wait=0)
         self.assertEqual(len(calls), 2)  # 두 번 조회
         self.assertEqual(r["완료"], 1)
-        self.assertEqual(self.con.execute("SELECT status FROM queue WHERE req_key='k2'").fetchone()[0], "완료")
+        self.assertEqual(self.con.execute("SELECT status FROM queue WHERE req_key='pub:KNW-2'").fetchone()[0], "완료")
 
     def test_uncertain_not_found_stays_uncertain(self):
         self.q("k1", {"제목": "a", "기록 키": "k1"}, status="결과 미확인")

@@ -69,8 +69,7 @@ class TGuard(Base):
 
     def test_send_creates_stops_before_marking_sent(self):
         from brain.record import send
-        self.con.execute("""INSERT INTO queue(req_key,op,db,target,payload,status,created_at,updated_at)
-          VALUES('k1','create','knowledge','ds',?,'대기','t','t')""", (json.dumps({"props": {"제목": "x"}, "content": ""}),))
+        self.enqueue_knowledge("KNW-1")
         with mock.patch.object(usage, "gate", return_value=(False, "막힘")), mock.patch.object(send, "create_pages") as cp:
             self.assertEqual(send.send_creates(self.con, self.c, []), (0, 0))
         cp.assert_not_called()
