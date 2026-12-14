@@ -19,6 +19,7 @@ AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시�
 UNCERTAIN_ROUNDS = "notion_uncertain_rounds:"
 CONFIRMED_REJECTION = "확정 거부"
 NOT_PUBLISH = "지식 발행 요청이 아님 — 원본은 로컬에만 둔다"
+NOT_CURRENT = "로컬 행이 발행 대상이 아님"
 
 
 def allow_ids(con, c):
@@ -198,33 +199,30 @@ def retry_failed(con, c):
     return n
 
 
+def _current_request(con, c, it):
+    """대기 건의 발행 내용을 지금 로컬 원본으로 만든다. → (payload, flags). 보낼 수 없으면 상태와 이유를 남기고 None.
+    호출부 트랜잭션 안에서."""
+    payload, flags, refused = None, None, ("노션 제외", NOT_PUBLISH)
+    if it["req_key"].startswith("pub:"):
+        payload, flags, refused = _publish_request(con, c, it["req_key"])
+    if refused:
+        con.execute("UPDATE queue SET status=?, last_error=?, updated_at=? WHERE id=? AND status='대기' AND attempts=?",
+                    refused + (now_iso(), it["id"], it["attempts"]))
+        changelog(con, "노션 전송 보류", "queue:%d" % it["id"], {"사유": refused[1]})
+        return None
+    return payload, flags
+
+
 def send_creates(con, c, cost_box, stop_at=None):
     ids = allow_ids(con, c)
     waiting = con.execute("SELECT * FROM queue WHERE status='대기' AND op='create' ORDER BY id").fetchall()
     items = []
-    skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
     for r in waiting:
         if _hold_legacy_uncertain(con, r):
             continue
-        it = dict(r)
-        pl = json.loads(it["payload"])
-        axis = pl["props"].get("축")
-        refused = None
-        if not it["req_key"].startswith("pub:"):
-            refused = NOT_PUBLISH
-        elif skip_axes and axis not in skip_axes:
-            record = con.execute("SELECT axis FROM records WHERE page_id=?", (it["req_key"][4:],)).fetchone()
-            if record:
-                axis = record["axis"]
-        if not refused and axis in skip_axes:
-            refused = "노션 제외 축: " + axis
-        if refused:
-            con.execute("""UPDATE queue SET status='노션 제외', last_error=?, updated_at=?
-              WHERE id=? AND status='대기' AND attempts=?""", (refused, now_iso(), it["id"], it["attempts"]))
-            changelog(con, "노션 전송 제외", "queue:%d" % it["id"], {"사유": refused})
-            continue
-        it["_payload"] = pl
-        items.append(it)
+        with tx(con):
+            if _current_request(con, c, r):
+                items.append(dict(r))
     sent = failed = 0
     if items:  # 사용량 예산 관문 — 막히면 '보냄'으로 바꾸기 전에 멈춘다(대기 그대로, 다음 회차)
         from .claude import logged_probe
@@ -247,10 +245,14 @@ def send_creates(con, c, cost_box, stop_at=None):
         batch, pages = [], []
         with tx(con):
             for it in batches.popleft():
-                pl = it["_payload"]
-                updated = con.execute("""UPDATE queue SET status='보냄', attempts=attempts+1, sent_at=?, updated_at=?
-                  WHERE id=? AND status='대기' AND attempts=?""", (now_iso(), now_iso(), it["id"], it["attempts"]))
+                request = _current_request(con, c, it)  # 관문·앞 묶음을 기다리는 사이 원본이 바뀌었을 수 있다
+                if not request:
+                    continue
+                updated = con.execute("""UPDATE queue SET status='보냄', attempts=attempts+1, payload=?, flags=?, sent_at=?,
+                  updated_at=? WHERE id=? AND status='대기' AND attempts=?""",
+                                      request + (now_iso(), now_iso(), it["id"], it["attempts"]))
                 if updated.rowcount:
+                    it["_payload"] = pl = json.loads(request[0])
                     batch.append(it)
                     pages.append({"properties": pl["props"], "content": pl["content"] or ""})
         if not batch:
@@ -339,6 +341,21 @@ def _publish_payload(row, key):
     return json.dumps({"props": props, "content": content}, ensure_ascii=False), flags, miss
 
 
+def _publish_request(con, c, key):
+    """발행 요청 키의 지금 로컬 원본 → (payload, flags, 거부). 거부 = None 또는 (대기열 상태, 이유).
+    원본이 발행 대상이 아니면 payload 도 없다."""
+    record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
+    if not record or record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
+        return None, None, ("노션 제외", NOT_CURRENT)
+    payload, flags, miss = _publish_payload(record, key)
+    refused = None
+    if record["axis"] in c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"]):
+        refused = ("노션 제외", "노션 제외 축: " + record["axis"])
+    elif miss:
+        refused = ("검사 거부", "필수 칸 없음: " + ", ".join(miss))
+    return payload, json.dumps(flags, ensure_ascii=False), refused
+
+
 def retry_blocked_create(con, c, queue_id, reason):
     """차단 또는 제외된 건을 원인 해소 뒤 대기로 돌린다. 로컬 발행 행은 현재 속성을 다시 담는다."""
     with tx(con):
@@ -346,25 +363,11 @@ def retry_blocked_create(con, c, queue_id, reason):
           AND notion_id IS NULL""", (queue_id,)).fetchone()
         if not row:
             return "노션 생성 차단 건이 아님"
-        payload, flags = row["payload"], row["flags"]
-        key = row["req_key"]
-        if not key.startswith("pub:"):
+        if not row["req_key"].startswith("pub:"):
             return NOT_PUBLISH
-        record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
-        skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
-        if record:
-            if record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
-                return "로컬 행이 발행 대상이 아님"
-            if record["axis"] in skip_axes:
-                return "노션 제외 축: " + record["axis"]
-            payload, flags, miss = _publish_payload(record, key)
-            if miss:
-                return "필수 칸 없음: " + ", ".join(miss)
-            flags = json.dumps(flags, ensure_ascii=False)
-        elif row["status"] == "노션 제외":
-            axis = json.loads(payload)["props"].get("축")
-            if axis in skip_axes:
-                return "노션 제외 축: " + axis
+        payload, flags, refused = _publish_request(con, c, row["req_key"])
+        if refused:
+            return refused[1]
         con.execute("""UPDATE queue SET status='대기', attempts=0, sent_at=NULL, last_error=NULL,
           payload=?, flags=?, updated_at=? WHERE id=?""", (payload, flags, now_iso(), queue_id))
         changelog(con, "노션 전송 재시작", "queue:%d" % queue_id, {"사유": reason, "이전 오류": row["last_error"]})
@@ -388,25 +391,23 @@ def publish_verified(con, c, allowed_ids=None):
     allowed_ids = allowed_ids if allowed_ids is not None else allow_ids(con, c)
     n = {"대기": 0, "검사 거부": 0, "대상 거부": 0, "노션 제외": 0}
     ds = c["notion"]["knowledge_ds"]
-    skip_axes = c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"])
-    rows = [dict(r) for r in con.execute(
-        "SELECT * FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL AND kind IN (%s)"
-        % ",".join("?" * len(PUBLISH_KINDS)), PUBLISH_KINDS)]
+    rows = con.execute(
+        "SELECT display_id FROM records WHERE db='note' AND status='검증됨' AND notion_page_id IS NULL AND kind IN (%s)"
+        % ",".join("?" * len(PUBLISH_KINDS)), PUBLISH_KINDS).fetchall()
     for r in rows:
         key = "pub:" + r["display_id"]
-        if con.execute("SELECT 1 FROM queue WHERE req_key=?", (key,)).fetchone():
+        old = con.execute("SELECT id, status, last_error FROM queue WHERE req_key=?", (key,)).fetchone()
+        if old:  # 대기 중에 거뒀다가 다시 발행 대상이 된 행만 되살린다
+            if old["status"] == "노션 제외" and old["last_error"] == NOT_CURRENT:
+                if retry_blocked_create(con, c, old["id"], "로컬 행이 다시 발행 대상이 됨") is None:
+                    n["대기"] += 1
             continue
-        payload, flags, miss = _publish_payload(r, key)
-        st, err = "대기", None
-        if r["axis"] in skip_axes:
-            st, err = "노션 제외", "노션 제외 축: " + r["axis"]
-        elif miss:
-            st, err = "검사 거부", "필수 칸 없음: " + ", ".join(miss)
-        elif not allowed(ds, allowed_ids):
-            st, err = "대상 거부", "허용 목록 밖: " + ds
+        payload, flags, refused = _publish_request(con, c, key)
+        if not refused and not allowed(ds, allowed_ids):
+            refused = ("대상 거부", "허용 목록 밖: " + ds)
+        st, err = refused or ("대기", None)
         with tx(con):
             con.execute("""INSERT OR IGNORE INTO queue(req_key,op,db,target,payload,status,last_error,flags,created_at,updated_at)
-              VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, "create", "knowledge", ds, payload, st, err,
-                                               json.dumps(flags, ensure_ascii=False), now_iso(), now_iso()))
+              VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, "create", "knowledge", ds, payload, st, err, flags, now_iso(), now_iso()))
         n[st] += 1
     return n

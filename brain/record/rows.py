@@ -727,7 +727,12 @@ def reject_note(con, did, reason, by=None):
             return False, "정정본 %s 가 반려 상태다" % by
         up["정정본"] = [new["page_id"]]
     local.update(con, r["page_id"], up, "반려(note-reject)")
-    return True, "%s → 반려 (%s)%s" % (did, reason, " · 정정본 %s" % by if by else "")
+    # 대기 중인 발행은 전송 직전 확인(send)이 거른다. 이미 나간 요청은 결과를 확인해야 해서 그대로 둔다
+    inflight = con.execute("SELECT 1 FROM queue WHERE req_key=? AND status IN ('보냄','결과 미확인')",
+                           ("pub:" + did,)).fetchone()
+    return True, "%s → 반려 (%s)%s%s" % (
+        did, reason, " · 정정본 %s" % by if by else "",
+        " · 노션 전송 결과를 기다리는 중 — 노션에 사본이 생겼는지 확인할 것" if inflight else "")
 
 
 def close_todo(con, did, state, text, why):
