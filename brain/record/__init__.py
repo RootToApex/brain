@@ -6,7 +6,7 @@ import datetime
 import json
 import os
 
-from .. import ROOT, load_config
+from .. import ROOT, ConfigError, load_config, read_config
 
 DEFAULTS = {
     "llm_extract": False,                             # 전체 재독 추출·정기 모델 검토는 명시적으로 켤 때만
@@ -125,15 +125,21 @@ def _merge_config(dst, updates):
 
 
 def cfg():
+    """기본값 + 설정 파일. 파일이 없으면 기본값이고, 있는데 못 읽으면 ConfigError(꺼 둔 발행·호출이 기본값으로 켜지지 않게)."""
     c = json.loads(json.dumps(DEFAULTS))
     try:
-        _merge_config(c, load_config().get("record", {}))
-    except (OSError, ValueError):
-        pass
+        record = load_config().get("record", {})
+    except FileNotFoundError:
+        record = {}
+    if not isinstance(record, dict):
+        raise ConfigError("config.json 의 record 가 JSON 객체가 아님")
+    _merge_config(c, record)
     over = os.environ.get("BRAIN_REC_CONFIG")
-    if over and os.path.exists(over):
-        with open(over, encoding="utf-8") as f:
-            _merge_config(c, json.load(f))
+    if over:
+        try:
+            _merge_config(c, read_config(over))
+        except FileNotFoundError:
+            pass
     for k in ("db", "lock", "log", "projects_glob", "allowlist", "approval_signals"):
         c[k] = os.path.expanduser(c[k])
     c["config_git"]["dir"] = os.path.expanduser(c["config_git"]["dir"])

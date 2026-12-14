@@ -24,6 +24,7 @@ import re
 import sys
 from contextlib import closing
 
+from .. import ConfigError
 from . import cfg, local, now_iso, today
 from .db import connect, meta_get, meta_set, tx
 
@@ -1201,7 +1202,11 @@ def main(argv=None):
         if res.get("reason") == "locked":
             return 3
         return 1 if res.get("error") else 0
-    c = cfg()
+    try:
+        c = cfg()
+    except ConfigError as e:
+        print("설정 오류: %s — 고칠 때까지 기록·전송·모델 호출을 하지 않는다" % e, file=sys.stderr)
+        return 1
     if a.cmd == 'search-text':
         import sqlite3
         from urllib.parse import quote
