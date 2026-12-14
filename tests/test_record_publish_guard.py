@@ -99,3 +99,39 @@ class TPublishGuard(Base):
         with mock.patch.object(send, "rows_by_keys", return_value=[{"url": url, "기록 키": "pub:KNW-1"}]):
             send.resolve_uncertain(self.con, self.c, [], wait=0)
         self.assertEqual((self.queue()["status"], local.get(self.con, "KNW-1")["notion_page_id"]), ("완료", PAGE))
+
+    def test_changed_data_source_holds_waiting_requests_until_retried(self):
+        row_id = self.enqueue_knowledge("KNW-1")
+        before = self.c["notion"]["knowledge_ds"]
+        after = self.c["notion"]["knowledge_ds"] = "bbbbbbbb-0000-0000-0000-000000000000"
+        with open(self.c["allowlist"], "a") as f:
+            f.write(after + "\n")
+        self.assertEqual(self.send(), [])
+        row = self.queue()
+        self.assertEqual((row["status"], row["target"], row["attempts"]), ("차단", before, 0))
+        for part in ("발행 대상이 바뀜", before, after):
+            self.assertIn(part, row["last_error"])
+        self.assertIsNone(send.retry_blocked_create(self.con, self.c, row_id, "새 DB 로 보낸다"))
+        self.assertEqual([ds for ds, _ in self.send()], [after])
+        self.assertEqual(self.queue()["target"], after)
+
+    def test_same_data_source_in_another_spelling_is_not_a_change(self):
+        self.enqueue_knowledge("KNW-1")
+        self.c["notion"]["knowledge_ds"] = self.c["notion"]["knowledge_ds"].replace("-", "")
+        self.assertEqual(len(self.send()), 1)
+
+    def test_uncertain_request_is_not_looked_up_in_another_data_source(self):
+        self.enqueue_knowledge("KNW-1")
+        self.con.execute("UPDATE queue SET status='결과 미확인', last_error='응답 유실'")
+        before = self.c["notion"]["knowledge_ds"]
+        self.c["notion"]["knowledge_ds"] = "bbbbbbbb-0000-0000-0000-000000000000"
+        with mock.patch.object(send, "rows_by_keys", return_value=[]) as lookup:
+            for _ in range(2):
+                self.assertEqual(send.resolve_uncertain(self.con, self.c, [], wait=0)["결과 미확인"], 1)
+            lookup.assert_not_called()
+            row = self.queue()
+            self.assertEqual(row["status"], "결과 미확인")
+            self.assertEqual((row["last_error"].count("발행 대상이 바뀜"), row["last_error"].count("응답 유실")), (1, 1))
+            self.c["notion"]["knowledge_ds"] = before
+            send.resolve_uncertain(self.con, self.c, [], wait=0)
+            self.assertEqual(lookup.call_count, 2)

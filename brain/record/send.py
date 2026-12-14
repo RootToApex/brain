@@ -12,7 +12,7 @@ from . import DEFAULTS, log, now_iso, parse_ts
 from .check import allowed, check_payload, load_allowlist
 from .db import changelog, tx
 from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, WRITE_DENIED, NotionError, confirmed_page_id,
-                     create_pages, legacy_rejection, rows_by_keys, unescape)
+                     create_pages, legacy_rejection, page_id_of, rows_by_keys, unescape)
 
 AI_PROPS = {"상태", "검증", "GitHub 상태 사본", "date:GitHub 조회 시각:start", "기록 키", "출처", "원문 생략",
             "원문 생략 사유", "포착 경로"}
@@ -102,7 +102,12 @@ def resolve_uncertain(con, c, cost_box, wait=None):
             res["차단"] += 1
             res["결과 미확인"] -= 1
         elif it["rounds"] < limit:
-            by_db.setdefault(it["db"], []).append(it)
+            moved = _moved_target(c, it)
+            if not moved:
+                by_db.setdefault(it["db"], []).append(it)
+            elif moved not in (it["last_error"] or ""):  # 다른 자료 모음에서 '없음'을 세지 않는다
+                con.execute("UPDATE queue SET last_error=?, updated_at=? WHERE id=? AND status='결과 미확인'",
+                            ("%s · %s" % (moved, it["last_error"] or ""), now_iso(), it["id"]))
     for db, its in by_db.items():
         found = {it["req_key"]: {} for it in its}
         lookup_error = None
@@ -199,12 +204,23 @@ def retry_failed(con, c):
     return n
 
 
+def _moved_target(c, it):
+    """등록할 때의 자료 모음이 지금 설정과 다르면 그 사유, 같으면 None. 대상을 적지 않은 옛 건은 설정을 따른다."""
+    ds = c["notion"]["%s_ds" % it["db"]]
+    if it["target"] and page_id_of(it["target"]) != page_id_of(ds):
+        return "발행 대상이 바뀜: %s → %s" % (it["target"], ds)
+    return None
+
+
 def _current_request(con, c, it):
     """대기 건의 발행 내용을 지금 로컬 원본으로 만든다. → (payload, flags). 보낼 수 없으면 상태와 이유를 남기고 None.
     호출부 트랜잭션 안에서."""
     payload, flags, refused = None, None, ("노션 제외", NOT_PUBLISH)
     if it["req_key"].startswith("pub:"):
         payload, flags, refused = _publish_request(con, c, it["req_key"])
+        moved = _moved_target(c, it)
+        if not refused and moved:
+            refused = ("차단", moved)
     if refused:
         con.execute("UPDATE queue SET status=?, last_error=?, updated_at=? WHERE id=? AND status='대기' AND attempts=?",
                     refused + (now_iso(), it["id"], it["attempts"]))
@@ -357,7 +373,7 @@ def _publish_request(con, c, key):
 
 
 def retry_blocked_create(con, c, queue_id, reason):
-    """차단 또는 제외된 건을 원인 해소 뒤 대기로 돌린다. 로컬 발행 행은 현재 속성을 다시 담는다."""
+    """차단 또는 제외된 건을 원인 해소 뒤 대기로 돌린다. 로컬 행의 지금 내용과 설정의 지금 대상을 다시 담는다."""
     with tx(con):
         row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status IN ('차단','노션 제외')
           AND notion_id IS NULL""", (queue_id,)).fetchone()
@@ -369,7 +385,8 @@ def retry_blocked_create(con, c, queue_id, reason):
         if refused:
             return refused[1]
         con.execute("""UPDATE queue SET status='대기', attempts=0, sent_at=NULL, last_error=NULL,
-          payload=?, flags=?, updated_at=? WHERE id=?""", (payload, flags, now_iso(), queue_id))
+          target=?, payload=?, flags=?, updated_at=? WHERE id=?""",
+                    (c["notion"]["knowledge_ds"], payload, flags, now_iso(), queue_id))
         changelog(con, "노션 전송 재시작", "queue:%d" % queue_id, {"사유": reason, "이전 오류": row["last_error"]})
     return None
 
