@@ -216,3 +216,26 @@ class ExplicitTarget(CliBase):
                 self.assertEqual(target and target["page_id"], expected)
                 if not expected:
                     self.assertIn(related, props["검토 사유"])
+
+
+class TodoDoneSignal(CliBase):
+    def signal(self, role, quote, data=None, speaker="오너"):
+        for table in ("records", "candidates", "messages"):
+            self.con.execute("DELETE FROM " + table)
+        local.create(self.con, "todo", {"제목": "배포", "상태": "열림", "근거": "x"}, display_id="TSK-5")
+        self.con.execute("INSERT INTO messages(uuid,session_id,ts,role,text) VALUES('m1','S1','2026-10-12T01:00:00Z',?,'배포 끝났어')", (role,))
+        self.con.execute("""INSERT INTO candidates(req_key,kind,quote,src_uuid,speaker,certainty,data,paths,session_id,ts,status)
+          VALUES('k','할 일 끝남',?,'m1',?,'승인',?,'["정산"]','S1','2026-10-12T01:00:00Z','대기')""",
+                         (quote, speaker, json.dumps(dict({"related": "TSK-5", "content": "배포함"}, **(data or {})))))
+        rows.plan_rows(self.con, self.c, set())
+        return local.get(self.con, "TSK-5")
+
+    def test_only_a_matching_owner_message_closes_the_todo(self):
+        self.assertEqual(self.signal("user", "배포 끝났어")["status"], "끝남")
+        for label, args in (("도우미 보고", ("assistant", "배포 끝났어")), ("다른 말", ("user", "배포 다 했어")),
+                            ("불일치 표시", ("user", "배포 끝났어", {"_quote_mismatch": True})),
+                            ("허브 발화", ("user", "배포 끝났어", None, "허브"))):
+            with self.subTest(label=label):
+                row = self.signal(*args)
+                self.assertEqual((row["status"], row["review"], row["review_owner"]), ("열림", "확인 필요", "허브"))
+                self.assertEqual(self.con.execute("SELECT status,note FROM candidates").fetchone()[:], ("끝남 검토", "TSK-5"))

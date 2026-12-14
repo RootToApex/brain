@@ -210,6 +210,7 @@ class TTodoClose(Base):
                                                  json.dumps({"title": "배포 스크립트", "content": "고쳐서 돌려 봄", "related": related})))
 
     def test_extracted_done(self):
+        self.con.execute("INSERT INTO messages(uuid,session_id,ts,role,text) VALUES('u1','S1','2026-10-13T01:00:00Z','user','그거 끝났어')")
         self._cand("d0", "허브", "제안")
         rows.plan_rows(self.con, self.c, set())
         r = local.get(self.con, "TSK-5")

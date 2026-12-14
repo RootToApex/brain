@@ -761,8 +761,9 @@ def find_todo(con, related, text=""):
     return hit[0] if len(hit) == 1 else None
 
 
-def plan_done(con, cand, data):
-    """추출 '할 일 끝남' → 오너 확인이면 대상 할 일을 끝남으로(닫힘≠끝남: GitHub 닫힘만으로는 오지 않는다), 아니면 대상에 검토."""
+def plan_done(con, c, cand, data):
+    """추출 '할 일 끝남' → 오너 확인이면 대상 할 일을 끝남으로(닫힘≠끝남: GitHub 닫힘만으로는 오지 않는다), 아니면 대상에 검토.
+    오너 확인 = 모델이 오너 승인으로 봤고, 인용이 그 메시지(실제 오너 말)에 그대로 있을 때."""
     from . import local
     t = find_todo(con, data.get("related"), data.get("title", ""))
     if not t:
@@ -770,11 +771,17 @@ def plan_done(con, cand, data):
     if t["status"] not in OPEN_TODO:
         return "이미 닫힘", t["display_id"]
     ev = "%s · %s" % (evidence(cand), (data.get("content") or "")[:300])
-    if cand.get("speaker") == "오너" and cand.get("certainty") == "승인":
+    if not (cand.get("speaker") == "오너" and cand.get("certainty") == "승인"):
+        why = "오너 확인 없음"
+    elif data.get("_quote_mismatch") or not cand.get("src_uuid"):
+        why = "인용이 원문과 맞지 않음"
+    else:
+        why = verify_owner_quote(con, c, cand["quote"], cand.get("session_id"), cand["src_uuid"])["why"]
+    if not why:
         ok, _ = close_todo(con, t["page_id"], "끝남", ev, "끝남(정산)")
         return ("끝남" if ok else "닫기 실패"), t["display_id"]
     up = {}
-    review(up, "끝남 신호(오너 확인 없음): %s" % ev[:200], owner="허브", nxt="오너 확인 뒤 brain-rec done")
+    review(up, "끝남 신호(%s): %s" % (why, ev[:200]), owner="허브", nxt="오너 확인 뒤 brain-rec done")
     local.update(con, t["page_id"], up, "끝남 신호 검토")
     return "끝남 검토", t["display_id"]
 
@@ -837,7 +844,7 @@ def plan_rows(con, c, allowed_ids):
                 con.execute("UPDATE candidates SET status='질문 기록' WHERE id=?", (cand["id"],))
                 continue
             if cand["kind"] == "할 일 끝남":
-                res, did = plan_done(con, cand, data)
+                res, did = plan_done(con, c, cand, data)
                 stats[res] = stats.get(res, 0) + 1
                 con.execute("UPDATE candidates SET status=?, note=? WHERE id=?", ("행됨" if res == "끝남" else res, did, cand["id"]))
                 continue
