@@ -497,7 +497,7 @@ def _group_text(gid, docs, per=900, extra=""):
         parts.append("- 경로: %s (수정 %s)\n%s" % (short(d["path"]), _day(d.get("mtime", 0)),
                                                   mask_secrets(_read(d["path"]))[:per].strip()))
     if extra:
-        parts.append(mask_secrets(extra))
+        parts.append(extra)
     return "\n".join(parts)
 
 
@@ -622,6 +622,7 @@ def run_merges(merges, budget, cfg, state_done, docs_by_path):
                 deferred.append(m)
             else:
                 m["merged"], m["status"] = merged, "written"
+                m["masked"] = any(mask_secrets(t) != t for t in (_read(x["path"]) for x in m["members"]))
     return deferred, rejected
 
 
@@ -783,6 +784,8 @@ def render_details(date, dry, P, stats, cfg=None):
             L.append("- `%s` (%s, %s)" % (short(x["path"]), x["mtime"], x["type"] or "?"))
         if m["status"] == "written":
             L.append("")
+            if m.get("masked"):
+                L.append("> (가려진 값이 있으니 `*` 로 바뀐 부분은 원본에서 옮길 것)")
             L.extend("> " + ln for ln in m["merged"].split("\n"))
         L.append("")
     L.append("## 2. 규칙 승격 (같은 지적이 서로 다른 날짜 2회+, 복사본은 1개로 계산)")
