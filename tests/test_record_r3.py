@@ -248,6 +248,9 @@ class TRecordR3(Base):
         (other / 'brain').mkdir(parents=True)
         (other / 'brain' / '__init__.py').write_text('')
         (other / 'brain' / '__main__.py').write_text('def main():\n    print("WRONG")\n    return 0\n')
+        (other / 'json.py').write_text('raise SystemExit("부른 폴더의 json.py 가 먼저 잡힘")\n')
+        (copy / 'brain' / '__main__.py').write_text(
+            'import json, os\ndef main():\n    print("copy", os.getcwd())\n    return 0\n')
         result = subprocess.run([str(copy / 'bin' / 'brain')], cwd=other, text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.split()[0], 'copy')

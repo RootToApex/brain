@@ -6,5 +6,5 @@ while [ -L "$p" ]; do
   case $t in /*) p=$t ;; *) p=$(dirname "$p")/$t ;; esac
 done
 ROOT=$(cd "$(dirname "$p")/.." && pwd -P) || exit 1
-# 부른 폴더의 brain 이 먼저 잡히지 않도록 모듈 루트를 맨 앞에 둔다.
-exec python3 -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from brain.__main__ import main; sys.exit(main())' "$ROOT" "$@"
+# 부른 폴더(sys.path[0])를 모듈 루트로 바꿔치워 그 폴더의 brain·json 등에 가려지지 않게 한다.
+exec python3 -c 'import sys; sys.path[0] = sys.argv.pop(1); from brain.__main__ import main; sys.exit(main())' "$ROOT" "$@"
