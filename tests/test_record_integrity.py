@@ -1,4 +1,5 @@
 """기록 원본을 잘못 바꾸거나 잘못 확정하는 입력. 임시 DB·임시 설정만 쓴다."""
+import hashlib
 import io
 import json
 import os
@@ -239,3 +240,46 @@ class TodoDoneSignal(CliBase):
                 row = self.signal(*args)
                 self.assertEqual((row["status"], row["review"], row["review_owner"]), ("열림", "확인 필요", "허브"))
                 self.assertEqual(self.con.execute("SELECT status,note FROM candidates").fetchone()[:], ("끝남 검토", "TSK-5"))
+
+
+class RecRequestKey(CliBase):
+    def rec(self, title, content, *extra):
+        code, out, err = self.cli("rec", "결정", "--title", title, "--content", content, "--evidence", "시험", "--axis", "ACME",
+                                  "--session", "S1", "--no-wake", *extra)
+        self.assertEqual(code, 0, err)
+        return out
+
+    def titles(self):
+        return sorted(r["title"] for r in local.rows(self.con, "decision"))
+
+    def old_key(self, title, content):
+        """콜론으로 이어 붙이던 예전 키로 저장된 상태."""
+        raw = "rec:결정:ACME:S1::0-0:%s:%s" % (title, content)
+        key = hashlib.sha1(raw.encode()).hexdigest()[:20]
+        self.con.execute("UPDATE candidates SET req_key=?", (key,))
+        row = local.rows(self.con, "decision")[0]
+        local.update(self.con, row["page_id"], {"기록 키": key})
+        return key
+
+    def test_colon_in_title_or_content_keeps_records_apart(self):
+        self.rec("배포:점검", "승인")
+        self.rec("배포", "점검:승인")
+        self.assertEqual(self.titles(), ["배포", "배포:점검"])
+        self.assertIn("중복 요청", self.rec("배포", "점검:승인"))
+        self.assertEqual(len(self.titles()), 2)
+
+    def test_replacement_target_is_part_of_the_key(self):
+        for did in ("DEC-1", "DEC-2"):
+            mkdec(self.con, did, {"제목": did, "상태": "유효"})
+        for did in ("DEC-1", "DEC-2", "DEC-2"):
+            self.rec("새 방식", "내용", "--supersedes", did)
+        self.assertEqual(self.titles().count("새 방식"), 2)
+
+    def test_record_saved_under_old_key_is_still_a_duplicate(self):
+        self.rec("배포:점검", "승인")
+        key = self.old_key("배포:점검", "승인")
+        self.assertIn("중복 요청", self.rec("배포:점검", "승인"))
+        self.con.execute("DELETE FROM candidates")  # 행만 복원한 백업
+        self.assertIn(key, self.rec("배포:점검", "승인"))
+        self.rec("배포", "점검:승인")
+        self.assertEqual(self.titles(), ["배포", "배포:점검"])

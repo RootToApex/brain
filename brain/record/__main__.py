@@ -32,10 +32,26 @@ KIND_ALIASES = {"결정": "결정", "할일": "할 일", "할 일": "할 일", "
                 "번복": "번복", "철회": "철회", "미결": "미결 논의"}
 
 
-def rec_key(kind, axis, session, src_uuid, a, b, title, content):
-    """rec 요청 키: 종류·축·세션·원문 위치(메시지 UUID·범위)·제목·내용. 다른 축·다른 세션·다른 메시지의 같은 문구는 다른 키."""
-    raw = "rec:%s:%s:%s:%s:%s-%s:%s:%s" % (kind, axis, session or "", src_uuid or "", a, b, title, content)
-    return hashlib.sha1(raw.encode()).hexdigest()[:20]
+def _sha20(text):
+    return hashlib.sha1(text.encode()).hexdigest()[:20]
+
+
+def rec_key(con, kind, axis, session, src_uuid, a, b, title, content, supersedes, remaining):
+    """rec 요청 키: 종류·축·세션·원문 위치(메시지 UUID·범위)·제목·내용·대체 대상. 다른 축·다른 세션·다른 메시지의 같은 문구는 다른 키.
+    콜론으로 이어 만든 예전 키는 제목과 내용의 경계를 잃는다 — 그 키로 저장된 기록의 내용이 정말 같을 때만 예전 키를 이어 쓴다."""
+    old = _sha20("rec:%s:%s:%s:%s:%s-%s:%s:%s" % (kind, axis, session or "", src_uuid or "", a, b, title, content))
+    if supersedes:
+        old = _sha20("%s:%s:%s" % (old, supersedes, remaining))
+    cand = con.execute("SELECT data FROM candidates WHERE req_key=?", (old,)).fetchone()
+    if cand:
+        d = json.loads(cand["data"] or "{}")
+        same = (d.get("title"), d.get("content"), d.get("supersedes") or "") == (title, content, supersedes)
+    else:  # 행만 복원한 백업에는 후보가 없다
+        row = con.execute("SELECT props FROM records WHERE record_key=?", (old,)).fetchone()
+        same = bool(row) and local.props(row).get("내용") == content
+    if same:
+        return old
+    return _sha20(json.dumps(["rec", kind, axis, session, src_uuid, a, b, title, content, supersedes, remaining], ensure_ascii=False))
 
 
 def cmd_fill_todo(a, c):
@@ -194,9 +210,7 @@ def cmd_rec(a, c):
             print("거부: 같은 세션의 오너 답 이전 허브 제안 UUID를 못 찾음", file=sys.stderr)
             return 1
         confirmed = want and not fail  # 유효 '시도' — 실제 대조는 make_valid
-        key = rec_key(kind, axis, session, src_uuid, sa, sb, a.title, a.content)
-        if supersedes:
-            key = hashlib.sha1((key + ':' + supersedes + ':' + partial_remaining).encode()).hexdigest()[:20]
+        key = rec_key(con, kind, axis, session, src_uuid, sa, sb, a.title, a.content, supersedes, partial_remaining)
         cand = {"kind": kind, "req_key": key, "quote": quote or a.content, "src_uuid": src_uuid,
                 "src_start": sa, "src_end": sb, "session_id": session, "ts": ts or now_iso(),
                 "speaker": "오너" if confirmed else "허브", "decider": a.decider,
