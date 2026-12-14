@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+from .embed import private_makedirs, private_open, restrict_files
+
 
 DOC_NAME = re.compile(r"(?:project|memory)-[\w-]{1,80}-[0-9a-f]{16}\.md")
 
@@ -101,12 +103,14 @@ def export_doc_names(export_dir):
 def export_docs(export_dir, out_dir):
     """프로젝트마다 문서 하나, 메모리 파일마다 하나와 대화 메모리 문서를 쓴다. → 경로 목록."""
     root, out = Path(export_dir).expanduser(), Path(out_dir).expanduser()
-    out.mkdir(parents=True, exist_ok=True)
+    private_makedirs(out)
     written = []
     for kind, identity, title, body in _export_documents(root):
         path = out / _doc_name(kind, identity, title)
         text = "# %s\n\n%s\n" % (title, body)
         if not path.exists() or path.read_text(encoding="utf-8") != text:
-            path.write_text(text, encoding="utf-8")
+            with open(path, "w", encoding="utf-8", opener=private_open) as f:
+                f.write(text)
         written.append(str(path))
+    restrict_files(written)
     return written
