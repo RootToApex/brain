@@ -310,15 +310,16 @@ def skip_folder(c, file):
 
 
 def is_retro_seg(since, units_json):
+    """구간의 모든 조각이 기준 시각 앞인가. 하나라도 라이브거나 시각이 없으면 아니다."""
     try:
-        u0 = (json.loads(units_json or "[]") or [{}])[0]
+        units = json.loads(units_json or "[]")
     except ValueError:
         return False
-    return bool(u0.get("ts") and since and u0["ts"] < since)
+    return bool(since and units) and all(u.get("ts") and u["ts"] < since for u in units)
 
 
 def skip_retro_segments(con, c, since):
-    """건너뛸 프로젝트의 소급 구간(대기·실패·추출 중)을 모델 호출 없이 '성공'(사유 SKIP_REASON)으로. → 건수. 라이브 구간은 그대로."""
+    """건너뛸 프로젝트의 소급 구간(대기·실패·추출 중)을 모델 호출 없이 '성공'(사유 SKIP_REASON)으로. → 건수. 라이브 조각이 하나라도 든 구간은 그대로."""
     from . import now_iso
     from .db import tx
     ids = [r["id"] for r in con.execute("SELECT id, file, units FROM segments WHERE status IN ('대기','실패','추출 중')")

@@ -6,7 +6,7 @@ import sqlite3
 from unittest import mock
 
 from brain import conv
-from brain.record import collect, hooks, rows, worker
+from brain.record import collect, hooks, rows, usage, worker
 from brain.record.db import connect, meta_set
 from tests.test_record import Base, SINCE, line, write_tr
 
@@ -189,3 +189,17 @@ class ExcludedProject(Base):
     def test_collector_and_conversation_index_use_the_same_list(self):
         self.assertEqual(collect.list_files(self.c), [self.kept])
         self.assertEqual(conv.list_files(rc=self.c), [self.kept])
+
+
+class RetroBoundary(Base):
+    def test_segment_across_start_time_keeps_its_live_message_waiting(self):
+        since = "2026-10-12T00:00:00Z"
+        proj = "-Users-dev-Developer--archive-testDemo"
+        write_tr(self.tmp, "a.jsonl", [line("before", "user", "기준 직전", ts="2026-10-11T23:59:00Z", sid="A"),
+                                       line("after", "user", "기준 직후 결정", ts="2026-10-12T00:01:00Z", sid="A")], proj=proj)
+        write_tr(self.tmp, "b.jsonl", [line("old1", "user", "옛말", ts="2026-10-10T00:00:00Z", sid="B"),
+                                       line("old2", "user", "옛말 둘", ts="2026-10-10T00:01:00Z", sid="B")], proj=proj)
+        self.collect_all()
+        self.assertEqual(usage.skip_retro_segments(self.con, self.c, since), 1)
+        self.assertEqual([tuple(r) for r in self.con.execute("SELECT session_id, status FROM segments ORDER BY session_id")],
+                         [("A", "대기"), ("B", "성공")])
