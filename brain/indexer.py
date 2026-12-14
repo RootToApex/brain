@@ -31,8 +31,13 @@ def _mem_axis(dirname):
     return "memory:" + s
 
 
-def collect(cfg):
-    """[(path, axis)] — 원본은 읽기만 한다."""
+def _inside(rp, root):
+    return rp == root or rp.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def collect(cfg, outside=None):
+    """[(path, axis)] — 원본은 읽기만 한다. 폴더에서 모은 파일의 실제 위치(링크 해석 후)가 그 폴더 밖이면 뺀다.
+    뺀 경로는 outside 목록에 담는다. 설정에 적은 경로 자체(폴더·files)가 링크인 것은 명시 허용이다."""
     skip = set(cfg["exclude_dirs"])
     out, seen = [], set()
     app_export = cfg.get("claude_app_export")
@@ -56,8 +61,12 @@ def collect(cfg):
                     return True
         return False
 
-    def add(p, axis):
+    def add(p, axis, root=None):
         rp = os.path.realpath(p)
+        if root is not None and not _inside(rp, os.path.realpath(root)):
+            if outside is not None and os.path.isfile(p):
+                outside.append(p)
+            return
         if rp not in seen and os.path.isfile(p) and not stale_app_doc(p, rp):
             seen.add(rp)
             out.append((p, axis))
@@ -68,20 +77,20 @@ def collect(cfg):
             dns[:] = [d for d in dns if d not in skip and not d.startswith(".")]
             for fn in sorted(fns):
                 if fn.endswith(".md"):
-                    add(os.path.join(dp, fn), r["axis"])
+                    add(os.path.join(dp, fn), r["axis"], base)
     for f in cfg["files"]:
         add(expand(f["path"]), f["axis"])
     rd = expand(cfg.get("rules_dir", ""))
     if rd and os.path.isdir(rd):
         for p in sorted(glob.glob(os.path.join(rd, "*.md"))):
-            add(p, "global")
+            add(p, "global", rd)
     ex = re.compile(cfg.get("memory_exclude_dir_regex") or r"(?!x)x")
     for md in sorted(glob.glob(expand(cfg["memory_glob"]))):
         dn = os.path.basename(os.path.dirname(md))
         if ex.search(dn):
             continue
         for p in sorted(glob.glob(os.path.join(md, "*.md"))):
-            add(p, _mem_axis(dn))
+            add(p, _mem_axis(dn), md)
     return out
 
 
@@ -172,8 +181,8 @@ def _build(cfg=None, embed=False, log=None, *, record_db=None):
     cfg = cfg or load_config()
     t0 = time.time()
     records, chunks = [], []
-    unreadable = 0
-    for path, axis in collect(cfg):
+    unreadable, outside = 0, []
+    for path, axis in collect(cfg, outside):
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
@@ -224,8 +233,11 @@ def _build(cfg=None, embed=False, log=None, *, record_db=None):
     if cfg.get('splitter_version', 1) == 2:
         result = _publish_v2(records, chunks, recs, cfg, embed, log, t0)
         result['unreadable_files'] = unreadable
+        result['outside_root_files'] = len(outside)
         if unreadable and log:
             log("읽을 수 없어 건너뛴 문서 %d개" % unreadable)
+        if outside and log:
+            log("폴더 밖을 가리키는 링크라 색인하지 않은 문서 %d개" % len(outside))
         return result
     atomic_write(os.path.join(DATA, "index.json"),
                  json.dumps({"generated": time.time(), "records": records}, ensure_ascii=False))

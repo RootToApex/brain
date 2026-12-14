@@ -120,7 +120,7 @@ class SearchFixBTests(unittest.TestCase):
         cfg = dict(self.cfg, splitter_version=2, chunk_max_lines=80, max_file_bytes=1000,
                    index_md_max_lines=300)
         with patch.object(indexer, 'DATA', str(data)), patch.object(indexer, 'record_chunks', return_value=[]), \
-                patch.object(indexer, 'collect', side_effect=lambda _: [(str(p), '문서') for p in paths if p.exists()]):
+                patch.object(indexer, 'collect', side_effect=lambda _, outside=None: [(str(p), '문서') for p in paths if p.exists()]):
             indexer.build(cfg)
             paths[1].unlink()
             indexer.build(cfg)
