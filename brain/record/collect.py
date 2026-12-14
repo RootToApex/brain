@@ -49,6 +49,16 @@ def _typed(obj, key, kind):
     return value
 
 
+def _identifier(obj, key):
+    """식별자·시각 문자열. 짝 잃은 대리 문자가 든 값은 바꿔 쓰면 다른 식별자가 되므로 그 줄을 ParseError 로 센다."""
+    value = _typed(obj, key, str)
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ParseError("%s 문자" % key)
+    return value
+
+
 def owner_body(txt):
     """오너 원문 = 하네스가 붙인 블록(<system-reminder> 등)을 떼어낸 본문 하나.
     판별(text_role·is_owner_text)·저장(수집 parse_line·프롬프트 훅 meta)·인용 대조(rows.owner_messages) 모두 이 함수를 쓴다."""
@@ -120,7 +130,7 @@ def parse_line(o):
     typ = o.get("type")
     if typ not in ("user", "assistant") or o.get("isSidechain"):
         return None
-    uuid = _typed(o, "uuid", str)
+    uuid = _identifier(o, "uuid")
     msg = o.get("message")
     if not uuid or not isinstance(msg, dict):
         raise ParseError("uuid/message 없음")
@@ -138,13 +148,13 @@ def parse_line(o):
                 parts.append(_typed(b, "text", str))
             elif bt == "tool_use" and b.get("name") == "AskUserQuestion":
                 parts.append(_ask_text(_typed(b, "input", dict)))
-                extra["ask_tool_use_id"] = _typed(b, "id", str)
+                extra["ask_tool_use_id"] = _identifier(b, "id")
             elif bt == "tool_result":
                 tur = o.get("toolUseResult")
                 if isinstance(tur, dict) and "answers" in tur:
                     ans = tur.get("answers")
                     parts.append("[선택지 답] " + json.dumps(ans, ensure_ascii=False))
-                    extra["ask_result_id"] = _typed(b, "tool_use_id", str)
+                    extra["ask_result_id"] = _identifier(b, "tool_use_id")
         txt = "\n".join(p for p in parts if p)
     else:
         raise ParseError("content 형식")
@@ -165,8 +175,8 @@ def parse_line(o):
             txt = txt[:SHELL_MAX]
     if not txt:
         return None
-    return {"uuid": uuid, "role": role, "text": txt, "ts": _typed(o, "timestamp", str),
-            "session_id": _typed(o, "sessionId", str), "extra": extra}
+    return {"uuid": uuid, "role": role, "text": txt, "ts": _identifier(o, "timestamp"),
+            "session_id": _identifier(o, "sessionId"), "extra": extra}
 
 
 def _project_dir(path):

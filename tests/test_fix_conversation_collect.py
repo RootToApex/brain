@@ -69,6 +69,17 @@ class BadLineStaysInItsLine(Base):
             self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 1, [(path, "PermissionError")]))
         self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 0, []))
 
+    def test_broken_surrogate_in_an_identifier_is_counted_and_next_file_is_collected(self):
+        for n, raw in enumerate([line("X", "user", "말"), line("b", "user", "말", sid="X"), line("c", "user", "말", ts="X")]):
+            with self.subTest(raw):
+                path = write_tr(self.tmp, "%d-a.jsonl" % n, [raw.replace("X", "\\ud83d")])
+                write_tr(self.tmp, "%d-b.jsonl" % n, [line("next%d" % n, "user", "다음 파일")])
+                try:
+                    self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 1, [(path, 1)]))
+                finally:
+                    os.remove(path)
+
+
     def test_database_error_is_not_hidden_as_a_bad_line(self):
         write_tr(self.tmp, "a.jsonl", [line("a", "user", "말")])
         with mock.patch.object(collect, "link_captures", side_effect=sqlite3.OperationalError("disk I/O error")), \
