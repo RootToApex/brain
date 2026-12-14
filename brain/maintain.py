@@ -19,6 +19,7 @@ from contextlib import contextmanager
 from . import DATA, ROOT, expand, load_config, short
 from .dupes import find_groups, load_memory_docs
 from .llm import LLM_DISABLED, extract_json
+from .record.check import mask_secrets
 from .text import jaccard
 
 DEFAULTS = {
@@ -494,9 +495,9 @@ def _group_text(gid, docs, per=900, extra=""):
     parts = ["### %s" % gid]
     for d in docs:
         parts.append("- 경로: %s (수정 %s)\n%s" % (short(d["path"]), _day(d.get("mtime", 0)),
-                                                  _read(d["path"], per).strip()))
+                                                  mask_secrets(_read(d["path"]))[:per].strip()))
     if extra:
-        parts.append(extra)
+        parts.append(mask_secrets(extra))
     return "\n".join(parts)
 
 

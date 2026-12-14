@@ -16,6 +16,7 @@ import json
 import os
 
 from . import EXTRACT_VER, KINDS, now_iso, parse_ts, today
+from .check import mask_secrets
 from .claude import ClaudeError, run_extract
 from .db import bump, meta_get, meta_set, tx
 from .search_text import CONTRACT as SEARCH_TEXT_CONTRACT, MAX_CHARS as SEARCH_TEXT_MAX_CHARS
@@ -149,9 +150,10 @@ TS_FIX = r"(고쳤|해결했|해결됨|수정했|바로잡았|고친 뒤|수정 
 
 
 def _text(con, uuid, cache):
+    """프롬프트에 넣을 메시지 본문 — 자르기 전에 메시지 단위로 시크릿을 같은 글자 수로 가린다."""
     if uuid not in cache:
         r = con.execute("SELECT text, role, ts FROM messages WHERE uuid=?", (uuid,)).fetchone()
-        cache[uuid] = (r["text"], r["role"], r["ts"]) if r else ("", "", "")
+        cache[uuid] = (mask_secrets(r["text"]), r["role"], r["ts"]) if r else ("", "", "")
     return cache[uuid]
 
 
@@ -219,7 +221,7 @@ def render(con, seg):
     def text_of(uuid):
         if uuid not in texts:
             r = con.execute("SELECT text FROM messages WHERE uuid=?", (uuid,)).fetchone()
-            texts[uuid] = r["text"] if r else ""
+            texts[uuid] = mask_secrets(r["text"]) if r else ""
         return texts[uuid]
 
     from .collect import LABEL
@@ -246,18 +248,20 @@ def render(con, seg):
 
 
 def locate(con, unit, quote):
-    """인용의 메시지 안 범위. 못 찾으면 단위 전체 + 표시."""
+    """인용의 메시지 안 범위와 저장할 인용. 모델은 가려진 본문을 봤으므로 가린 본문에서 찾고, 찾으면 그 위치의 원문을 돌려준다.
+    못 찾으면 단위 전체 + 표시(인용은 모델이 준 그대로)."""
     r = con.execute("SELECT text FROM messages WHERE uuid=?", (unit["uuid"],)).fetchone()
-    full = r["text"] if r else ""
+    raw = r["text"] if r else ""
+    full = mask_secrets(raw)
     q = (quote or "").strip()
     i = full.find(q, unit["start"]) if q else -1
     if i >= 0 and i < unit["end"]:
-        return i, i + len(q), True
+        return i, i + len(q), True, raw[i:i + len(q)]
     head = q[:40]
     i = full.find(head, unit["start"]) if head else -1
     if i >= 0 and i < unit["end"]:
-        return i, min(len(full), i + len(q)), False
-    return unit["start"], unit["end"], False
+        return i, min(len(full), i + len(q)), False, quote or ""
+    return unit["start"], unit["end"], False, quote or ""
 
 
 def req_key(src_uuid, a, b, kind, n, ver=EXTRACT_VER, gen=0):
@@ -467,7 +471,7 @@ def extract_segment(con, c, seg, mode=None):
         if u.get("context"):  # 겹침 영역은 맥락 전용 — 귀속하지 않고 버린다(앞 구간에서 본문으로 처리됨)
             meta_drop.append(it.get("msg"))
             continue
-        a, b, exact = locate(con, u, it.get("quote"))
+        a, b, exact, it["quote"] = locate(con, u, it.get("quote"))
         pu = idmap.get(it.get("proposal_msg") or "")
         n = seen.get((u["uuid"], a, b, it["kind"]), 0)
         seen[(u["uuid"], a, b, it["kind"])] = n + 1

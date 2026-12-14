@@ -4,6 +4,7 @@ import os
 from . import DATA, load_config, short
 from .dupes import find_groups, load_memory_docs
 from .llm import LLMDisabled, require_llm_enabled, run_claude
+from .record.check import mask_secrets
 
 PROMPT = """아래는 서로 다른 폴더의 auto-memory 에 흩어진 '같은 종류의 피드백' 메모 %d개다.
 사용자 전역 규칙(~/.claude/rules/*.md)에 넣을 **규칙 한 줄**과 **근거 요약(2문장 이내)**을 한국어로 써라.
@@ -31,7 +32,7 @@ def run(min_dirs=2, limit=20):
         try:
             for d in g:
                 with open(d["path"], encoding="utf-8", errors="replace") as f:
-                    parts.append("### %s (%s)\n%s" % (short(d["path"]), d["dir"], f.read()[:1500]))
+                    parts.append("### %s (%s)\n%s" % (short(d["path"]), d["dir"], mask_secrets(f.read())[:1500]))
         except OSError:
             L.append("## %d. %s — 사라졌거나 읽을 수 없는 메모가 있어 건너뜀\n" % (n, g[0]["name"]))
             continue

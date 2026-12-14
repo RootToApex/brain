@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from . import DATA, expand, load_config, short
 from .indexer import build, collect
 from .llm import extract_json
+from .record.check import mask_secrets
 from .search import load_chunks, search
 from .text import jaccard, trigrams
 
@@ -97,7 +98,7 @@ def parse_transcript(path, since=None, turn_max=DEFAULTS["turn_max_chars"],
                                 if isinstance(b, dict) and b.get("type") == "text")
             else:
                 continue
-            txt = _SR.sub("", txt).strip()
+            txt = mask_secrets(_SR.sub("", txt).strip())  # 자르기 전에 턴 단위로 가린다
             if not txt:
                 continue
             role = typ
@@ -303,7 +304,7 @@ class GrepCorpus:
                 if now - os.path.getmtime(p) > days * 86400:
                     continue
                 with open(p, encoding="utf-8", errors="replace") as f:
-                    lines = f.read().split("\n")
+                    lines = mask_secrets(f.read()).split("\n")
             except OSError:
                 continue
             self.docs.append((p, lines, [l.lower() for l in lines]))
@@ -563,7 +564,7 @@ def judge_batch(batch, allowed, rules, meter, shared=None, session_list="", retr
         sh = "=== 이 세션에서 뽑힌 전체 항목(최종 상태 판단용 — 판정 대상 아님. 구간 번호가 클수록 뒤) ===\n%s\n\n%s" % (
             session_list, sh)
     try:
-        text = meter.ask(JUDGE % (len(batch), rules, "\n".join(short(x) for x in allowed),
+        text = meter.ask(JUDGE % (len(batch), mask_secrets(rules), "\n".join(short(x) for x in allowed),
                                   sh + "\n\n" + "\n\n".join(blocks)))
         out = _verdicts(text)
     except CallLimitReached as e:
@@ -595,7 +596,7 @@ def candidates(it, corpus, chunks, cfg, a):
     except Exception:  # noqa
         hs = []
     for h in hs:
-        body = "\n".join("%d| %s" % (h["start"] + n, l) for n, l in enumerate(h["text"][:1500].split("\n")))
+        body = "\n".join("%d| %s" % (h["start"] + n, l) for n, l in enumerate(mask_secrets(h["text"])[:1500].split("\n")))
         parts.append("--- [검색] %s:%d-%d [%s]\n%s" % (short(h["path"]), h["start"], h["end"], h["heading"], body))
         paths.append(h["path"])
     return parts, paths, kws, fscore
@@ -607,7 +608,7 @@ def is_record_doc(p):
 
 def _doc_body(p):
     with open(p, encoding="utf-8", errors="replace") as f:
-        lines = f.read().split("\n")
+        lines = mask_secrets(f.read()).split("\n")
     return "\n".join("%d| %s" % (n, l) for n, l in enumerate(lines, 1))
 
 
