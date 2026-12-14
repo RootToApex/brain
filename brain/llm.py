@@ -28,6 +28,7 @@ def call_claude(prompt, model="sonnet", timeout=300, kind="brain", c=None):
     """claude -p 한 번 → (본문, 목록가 비용). 기록 체계와 같은 관문(사용량 예산)·기록(usage_log)을 지나고,
     자식 환경에서 ANTHROPIC_API_KEY·AUTH_TOKEN·CLAUDECODE 를 뺀다(구독 인증만). 막히면 BudgetBlocked, 실패는 RuntimeError(기록은 '<kind>-실패').
     c = 관문·기록에 쓸 기록 체계 설정(없으면 전역 cfg()) — 시험·사본 실행은 임시 설정을 줘서 운영 usage_log 에 쓰지 않게 한다."""
+    from .record.check import mask_secrets
     from .record.claude import CWD, NO_HOOKS, ClaudeError, _stream, child_env
     from .record.usage import guard_call, record_call
     c = require_llm_enabled(c)
@@ -40,7 +41,7 @@ def call_claude(prompt, model="sonnet", timeout=300, kind="brain", c=None):
         p = subprocess.run(["claude", "-p", "--model", model, "--safe-mode", "--settings", NO_HOOKS,
                             "--no-session-persistence", "--tools", "", "--disallowedTools", "mcp__*",
                             "--output-format", "stream-json", "--verbose"],
-                           input=prompt, cwd=CWD, env=child_env(), capture_output=True, text=True, timeout=timeout)
+                           input=mask_secrets(prompt), cwd=CWD, env=child_env(), capture_output=True, text=True, timeout=timeout)
     except Exception:
         record_call(c, kind, None, ok=False)
         raise

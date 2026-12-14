@@ -14,6 +14,8 @@ import sys
 
 from .write_guard import fingerprint
 
+from .check import mask_secrets
+
 NO_HOOKS = '{"disableAllHooks":true}'
 STRIP_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
 
@@ -196,7 +198,7 @@ def run_extract(prompt, schema, model, timeout, kind=None):
 
 
 def _run_extract(prompt, schema, model, timeout):
-    p = _run(extract_cmd(model, schema), prompt, timeout)
+    p = _run(extract_cmd(model, schema), mask_secrets(prompt), timeout)
     d, rate = _stream(p.stdout)
     try:
         return _check_extract(p, d, rate)

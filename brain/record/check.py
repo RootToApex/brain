@@ -67,6 +67,16 @@ def find_secrets(text):
     return [n for n, rx in _SECRET_RX if rx.search(text)]
 
 
+def mask_secrets(text):
+    """밖(모델)으로 보낼 본문용 — 시크릿 패턴에 걸린 구간을 같은 글자 수의 '*' 로 바꾼다(공백·줄바꿈은 둔다).
+    글자 수와 위치가 그대로라 원문 위치로 인용을 검증하는 쪽이 어긋나지 않는다. 로컬 원문은 건드리지 않는다."""
+    if not text:
+        return text
+    for _, rx in _SECRET_RX:
+        text = rx.sub(lambda m: re.sub(r"\S", "*", m.group(0)), text)
+    return text
+
+
 def _norm_id(s):
     return re.sub(r"[^0-9a-f]", "", (s or "").lower().split("#")[0])
 
