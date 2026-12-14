@@ -190,12 +190,6 @@ def fetch_bodies(c, keep, cost_box, batch=5):
     return out
 
 
-def mismatch(rep):
-    """대조 보고 → 어긋난 것 한 줄."""
-    return "대조 불일치 — 빠진 행 %s · 속성 차이 %s · 건수 노션 %s / 로컬 %s · 근거 %d/%d" % (
-        rep["missing"][:20], rep["props_diff"][:20], rep["kept"], rep["local"], rep["evidence_ok"], rep["evidence"])
-
-
 def verify(con, data, keep, idmap):
     """기계 대조. → 보고 dict."""
     rep = {"read": {db: len(r) for db, (r, _) in data.items()}, "complete": {db: cmp for db, (_, cmp) in data.items()},

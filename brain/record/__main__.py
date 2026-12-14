@@ -950,7 +950,8 @@ def cmd_import(a, c):
             st = importer.apply(con, keep, idmap, bodies, overwrite_config=c if a.overwrite else None)
             rep = importer.verify(con, data, keep, idmap)
             if not rep["ok"]:
-                raise importer.ImportRefused(importer.mismatch(rep))
+                raise importer.ImportRefused("대조 불일치 — 빠진 행 %s · 속성 차이 %s · 건수 노션 %s / 로컬 %s · 근거 %d/%d" % (
+                    rep["missing"][:20], rep["props_diff"][:20], rep["kept"], rep["local"], rep["evidence_ok"], rep["evidence"]))
     except importer.ImportRefused as exc:
         print("거부: %s — 로컬 원본은 그대로" % exc, file=sys.stderr)
         return 1
