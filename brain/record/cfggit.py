@@ -77,37 +77,40 @@ def _secret_matches(text):
 
 
 def _stage(d, f):
-    """작업 폴더 파일 하나를 읽어, 시크릿 검사를 통과한 바이트만 객체로 쓰고 인덱스에 올린다. → 제외했으면 True."""
+    """파일·링크 하나를 읽어, 시크릿 검사를 통과한 바이트만 객체로 쓰고 인덱스에 올린다.
+    걸리면 그 파일의 인덱스 항목을 HEAD 상태로 되돌리고 True 를 돌려준다."""
     path = os.path.join(d, f)
-    if not os.path.lexists(path):
-        git(d, "update-index", "--force-remove", "--", f)
-        return False
     if os.path.islink(path):
         data, mode = os.fsencode(os.readlink(path)), "120000"
-    elif os.path.isfile(path):
+    else:
         with open(path, "rb") as fh:
             data = fh.read()
         mode = "100755" if os.stat(path).st_mode & 0o111 else "100644"
-    else:
-        return False
     after = _secret_matches(data.decode("utf-8", "surrogateescape"))
     if after:
         before = _secret_matches(git(d, "cat-file", "blob", "HEAD:" + f, check=False))
         # 기존 패턴과 여러 줄에 걸친 새 패턴을 구분한다.
         if after - before:
+            git(d, "reset", "-q", "--", ":(literal)" + f)
             return True
     blob = subprocess.run(["git", "-C", d, "hash-object", "-w", "--stdin", "--path", f], input=data,
                           capture_output=True, timeout=60)
     if blob.returncode != 0:
         raise RuntimeError("git hash-object: %s" % blob.stderr.decode("utf-8", "replace").strip()[:300])
-    git(d, "update-index", "--add", "--cacheinfo", "%s,%s,%s" % (mode, blob.stdout.decode().strip(), f))
+    git(d, "update-index", "--add", "--replace", "--cacheinfo", "%s,%s,%s" % (mode, blob.stdout.decode().strip(), f))
     return False
 
 
 def autocommit(d, author, msg=None):
     """→ dict(commit, files, excluded) 또는 None(변경 없음)."""
     changed = git(d, "status", "--porcelain=v1", "-z", "--no-renames", "-uall").split("\0")
-    excluded = [f for f in sorted({e[3:] for e in changed if e}) if _stage(d, f)]
+    paths = sorted({e[3:] for e in changed if e})
+    live = [f for f in paths if os.path.islink(os.path.join(d, f)) or os.path.isfile(os.path.join(d, f))]
+    # 사라졌거나 폴더로 바뀐 항목을 먼저 내려야 파일·링크와 폴더가 서로 바뀐 경우에도 올릴 수 있다.
+    gone = [f for f in paths if f not in live]
+    if gone:
+        git(d, "update-index", "--force-remove", "--", *gone)
+    excluded = [f for f in live if _stage(d, f)]
     entries = git(d, "diff", "--cached", "--no-renames", "--name-status", "-z").split("\0")
     files = entries[1::2] if entries[0] else []
     if not files:

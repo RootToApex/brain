@@ -196,6 +196,59 @@ class ConfigGitB(Base):
         tracked = set(cfggit.git(str(d), "ls-files").split())
         self.assertEqual(tracked, {".gitignore", "hooks/a.sh"})
 
+    def test_excluded_secret_already_in_index_is_unstaged(self):
+        sample = "fixture ghp_" + "d" * 36 + "\n"
+        (self.d / "hooks" / "staged.txt").write_text(sample)
+        cfggit.git(str(self.d), "add", "--", "hooks/staged.txt")
+        (self.d / "hooks" / "ok.txt").write_text("ok\n")
+        r = cfggit.run(self.con, self.c, self.ids)
+        self.assertEqual((r["files"], r["excluded"]), (["hooks/ok.txt"], ["hooks/staged.txt"]))
+        self.assertNotIn("staged.txt", cfggit.git(str(self.d), "ls-files"))
+        # 첫 커밋 전(HEAD 없음)에도 내려간다.
+        fresh = Path(self.tmp) / "unborn"
+        (fresh / "hooks").mkdir(parents=True)
+        cfggit.git(str(fresh), "init", "-q")
+        (fresh / "hooks" / "staged.txt").write_text(sample)
+        (fresh / "hooks" / "ok.txt").write_text("ok\n")
+        cfggit.git(str(fresh), "add", "-f", "--", "hooks/staged.txt")
+        r = cfggit.autocommit(str(fresh), self.author)
+        self.assertEqual(r["excluded"], ["hooks/staged.txt"])
+        self.assertNotIn("staged.txt", cfggit.git(str(fresh), "ls-files"))
+
+    def test_file_link_and_directory_swaps_match_add_all(self):
+        def put(root, kind, name):
+            path = root / "hooks" / name
+            if kind == "file":
+                path.write_text("내용\n")
+            elif kind == "link":
+                path.symlink_to("대상")
+            else:
+                path.mkdir()
+                (path / "inner.txt").write_text("안쪽\n")
+
+        for before, after in (("link", "dir"), ("dir", "link"), ("file", "dir"), ("dir", "file")):
+            with self.subTest(before=before, after=after):
+                root = Path(self.tmp) / ("swap-%s-%s" % (before, after))
+                (root / "hooks").mkdir(parents=True)
+                (root / "hooks" / "keep.txt").write_text("v1\n")
+                put(root, before, "x")
+                self.assertTrue(cfggit.init_repo(str(root), self.author))
+                if before == "dir":
+                    shutil.rmtree(root / "hooks" / "x")
+                else:
+                    (root / "hooks" / "x").unlink()
+                put(root, after, "x")
+                (root / "hooks" / "keep.txt").write_text("v2\n")
+                reference = Path(self.tmp) / ("ref-%s-%s" % (before, after))
+                shutil.copytree(root, reference, symlinks=True)
+                cfggit.git(str(reference), "add", "-A")
+                expected = cfggit.git(str(reference), "ls-files", "--stage")
+                result = cfggit.autocommit(str(root), self.author)
+                self.assertIsNotNone(result["commit"])
+                self.assertEqual(cfggit.git(str(root), "ls-files", "--stage"), expected)
+                self.assertIn("hooks/keep.txt", result["files"])
+                self.assertEqual(cfggit.git(str(root), "status", "--porcelain"), "")
+
     def test_secret_screen_keeps_unrelated_edit_to_legacy_file(self):
         path = self.d / "hooks" / "legacy.txt"
         legacy = "fixture ghp_" + "b" * 36 + "\n"
