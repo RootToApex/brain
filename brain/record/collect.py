@@ -3,6 +3,7 @@
 메시지 UUID·원문 범위를 보존한다. 모르는 형식 줄은 숨기지 않고 '파서 실패'로 센다.
 """
 import glob
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,7 @@ LABEL = {"user": "오너", "assistant": "허브", "agent": "서브에이전트 �
          "shell": "셸 입출력", "summary": "압축 요약", "system": "시스템 표시"}
 CONTEXT_ROLES = ("shell", "summary", "system")   # 오너 말이 아닌 사용자 줄 — 추출에는 맥락 전용으로만 보인다(항목 귀속 금지)
 SHELL_MAX = 1500
+TAIL_BYTES = 4096   # 파일이 덧붙이기만 됐는지 대조하는, 처리 지점 바로 앞 조각의 크기
 
 # 오너가 쓴 말이 아닌 사용자 입력: 서브에이전트 보고·작업 알림·시스템 알림·셸 입출력·명령·압축 요약·중단 표시.
 # 프롬프트 훅은 jsonl 객체 없이 본문만 받으므로 본문 앞머리로도 가린다.
@@ -181,29 +183,36 @@ def list_files(c):
     return sorted(out)
 
 
+def _tail_hash(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def scan_file(con, c, path, since):
-    """새 줄을 읽어 messages 에 넣는다. 반환 (새 메시지 수, 파서 실패 수)."""
+    """새 줄을 읽어 messages 에 넣는다. 반환 (새 메시지 수, 파서 실패 수).
+    처리 지점 바로 앞 조각의 지문이 저장한 것과 다르면 교체·재작성된 파일이라 처음부터 읽는다(이미 본 UUID 는 전역 표가 막는다).
+    지문이 없는 옛 행은 이어 읽고 이번 회차에 지문을 남긴다."""
     try:
         st = os.stat(path)
     except OSError:
         return 0, 0
-    row = con.execute("SELECT offset FROM files WHERE path=?", (path,)).fetchone()
+    ident = "%d:%d" % (st.st_ino, st.st_mtime_ns)
+    row = con.execute("SELECT offset, size, parse_errors, ident, tail_hash FROM files WHERE path=?", (path,)).fetchone()
     since_dt = parse_ts(since)
-    if row is None and since_dt and st.st_mtime < since_dt.timestamp():
-        con.execute("INSERT INTO files(path,offset,size,updated_at) VALUES(?,?,?,?)", (path, st.st_size, st.st_size, now_iso()))
-        return 0, 0
-    off = row["offset"] if row else 0
-    if off > st.st_size:  # 파일이 줄었다(재작성) — 처음부터. 이미 본 UUID 는 전역 표가 막는다
-        off = 0
-    if off == st.st_size:
-        return 0, 0
+    if row:
+        off = row["offset"]
+        if row["size"] == st.st_size and row["ident"] == ident:
+            return 0, 0
+    else:
+        off = st.st_size if since_dt and st.st_mtime < since_dt.timestamp() else 0
     with open(path, "rb") as f:
-        f.seek(off)
+        f.seek(max(0, off - TAIL_BYTES))
+        before = f.read(min(off, TAIL_BYTES))
+        if off > st.st_size or row and row["tail_hash"] and row["tail_hash"] != _tail_hash(before):
+            off, before = 0, b""
+            f.seek(0)
         data = f.read()
-    end = data.rfind(b"\n")
-    if end < 0:
-        return 0, 0
-    chunk = data[:end + 1]
+    chunk = data[:data.rfind(b"\n") + 1]  # 쓰는 중인 마지막 줄은 다음 회차에
+    old_errs = row["parse_errors"] if off and row else 0
     new, errs, last = 0, 0, None
     pos = off  # 줄 시작 바이트 위치 = 원문 위치
     with tx(con):
@@ -229,10 +238,12 @@ def scan_file(con, c, path, since):
                 new += 1
                 last = m["uuid"]
                 link_captures(con, m)
-        con.execute("""INSERT INTO files(path,offset,last_uuid,size,parse_errors,updated_at) VALUES(?,?,?,?,?,?)
+        con.execute("""INSERT INTO files(path,offset,last_uuid,size,parse_errors,updated_at,ident,tail_hash) VALUES(?,?,?,?,?,?,?,?)
           ON CONFLICT(path) DO UPDATE SET offset=excluded.offset, last_uuid=COALESCE(excluded.last_uuid, files.last_uuid),
-          size=excluded.size, parse_errors=files.parse_errors+excluded.parse_errors, updated_at=excluded.updated_at""",
-                    (path, off + len(chunk), last, st.st_size, errs, now_iso()))
+          size=excluded.size, parse_errors=excluded.parse_errors, updated_at=excluded.updated_at,
+          ident=excluded.ident, tail_hash=excluded.tail_hash""",
+                    (path, off + len(chunk), last, st.st_size, old_errs + errs, now_iso(), ident,
+                     _tail_hash((before + chunk[-TAIL_BYTES:])[-TAIL_BYTES:])))
     return new, errs
 
 

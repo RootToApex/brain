@@ -7,6 +7,7 @@ from unittest import mock
 
 from brain import conv
 from brain.record import collect, worker
+from brain.record.db import connect
 from tests.test_record import Base, SINCE, line, write_tr
 
 
@@ -69,3 +70,87 @@ class BadLineStaysInItsLine(Base):
                 self.assertRaises(sqlite3.OperationalError):
             collect.collect(self.con, self.c, SINCE)
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM files").fetchone()[0], 0)
+
+
+class ReplacedFile(Base):
+    def uuids(self):
+        return {r["uuid"] for r in self.con.execute("SELECT uuid FROM messages")}
+
+    def collect(self):
+        """수집 한 회차 → (새 메시지 수, 파서 실패 수, 대화 파일에서 읽은 바이트 수)."""
+        size = [0]
+
+        def counting(path, *args, **kw):
+            f = open(path, *args, **kw)
+            reader = mock.Mock(wraps=f)
+            reader.read.side_effect = lambda *n: (lambda data: size.__setitem__(0, size[0] + len(data)) or data)(f.read(*n))
+            reader.__enter__ = lambda _: reader
+            reader.__exit__ = lambda *a: f.close()
+            return reader
+        with mock.patch.object(collect, "open", side_effect=counting, create=True):
+            n, errs, _ = collect.collect(self.con, self.c, SINCE)
+        return n, errs, size[0]
+
+    def forget_fingerprint(self):
+        self.con.execute("UPDATE files SET ident=NULL, tail_hash=NULL")
+
+    def test_replaced_file_is_read_from_the_start(self):
+        for name, after in (("same", ["c", "d"]), ("longer", ["c", "d", "e", "f"])):
+            for in_place in (True, False):
+                with self.subTest(name, in_place=in_place):
+                    tag = "%s%d" % (name, in_place)
+                    path = write_tr(self.tmp, tag + ".jsonl", ["깨진 줄\n"] + [line(tag + u, "user", "말") for u in "ab"])
+                    self.assertEqual(self.collect()[:2], (2, 1))
+                    new = path if in_place else path + ".new"
+                    with open(new, "w", encoding="utf-8") as f:
+                        f.write("깨진 줄\n" + "".join(line(tag + u, "user", "말") for u in after))
+                    os.replace(new, path)
+                    self.assertEqual(self.collect()[:2], (len(after), 1))
+                    self.assertLessEqual({tag + u for u in after}, self.uuids())
+                    self.assertEqual(self.con.execute("SELECT parse_errors FROM files WHERE path=?", (path,)).fetchone()[0], 1)
+                    self.assertEqual(self.collect(), (0, 0, 0))
+
+    def test_append_reads_only_new_lines_and_a_short_tail(self):
+        path = write_tr(self.tmp, "a.jsonl", [line("a%d" % i, "user", "긴 말 " * 500) for i in range(50)])
+        self.collect()
+        added = line("new", "user", "덧붙인 말")
+        write_tr(self.tmp, "a.jsonl", [added])
+        n, _, size = self.collect()
+        self.assertEqual((n, size), (1, collect.TAIL_BYTES + len(added.encode())))
+        os.utime(path, (1, 1))  # 시각만 바뀐 파일은 다시 읽지 않는다
+        self.assertEqual(self.collect(), (0, 0, collect.TAIL_BYTES))
+        self.assertEqual(self.collect(), (0, 0, 0))
+
+    def test_rows_without_fingerprint_are_not_reread_but_are_guarded_afterwards(self):
+        path = write_tr(self.tmp, "a.jsonl", [line("a%d" % i, "user", "긴 말 " * 500) for i in range(50)])
+        self.collect()
+        self.con.execute("DELETE FROM messages")  # 처음부터 다시 읽으면 되살아난다
+        self.forget_fingerprint()
+        self.assertEqual(self.collect(), (0, 0, collect.TAIL_BYTES))
+        self.forget_fingerprint()
+        write_tr(self.tmp, "a.jsonl", [line("new", "user", "덧붙인 말")])
+        self.assertEqual(self.collect()[0], 1)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(line("other", "user", "다른 대화"))
+        self.assertEqual(self.collect()[0], 1)
+        self.assertEqual(self.uuids(), {"new", "other"})
+
+    def test_file_older_than_start_time_is_skipped_once_and_read_after_replacement(self):
+        path = write_tr(self.tmp, "a.jsonl", [line("old", "user", "옛 파일")])
+        os.utime(path, (1, 1))
+        self.assertEqual(self.collect()[0], 0)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(line("new", "user", "새 파일 앞말") + line("new2", "user", "새 파일 뒷말"))
+        self.assertEqual(self.collect()[0], 2)
+
+    def test_existing_database_gets_fingerprint_columns(self):
+        path = os.path.join(self.tmp, "old.db")
+        con = sqlite3.connect(path)
+        con.execute("CREATE TABLE files(path TEXT PRIMARY KEY, offset INTEGER, last_uuid TEXT, size INTEGER, "
+                    "parse_errors INTEGER DEFAULT 0, updated_at TEXT)")
+        con.execute("INSERT INTO files(path,offset) VALUES('a.jsonl',7)")
+        con.commit()
+        con.close()
+        con = connect(path)
+        self.addCleanup(con.close)
+        self.assertEqual(tuple(con.execute("SELECT offset, ident, tail_hash FROM files").fetchone()), (7, None, None))

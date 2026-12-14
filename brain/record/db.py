@@ -57,7 +57,8 @@ CREATE TABLE IF NOT EXISTS notion_deleted(page_id TEXT, db TEXT, title TEXT, pro
 CREATE TABLE IF NOT EXISTS bodies(page_id TEXT PRIMARY KEY, db TEXT, content TEXT, source TEXT, edited TEXT, fetched_at TEXT);
 """
 # 이미 있는 표에 뒤에 생긴 열(ALTER 는 멱등이 아니라 있는지 보고 더한다)
-MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited", "INTEGER DEFAULT 0")]
+MIGRATE = [("notion_copy", "last_edited", "TEXT"), ("notion_copy", "owner_edited", "INTEGER DEFAULT 0"),
+           ("files", "ident", "TEXT"), ("files", "tail_hash", "TEXT")]  # 파일 정체(inode·수정 시각)와 처리 지점 앞 조각의 지문
 
 
 def connect(path, timeout=5, *, readonly=False):
