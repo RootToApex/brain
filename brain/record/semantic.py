@@ -116,34 +116,30 @@ def _local_messages(cfg, state, now, previous_pieces):
         root = Path(app).expanduser()
         app_files = [str(p) for p in [root/'conversations.json', *sorted((root/'design_chats').glob('*.json'))] if p.is_file()]
     previous = state.get('files', {})
-    current, messages, removed = {}, [], set()
-    changed_app = []
+    current, messages, removed, unreadable = {}, [], set(), 0
     paths = files + app_files
     live = set(paths)
     for path in paths:
         st = os.stat(path)
-        fingerprint = '%d:%d' % (st.st_mtime_ns, st.st_size)
         old = previous.get(path)
-        if old and old['fingerprint'] == fingerprint:
+        if old and old['fingerprint'] == conv.file_fingerprint(st):
             current[path] = old
             continue
         if now - st.st_mtime < 2:
             if old:
                 current[path] = old
             continue
-        current[path] = dict(fingerprint=fingerprint, keys=[])
-        if path in app_files:
-            changed_app.append(path)
-        else:
-            messages.extend(conv.iter_messages([path]))
-        removed.update((old or {}).get('keys', []))
-    if changed_app:
-        messages.extend(iter_export_messages(app, paths=changed_app))
+        messages.extend(conv.iter_app_messages(app, [path], current) if path in app_files
+                        else conv.iter_messages([path], inventory=current))
+        if path in current:
+            removed.update((old or {}).get('keys', []))
+        else:  # 못 읽은 파일은 이전 목록을 그대로 두어 색인을 지키고 다음 회차에 다시 읽는다
+            unreadable += 1
+            if old:
+                current[path] = old
     for path, old in previous.items():
         if path not in live:
             removed.update(old['keys'])
-    for m in messages:
-        current[m['file']]['keys'].append(conv.message_key(m))
     removed.difference_update(conv.message_key(m) for m in messages)
     if removed:
         locations = {conv.message_key(p): p['file'] for p in previous_pieces if conv.message_key(p) in removed}
@@ -156,7 +152,7 @@ def _local_messages(cfg, state, now, previous_pieces):
                              else conv.iter_messages([path]))
                 messages.extend(m for m in survivors if conv.message_key(m) in relocate)
             removed.difference_update(shared)
-    return messages, removed, current
+    return messages, removed, current, unreadable
 
 
 def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=time.monotonic, pressure=None,
@@ -166,6 +162,7 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
     out_dir = os.path.expanduser(out_dir or cfg.get('record', {}).get('semantic_dir') or conv.CONV_DIR)
     now = time.time() if now is None else now
     local = messages is None
+    unreadable = 0
     with writer_lock(out_dir) as got:
         if not got:
             return dict(new=0, reason='locked')
@@ -175,7 +172,7 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
         base_pieces = conv.load_base_pieces(state['base_dir'])
         previous, store = conv.semantic_snapshot(out_dir, state, cfg, base_pieces=base_pieces, segmented=True)
         if messages is None:
-            messages, removed, files = _local_messages(cfg, state, now, previous)
+            messages, removed, files, unreadable = _local_messages(cfg, state, now, previous)
             state['files'] = files
         else:
             present = {conv.message_key(m) for m in messages}
@@ -215,6 +212,8 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
             conv.publish_semantic_state(out_dir, state)
         result = dict(new=0, reused=len(wanted) - len(pending), need=len(pending), model_calls=0,
                       thermal='unknown' if pressure is None else pressure(), queue_age=max(0, now-state['queue_since']))
+        if unreadable:
+            result['unreadable'] = unreadable
         if result['thermal'] not in ('serious', 'critical', 'memory'):
             try:
                 deadline = clock() + 10

@@ -6,7 +6,7 @@ import sqlite3
 from unittest import mock
 
 from brain import conv
-from brain.record import collect, hooks, rows, usage, worker
+from brain.record import collect, hooks, rows, semantic, usage, worker
 from brain.record.db import connect, meta_set
 from tests.test_record import Base, SINCE, line, write_tr
 
@@ -203,3 +203,74 @@ class RetroBoundary(Base):
         self.assertEqual(usage.skip_retro_segments(self.con, self.c, since), 1)
         self.assertEqual([tuple(r) for r in self.con.execute("SELECT session_id, status FROM segments ORDER BY session_id")],
                          [("A", "대기"), ("B", "성공")])
+
+
+class ConversationFiles(Base):
+    """실제 파일을 읽는 낮 갱신·재색인. 모델은 합성 벡터다."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = os.path.join(self.tmp, "conv")
+        self.cfg = {"embed": {"model": "fake", "max_chars": 2000}, "record": dict(self.c, semantic_dir=self.dir)}
+        self.now = 1000
+        self.denied = set()
+        patcher = mock.patch.object(conv, "open", side_effect=self.open, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def open(self, path, *args, **kw):
+        if path in self.denied:
+            raise PermissionError(13, "거부", path)
+        return open(path, *args, **kw)
+
+    def write(self, name, *lines):
+        path = write_tr(self.tmp, name, lines)
+        os.utime(path, (self.now - 10, self.now - 10))
+        return path
+
+    def tick(self):
+        self.now += 30
+        return semantic.tick(self.cfg, now=self.now, embed_fn=lambda ts: [[1, 0] for _ in ts])
+
+    def build(self, files=None):
+        return conv.build(days=None, out_dir=self.dir, files=collect.list_files(self.c) if files is None else files)
+
+    def found(self):
+        return sorted(p["uuid"] for p in conv.Corpus(self.dir).pieces)
+
+    def test_unreadable_file_keeps_its_messages_and_is_read_again(self):
+        path = self.write("a.jsonl", line("a", "user", "읽던 말"))
+        self.write("b.jsonl", line("b", "user", "다른 말"))
+        self.assertNotIn("unreadable", self.tick())
+        os.utime(path, (self.now - 5, self.now - 5))  # 크기는 같고 시각만 바뀐다
+        self.denied.add(path)
+        self.assertEqual(self.tick()["unreadable"], 1)
+        self.assertEqual(self.found(), ["a", "b"])
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(line("a2", "user", "바뀐 말"))
+        os.utime(path, (self.now - 5, self.now - 5))
+        self.tick()
+        self.assertEqual(self.found(), ["a", "b"])
+        self.denied.clear()
+        self.assertNotIn("unreadable", self.tick())
+        self.assertEqual(self.found(), ["a2", "b"])
+
+    def test_file_that_fails_midway_adds_nothing(self):
+        path = self.write("a.jsonl", line("a", "user", "앞말"), line("b", "user", "뒷말"))
+        self.write("b.jsonl", line("a", "user", "앞말"))
+
+        def broken(p, *args, **kw):
+            f = open(p, *args, **kw)
+            if p != path:
+                return f
+            first = f.readline()
+            reader = mock.MagicMock(wraps=f)
+            reader.__enter__.return_value = reader
+            reader.__exit__.side_effect = lambda *a: f.close()
+            reader.__iter__.side_effect = lambda: (x() for x in (lambda: first, mock.Mock(side_effect=OSError(5, "입출력"))))
+            return reader
+        with mock.patch.object(conv, "open", side_effect=broken, create=True):
+            inventory = {}
+            self.assertEqual([(m["uuid"], os.path.basename(m["file"])) for m in conv.iter_messages(
+                collect.list_files(self.c), inventory=inventory)], [("a", "b.jsonl")])
+            self.assertNotIn(path, inventory)

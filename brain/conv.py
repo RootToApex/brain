@@ -57,39 +57,58 @@ def list_files(since_ts=None, rc=None):
     return out
 
 
-def iter_messages(files, since_iso=None):
-    """→ dict(uuid, session_id, file, line(1부터), ts, role, text). UUID 전역 한 번. 파서 실패 줄은 센다."""
+def file_fingerprint(st):
+    return "%d:%d" % (st.st_mtime_ns, st.st_size)
+
+
+def iter_messages(files, since_iso=None, inventory=None):
+    """→ dict(uuid, session_id, file, line(1부터), ts, role, text). UUID 전역 한 번. 파서 실패 줄은 센다.
+    inventory 를 주면 끝까지 읽은 파일만 {경로: {fingerprint, keys}} 로 남긴다. keys 에는 다른 파일과 겹치는 메시지도 든다.
+    못 읽은 파일은 inventory 에 없고 메시지도 내지 않는다."""
     from .record.collect import ParseError, parse_line
     seen = set()
     stats = {"parse_errors": 0}
     for p in files:
+        rows, prev_hub = [], ""
         try:
-            f = open(p, encoding="utf-8", errors="replace")
+            with open(p, encoding="utf-8", errors="replace") as f:
+                fingerprint = file_fingerprint(os.fstat(f.fileno()))
+                for no, ln in enumerate(f, 1):
+                    if not ln.strip():
+                        continue
+                    try:
+                        m = parse_line(json.loads(ln))
+                    except (ValueError, ParseError):
+                        stats["parse_errors"] += 1
+                        continue
+                    if not m:
+                        continue
+                    if m["role"] == "assistant":
+                        prev_hub = m["text"]
+                    m["prev_hub"] = prev_hub if m["role"] == "user" else ""
+                    if since_iso and m["ts"] and m["ts"] < since_iso:
+                        continue
+                    m["file"], m["line"] = p, no
+                    rows.append(m)
         except OSError:
             continue
-        with f:
-            prev_hub = ""
-            for no, ln in enumerate(f, 1):
-                if not ln.strip():
-                    continue
-                try:
-                    m = parse_line(json.loads(ln))
-                except (ValueError, ParseError):
-                    stats["parse_errors"] += 1
-                    continue
-                if not m:
-                    continue
-                if m["role"] == "assistant":
-                    prev_hub = m["text"]
-                m["prev_hub"] = prev_hub if m["role"] == "user" else ""
-                if m["uuid"] in seen:
-                    continue
-                if since_iso and m["ts"] and m["ts"] < since_iso:
-                    continue
+        if inventory is not None:
+            inventory[p] = dict(fingerprint=fingerprint, keys=list(dict.fromkeys(map(message_key, rows))))
+        for m in rows:
+            if m["uuid"] not in seen:
                 seen.add(m["uuid"])
-                m["file"], m["line"] = p, no
                 yield m
     iter_messages.stats = stats
+
+
+def iter_app_messages(export_dir, paths, inventory):
+    """내보내기 파일마다 읽은 메시지와 inventory. 사본끼리 겹치는 메시지는 파일마다 나온다."""
+    from .claude_app import iter_export_messages
+    for path in paths:
+        fingerprint = file_fingerprint(os.stat(path))
+        rows = list(iter_export_messages(export_dir, paths=[path]))
+        inventory[path] = dict(fingerprint=fingerprint, keys=[message_key(m) for m in rows])
+        yield from rows
 
 
 def split_pieces(text, size=PIECE_CHARS):
