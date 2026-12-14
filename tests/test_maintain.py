@@ -159,6 +159,8 @@ class T(unittest.TestCase):
         out = M.render_report("2026-10-01", False, P, st, cfg)
         self.assertLessEqual(len(out.encode("utf-8")), cfg["report_max_bytes"])
         self.assertIn("apply-archive.sh", out)
+        self.assertNotIn("~/Developer/projects/brain", out)
+        self.assertIn(M.os.path.join(M.ROOT, "data/maintain/2026-10-01"), out)
 
 
     def test_scope_and_session_activity(self):

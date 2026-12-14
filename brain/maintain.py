@@ -11,11 +11,12 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import sys
 import time
 from contextlib import contextmanager
 
-from . import DATA, expand, load_config, short
+from . import DATA, ROOT, expand, load_config, short
 from .dupes import find_groups, load_memory_docs
 from .llm import LLM_DISABLED, extract_json
 from .text import jaccard
@@ -319,7 +320,6 @@ def _memory_index_lines(path):
 
 
 def write_archive_scripts(moves, out_dir, date):
-    import shlex
     from .indexer import atomic_write
     q = shlex.quote
     A = ["#!/bin/sh", "# 복사본 보관(%d개): 각 memory 폴더의 _보관/%s/ 로 mv. 되돌리기 = undo-archive.sh" % (len(moves), date),
@@ -733,7 +733,8 @@ def render_report(date, dry, P, stats, cfg=None, mechanical_only=False):
     if stats.get("memory_skipped"):
         L.append("건너뛴 메모 파일 %d개(사라졌거나 읽을 수 없음)." % stats["memory_skipped"])
     if A["moves"]:
-        L.append("실행만 하면 되는 것: 복사본 %d개 보관(되돌리기 `undo-archive.sh`) — `bash ~/Developer/projects/brain/%s/apply-archive.sh`" % (len(A["moves"]), od))
+        L.append("실행만 하면 되는 것: 복사본 %d개 보관(되돌리기 `undo-archive.sh`) — `bash %s`" % (
+            len(A["moves"]), shlex.quote(os.path.join(ROOT, od, "apply-archive.sh"))))
     nx = stats.get("deferred") or ""
     L.append("실행: %.0f초 · 호출 %d/%d · $%.2f%s · 상세 `%s/details.md`" % (
         stats["sec"], stats["calls"], stats["max_calls"], stats["cost"], (" · 이월 " + nx) if nx else "", od))
