@@ -786,6 +786,59 @@ def plan_done(con, c, cand, data):
     return "끝남 검토", t["display_id"]
 
 
+# 사람이 고른 값이 아닌 자동 갱신 — 되돌리기를 막지 않는다
+_AUTO_EDITS = ("포착 경로 추가", "중복 의심 연결", "검색 문장 채움", "갱신(gh:", "재추출 되돌림(")
+
+
+def _undo(con, did, by, caused, blocked=False):
+    """거두는 후보(by)가 이미 있던 행 did 에 가한 전이를 변경 이력의 앞 값으로 되돌린다. caused(앞 값, 뒤 값)가 그 전이를 고른다.
+    사람이 한 전이·그 뒤 고친 행·이력이 없는 행은 그대로 두고 허브 확인으로 올린다. → 되돌렸나."""
+    from . import local
+    p = row_props(local.get(con, did))
+    log = [(e["id"], e["kind"][len("로컬 행 "):], json.loads(e["detail"])) for e in con.execute(
+        "SELECT id, kind, detail FROM changelog WHERE page_id=? AND kind LIKE '로컬 행 %' ORDER BY id", (did,))]
+    at = max((i for i, (_, _, d) in enumerate(log) if caused(d.get("전") or {}, d.get("후") or {})), default=None)
+    if at is not None and not blocked and not log[at][1].endswith("(supersede)"):
+        eid, _, d = log[at]
+        undone = {m.group(1) for _, why, _ in log for m in [re.match(r"재추출 되돌림\(이력 (\d+)\)", why)] if m}
+        touched = any(str(i) not in undone and not why.startswith(_AUTO_EDITS) for i, why, _ in log[at + 1:])
+        if not touched and all(p.get(k) == v for k, v in d["후"].items()):
+            return local.update(con, did, {k: d["전"].get(k) for k in d["후"]}, "재추출 되돌림(이력 %d)" % eid)
+    rp = {}
+    review(rp, "재추출로 거둔 %s 이(가) 바꾼 상태 — 손댄 뒤라 되돌리지 않음" % by, owner="허브",
+           nxt="지금 상태·관계가 맞는지 보고 고치거나 그대로 둔다")
+    _append_review(con, did, rp)
+    return False
+
+
+def undo_replacements(con, r):
+    """거두는 결정 r 이 대체·철회한 옛 결정을 되돌린다. 호출부 트랜잭션 안에서. → (되돌린 ID, 확인 대상으로 남긴 ID)."""
+    from . import local
+    mine = r["page_id"]
+    p = row_props(r)
+    back, held = [], []
+    for did in p.get("대체한 결정") or []:
+        old = local.get(con, did)
+        op = row_props(old) if old else {}
+        if mine not in (op.get("대체된 결정") or []) or op.get(RETRACT_MARK):
+            continue  # 전이가 적용된 적 없거나 그 행도 이미 거뒀다
+        # r 자신이 다른 결정으로 대체됐으면 그 결정이 아직 살아 있다 — 옛 결정을 되살리지 않는다
+        ok = _undo(con, did, mine, lambda a, b: mine in (b.get("대체된 결정") or []) and mine not in (a.get("대체된 결정") or []),
+                   blocked=bool(p.get("대체된 결정")))
+        (back if ok else held).append(did)
+    return back, held
+
+
+def undo_done(con, cand):
+    """거두는 '할 일 끝남' 후보가 끝낸 할 일을 되돌린다. 호출부 트랜잭션 안에서. → 되돌렸나(이미 끝남이 아니면 None)."""
+    from . import local
+    t = local.get(con, cand["note"])
+    if not t or t["status"] != "끝남":
+        return None
+    ev = evidence(cand)
+    return _undo(con, t["page_id"], "끝남 신호", lambda a, b: b.get("상태") == "끝남" and (b.get("끝남 근거") or "").startswith(ev))
+
+
 def rec_near(con, c, cand, data):
     """정산 후보와 가까운 rec 행(같은 세션 + 같은 원문 메시지, 또는 rec_near_min 분 안이면서 유사도 rec_near_sim 이상). → rec 후보 dict 또는 None.
     자동 흡수는 폐지 — 찾은 rec 행은 새 행에 '중복 의심' 표시와 서로 연결하는 데만 쓴다(같은 메시지의 다른 결정이

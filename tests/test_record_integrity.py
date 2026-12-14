@@ -1,6 +1,7 @@
 """기록 원본을 잘못 바꾸거나 잘못 확정하는 입력. 임시 DB·임시 설정만 쓴다."""
 import hashlib
 import io
+import itertools
 import json
 import os
 import shutil
@@ -12,7 +13,8 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli, importer, local, notion, rows
+from brain.record import __main__ as cli, extract, history, importer, local, notion, rows
+from brain.record.db import tx
 from tests.test_record import Base, line, mkdec, write_tr
 
 
@@ -283,3 +285,104 @@ class RecRequestKey(CliBase):
         self.assertIn(key, self.rec("배포:점검", "승인"))
         self.rec("배포", "점검:승인")
         self.assertEqual(self.titles(), ["배포", "배포:점검"])
+
+
+class RetractRestores(CliBase):
+    """구간 1 = 옛 결정·할 일을 바꾸는 결정 B(오너 b)와 끝남 신호(오너 d), 구간 2 = 그 뒤의 결정 C(오너 e)."""
+
+    def setUp(self):
+        super().setUp()
+        self.keys = itertools.count()
+        mkdec(self.con, "DEC-1", {"제목": "옛 규칙", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})
+        local.create(self.con, "todo", {"제목": "배포", "상태": "진행", "근거": "x"}, display_id="TSK-5")
+        for seg, uuid, text in ((1, "b", "새 규칙으로 바꾼다"), (1, "d", "배포 끝났어"), (2, "e", "다시 바꾼다")):
+            self.con.execute("INSERT OR IGNORE INTO segments(id,session_id,units,status) VALUES(?,'S1','[]','성공')", (seg,))
+            self.con.execute("INSERT INTO messages(uuid,session_id,ts,role,text,seg_id) VALUES(?,'S1','2026-10-12T01:00:00Z','user',?,?)",
+                             (uuid, text, seg))
+
+    def cand(self, seg, uuid, kind, related, **data):
+        quote = self.con.execute("SELECT text FROM messages WHERE uuid=?", (uuid,)).fetchone()[0]
+        self.con.execute("""INSERT INTO candidates(seg_id,req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,axis,
+          data,paths,session_id,ts,status) VALUES(?,?,?,?,?,0,?,'오너','오너','승인','ACME',?,'["정산"]','S1','2026-10-12T01:00:00Z','대기')""",
+                         (seg, "k%d" % next(self.keys), kind, quote, uuid, len(quote),
+                          json.dumps(dict({"title": quote, "content": quote, "related": related}, **data))))
+        rows.plan_rows(self.con, self.c, set())
+
+    def props(self, did):
+        return local.props(local.get(self.con, did))
+
+    def retract(self, *segs):
+        return extract.retract_segments(self.con, list(segs), "계약 개정")
+
+    def test_replaced_decision_and_closed_todo_come_back(self):
+        before = self.props("DEC-1"), self.props("TSK-5")
+        for kind, data in (("번복", {}), ("철회", {}), ("번복", {"partial": True, "remaining_scope": "일부"})):
+            with self.subTest(kind=kind, data=data):
+                self.con.execute("DELETE FROM candidates")
+                self.cand(1, "b", kind, "DEC-1", **data)
+                self.cand(1, "d", "할 일 끝남", "TSK-5")
+                self.assertNotEqual(self.props("DEC-1")["상태"], "유효")
+                self.assertEqual(self.props("TSK-5")["상태"], "끝남")
+                new = self.props("DEC-1")["대체된 결정"][-1]
+                st = self.retract(1)
+                self.assertEqual((self.props("DEC-1"), self.props("TSK-5")), before)
+                self.assertEqual((st["되돌림"], st["확인 필요"]), (2, 0))
+                self.assertEqual(self.props(new)["상태"], "철회됨")
+                self.assertTrue(history.is_current(self.con, local.get(self.con, "DEC-1")))
+                self.assertNotIn(("DEC-1", new), history.relations(self.con)[1])
+
+    def test_automatic_edit_in_between_does_not_block(self):
+        self.cand(1, "b", "번복", "DEC-1")
+        with tx(self.con):
+            rows.link_dup(self.con, "DEC-1", "DEC-2")
+        self.retract(1)
+        self.assertEqual((self.props("DEC-1")["상태"], self.props("DEC-1")["중복 의심 행"]), ("유효", ["DEC-2"]))
+
+    def test_hand_edited_rows_are_left_for_review(self):
+        self.cand(1, "b", "번복", "DEC-1")
+        self.cand(1, "d", "할 일 끝남", "TSK-5")
+        self.assertEqual(self.cli("set-axis", "DEC-1", "backend")[0], 0)
+        local.update(self.con, "TSK-5", {"끝남 근거": "직접 확인"})
+        before = self.props("DEC-1")["상태"], self.props("TSK-5")["상태"]
+        st = self.retract(1)
+        self.assertEqual((self.props("DEC-1")["상태"], self.props("TSK-5")["상태"]), before)
+        self.assertEqual((st["되돌림"], st["확인 필요"]), (0, 2))
+        for did in ("DEC-1", "TSK-5"):
+            row = local.get(self.con, did)
+            self.assertEqual((row["review"], row["review_owner"]), ("확인 필요", "허브"))
+            self.assertIn("되돌리지 않음", self.props(did)["검토 사유"])
+        self.assertEqual(self.props("DEC-2")["대체한 결정"], ["DEC-1"])
+
+    def test_manual_supersede_is_left_for_review(self):
+        self.cand(1, "b", "결정", "")
+        self.assertEqual(self.cli("supersede", "DEC-1", "--by", "DEC-2", "--reason", "손으로")[0], 0)
+        self.assertEqual(self.retract(1)["확인 필요"], 1)
+        self.assertEqual(self.props("DEC-1")["상태"], "대체됨")
+
+    def test_chain(self):
+        for segs in ((1,), (1, 2), (2, 1), None):
+            with self.subTest(segs=segs):
+                for table in ("records", "candidates", "changelog"):
+                    self.con.execute("DELETE FROM " + table)
+                mkdec(self.con, "DEC-1", {"제목": "옛 규칙", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})
+                self.cand(1, "b", "번복", "DEC-1")
+                self.cand(2, "e", "번복", "DEC-2")
+                if segs:
+                    self.retract(*segs)
+                else:  # 나눠 거둬도 같다
+                    self.retract(2)
+                    self.assertEqual(self.props("DEC-2")["상태"], "유효")
+                    self.retract(1)
+                # B 만 거두면 C 가 아직 유효하므로 옛 규칙을 되살리지 않는다
+                self.assertEqual(self.props("DEC-1")["상태"], "대체됨" if segs == (1,) else "유효")
+                self.assertEqual(local.get(self.con, "DEC-1")["review"], "확인 필요" if segs == (1,) else None)
+
+    def test_two_replacements_of_the_same_row_unwind_across_calls(self):
+        self.cand(1, "b", "번복", "DEC-1", partial=True, remaining_scope="일부")
+        self.cand(2, "e", "번복", "DEC-1")
+        self.assertEqual(self.props("DEC-1")["대체된 결정"], ["DEC-2", "DEC-3"])
+        self.retract(2)
+        self.assertEqual((self.props("DEC-1")["상태"], self.props("DEC-1")["대체된 결정"]), ("일부 대체", ["DEC-2"]))
+        self.retract(1)
+        self.assertEqual(self.props("DEC-1")["상태"], "유효")
+        self.assertNotIn("대체된 결정", self.props("DEC-1"))

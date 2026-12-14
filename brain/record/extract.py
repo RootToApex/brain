@@ -324,42 +324,50 @@ def related_todos(con, text, k=8):
 
 def retract_segments(con, seg_ids, reason, clear_unresolved=True, meta_del=()):
     """재추출 준비: 구간들이 낸 행을 지우지 않고 거둔다(결정 철회됨 · 할 일 미실행 종결 · 지식 반려, 사유 = reason),
+    그 후보들이 이미 있던 행에 가한 전이(대체·철회·할 일 끝남)는 나중 것부터 되돌린다 — 그 뒤 사람이 손댄 행은 두고 '확인 필요'로.
     후보는 '재추출 철회', 구간은 '대기'(시도 0), 그 세션들의 미해결 맥락은 비운다(clear_unresolved=False 면 둔다 — 앞 구간을 막
     처리한 맥락을 이어 쓸 때). meta_del 의 meta 키도 같은 트랜잭션에서 지운다. 한 트랜잭션. → 건수 dict."""
     from . import local
-    from .rows import RETRACT_MARK
-    st = {"결정": 0, "할 일": 0, "지식": 0, "후보": 0, "구간": 0}
+    from .rows import RETRACT_MARK, undo_done, undo_replacements
+    st = {"결정": 0, "할 일": 0, "지식": 0, "후보": 0, "구간": 0, "되돌림": 0, "확인 필요": 0}
     clear = {k: None for k in ("검토", "검토 사유", "검토 담당", "검토 다음 행동", "date:검토 올린 날:start",
                                "date:검토 올린 날:is_datetime")}
     with tx(con):
-        sids = set()
-        for sid_ in seg_ids:
-            seg = con.execute("SELECT * FROM segments WHERE id=?", (sid_,)).fetchone()
-            if not seg:
-                continue
-            sids.add(seg["session_id"])
-            for cd in con.execute("SELECT * FROM candidates WHERE seg_id=? AND status NOT IN ('재추출 철회')", (sid_,)).fetchall():
-                r = con.execute("SELECT * FROM records WHERE record_key=?", (cd["req_key"],)).fetchone()
-                if r:
-                    up = dict(clear)
-                    up[RETRACT_MARK] = today()
-                    if r["db"] == "decision":
-                        up.update({"상태": "철회됨", "철회 근거": reason})
-                        st["결정"] += 1
-                    elif r["db"] == "todo":
-                        up.update({"상태": "미실행 종결", "종결 사유": reason})
-                        st["할 일"] += 1
-                    else:
-                        up.update({"검증": "반려", "주간 검토 판정": "반려: " + reason})
-                        st["지식"] += 1
-                    local.update(con, r["page_id"], up, "재추출 철회")
-                con.execute("UPDATE candidates SET status='재추출 철회', note=? WHERE id=?", (reason, cd["id"]))
-                st["후보"] += 1
+        segs = [s for s in (con.execute("SELECT * FROM segments WHERE id=?", (i,)).fetchone() for i in dict.fromkeys(seg_ids)) if s]
+        cands = [dict(cd) for seg in segs for cd in con.execute(
+            "SELECT * FROM candidates WHERE seg_id=? AND status NOT IN ('재추출 철회')", (seg["id"],))]
+        for cd in sorted(cands, key=lambda x: x["id"], reverse=True):  # 나중 전이부터 되돌린다
+            r = con.execute("SELECT * FROM records WHERE record_key=?", (cd["req_key"],)).fetchone()
+            if r:
+                up = dict(clear)
+                up[RETRACT_MARK] = today()
+                if r["db"] == "decision":
+                    back, held = undo_replacements(con, r)
+                    if back:
+                        up["대체한 결정"] = [x for x in local.props(r)["대체한 결정"] if x not in back] or None
+                    st["되돌림"] += len(back)
+                    st["확인 필요"] += len(held)
+                    up.update({"상태": "철회됨", "철회 근거": reason})
+                    st["결정"] += 1
+                elif r["db"] == "todo":
+                    up.update({"상태": "미실행 종결", "종결 사유": reason})
+                    st["할 일"] += 1
+                else:
+                    up.update({"검증": "반려", "주간 검토 판정": "반려: " + reason})
+                    st["지식"] += 1
+                local.update(con, r["page_id"], up, "재추출 철회")
+            elif cd["kind"] == "할 일 끝남" and cd["status"] == "행됨":
+                undone = undo_done(con, cd)
+                if undone is not None:
+                    st["되돌림" if undone else "확인 필요"] += 1
+            con.execute("UPDATE candidates SET status='재추출 철회', note=? WHERE id=?", (reason, cd["id"]))
+            st["후보"] += 1
+        for seg in segs:
             con.execute("UPDATE segments SET status='대기', attempts=0, reason=?, updated_at=? WHERE id=?",
-                        ("재추출 대기: " + reason, now_iso(), sid_))
-            meta_set(con, "seg_gen:%d" % sid_, str(int(meta_get(con, "seg_gen:%d" % sid_) or 0) + 1))
+                        ("재추출 대기: " + reason, now_iso(), seg["id"]))
+            meta_set(con, "seg_gen:%d" % seg["id"], str(int(meta_get(con, "seg_gen:%d" % seg["id"]) or 0) + 1))
             st["구간"] += 1
-        for s_ in (sids if clear_unresolved else ()):
+        for s_ in ({seg["session_id"] for seg in segs} if clear_unresolved else ()):
             con.execute("DELETE FROM unresolved WHERE session_id=?", (s_,))
         for k in meta_del:
             con.execute("DELETE FROM meta WHERE k=?", (k,))
