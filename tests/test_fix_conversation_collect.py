@@ -199,6 +199,7 @@ class ExcludedProject(Base):
         res = rows.verify_owner_quote(self.con, self.c, "그렇게 하자", session="S2")
         self.assertFalse(res["ok"])
         self.assertIn("수집 제외", res["why"])
+        self.assertNotIn("수집 제외", rows.verify_owner_quote(self.con, self.c, "그렇게 하자", session="S3")["why"])
         self.assertIsNone(rows.rec_proposal(self.con, self.c, "S2", "u2"))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM meta WHERE k LIKE 'prompt:%'").fetchone()[0], 2)
 

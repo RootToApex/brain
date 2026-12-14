@@ -965,10 +965,11 @@ def hook_prompt(con, sid):
     return owner_body(t) if is_owner_text(t) else None  # 옛 훅이 넣은 서브에이전트 보고·작업 알림은 오너 말이 아니다
 
 
-def owner_messages(con, c, session=None, uuid=None, n=None):
+def owner_messages(con, c, session=None, uuid=None, n=None, skipped=None):
     """오너 메시지 후보 → [(uuid, text, ts, session_id)] 최근 먼저. uuid 를 주면 그 메시지 하나만.
     출처: messages 표 + 세션 jsonl(작업자가 아직 안 모은 방금 메시지 — 훅이 남긴 transcript 경로도 쓴다).
-    프롬프트 훅이 남긴 본문(UUID 없음)은 넣지 않는다 — 유효 확정은 UUID 있는 실제 오너 메시지와 대조될 때만."""
+    프롬프트 훅이 남긴 본문(UUID 없음)은 넣지 않는다 — 유효 확정은 UUID 있는 실제 오너 메시지와 대조될 때만.
+    skipped 목록을 주면 수집 제외 프로젝트라 열지 않은 원문 경로를 거기에 더한다."""
     from .collect import owner_body
     n = n or c.get("rec_quote_recent", 30)
     sessions = [session] if session else recent_sessions(con)
@@ -981,6 +982,8 @@ def owner_messages(con, c, session=None, uuid=None, n=None):
         got = []
         for p in _session_paths(con, c, sid):
             got += _jsonl_owner(p)
+        if skipped is not None:
+            skipped += _session_paths(con, c, sid, excluded=True)
         got += [(r["uuid"], r["text"], r["ts"], r["session_id"]) for r in con.execute(
             "SELECT uuid, text, ts, session_id FROM messages WHERE session_id=? AND role='user' ORDER BY ts DESC LIMIT ?", (sid, n))]
         # 인용 대조는 정제 본문에서만 — 정제 전 표 본문도 같은 함수로 뗀다. UUID 없는 줄은 근거가 못 된다
@@ -1009,9 +1012,13 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None):
     q = _ws(quote)
     if not q:
         return {"ok": False, "why": "인용 없음"}
-    msgs = owner_messages(con, c, session, uuid)
+    skipped = []
+    msgs = owner_messages(con, c, session, uuid, skipped=skipped)
     if not msgs:
-        return {"ok": False, "why": "오너 메시지를 못 찾음(%s). 수집 제외 프로젝트의 원문은 조회하지 않는다" % ("메시지 " + uuid if uuid else "세션 " + (session or "최근 세션 없음"))}
+        why = "오너 메시지를 못 찾음(%s)" % ("메시지 " + uuid if uuid else "세션 " + (session or "최근 세션 없음"))
+        if skipped:
+            why += ". 수집 제외 프로젝트의 원문은 조회하지 않는다"
+        return {"ok": False, "why": why}
     for mu, text, ts, sid in msgs:
         t = _ws(text)
         hit = (q == t or q.rstrip(".!?~ ") == t.rstrip(".!?~ ")) if len(q) < 4 else (q in t)
