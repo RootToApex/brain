@@ -970,8 +970,10 @@ class InjectEvalTests(SemanticFixture, unittest.TestCase):
         selected = dict(candidate='BC', threshold=0.4, ce_threshold=-2, ce_topn=20)
         self.assertEqual(validate_setting(selected), selected)
         m = dict(selected, passed=True, recall_at_5=1, precision_at_5=1, latency_p95=0.1)
-        self.assertIsNone(choose(dict(metrics=[m]), dict(metrics=[dict(m, ce_threshold=-1)])))
-        self.assertEqual(choose(dict(metrics=[m]), dict(metrics=[m])), selected)
+        tune = dict(metrics=[m], role='tune', question_set_sha256='tune')
+        diag = dict(role='diagnostic', question_set_sha256='diag')
+        self.assertIsNone(choose(tune, dict(diag, metrics=[dict(m, ce_threshold=-1)])))
+        self.assertEqual(choose(tune, dict(diag, metrics=[m])), selected)
         def off(body): raise OSError('off')
         report = evaluate(self.questions(2), [selected], rows, docs, self.cfg, self.store(), fake, post=off)
         self.assertEqual(report['metrics'][0]['fallback_count'], 2)
@@ -1028,14 +1030,31 @@ class InjectEvalTests(SemanticFixture, unittest.TestCase):
         with self.assertRaises(FileExistsError):
             claim_sealed(str(sealed), str(config), str(ledger))
 
+    def test_evaluate_marks_role_and_question_set_so_tune_report_is_not_a_diagnostic(self):
+        from brain.inject_eval import evaluate, choose
+        self.add(); self.sync(); docs, _, rows = self.pool()
+        settings = [dict(candidate='V', threshold=0.7)]
+        embed = lambda texts: [[1, 0]]
+        tune = evaluate(self.questions(2), settings, rows, docs, self.cfg, self.store(), embed)
+        again = evaluate(self.questions(2), settings, rows, docs, self.cfg, self.store(), embed, diagnostic=True)
+        self.assertEqual((tune['role'], again['role']), ('tune', 'diagnostic'))
+        self.assertEqual(tune['question_set_sha256'], again['question_set_sha256'])
+        self.assertIsNone(choose(tune, again))
+
     def test_selection_requires_diagnostics_and_registered_grid(self):
         from brain.inject_eval import choose, grid_settings, GRID
         with self.assertRaises(ValueError): grid_settings(dict(GRID, max_results=6))
         metric = dict(candidate='B', threshold=0.55, passed=True, recall_at_5=1, precision_at_5=1, latency_p95=0.1)
-        report = dict(metrics=[metric])
+        report = dict(metrics=[metric], role='tune', question_set_sha256='tune')
+        diag = dict(metrics=[metric], role='diagnostic', question_set_sha256='diag')
         self.assertIsNone(choose(report))
-        self.assertEqual(choose(report, report), dict(candidate='B', threshold=0.55))
-        self.assertIsNone(choose(report, dict(metrics=[dict(metric, passed=False)])))
+        self.assertEqual(choose(report, diag), dict(candidate='B', threshold=0.55))
+        self.assertIsNone(choose(report, dict(diag, metrics=[dict(metric, passed=False)])))
+        # 같은 보고서를 진단으로 지정하거나, 진단 역할·문항 집합이 아니면 선택하지 않는다.
+        self.assertIsNone(choose(report, report))
+        self.assertIsNone(choose(report, dict(diag, question_set_sha256='tune')))
+        self.assertIsNone(choose(report, dict(diag, role='tune')))
+        self.assertIsNone(choose(report, dict(metrics=[metric])))
 
     def test_cli_operating_store_freeze_and_sealed_once_use_no_real_model(self):
         from brain import inject_eval

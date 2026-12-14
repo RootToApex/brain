@@ -329,6 +329,8 @@ def evaluate(questions, settings, rows, docs, cfg, store=None, embed_fn=None,
                 input_version='inject-projections-v2' if wide else 'inject-current-body-v1-full',
                 store_input_version='proj-v2' if wide else 'full-v1',
                 question_ids=[q['id'] for q in questions],
+                role='diagnostic' if diagnostic else 'tune',
+                question_set_sha256=hashlib.sha256(json.dumps(questions, sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
                 model=cfg.get('embed', {}).get('model', 'bge-m3'), generation=store.get('generation') if store else None,
                 latency_scope='DB 풀 읽기와 store 적재 제외; W 입력별 CE 점수 공유, 판정만 재생; 실제 훅 200회 별도 필요')
 
@@ -367,11 +369,15 @@ def probe_gold(q, rows, cfg, setting, result, *, post=None, clock=time.monotonic
 
 
 def choose(report, diagnostic_report=None):
-    """진단 회귀까지 합격한 경우만 선택한다. 봉인은 이 설정을 고정해 단회 사용한다."""
+    """진단 회귀까지 합격한 경우만 선택한다. 진단은 진단 역할로 평가했고 조정 문항과 다른 문항 집합이어야 한다.
+    봉인은 이 설정을 고정해 단회 사용한다."""
     valid = []
+    diagnostic_report = diagnostic_report or {}
+    independent = (diagnostic_report.get('role') == 'diagnostic' and report.get('question_set_sha256')
+                   and diagnostic_report.get('question_set_sha256') not in (None, report['question_set_sha256']))
     for metric in report['metrics']:
         setting = validate_setting(metric)
-        diag = next((d for d in (diagnostic_report or {}).get('metrics', [])
+        diag = next((d for d in (diagnostic_report.get('metrics', []) if independent else [])
                      if all(d.get(k) == v for k, v in setting.items())), None)
         if metric['passed'] and diag and diag['passed']:
             valid.append(metric)
