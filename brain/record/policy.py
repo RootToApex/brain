@@ -18,6 +18,7 @@ import time
 from . import log, now_iso, parse_ts, today
 from .check import allowed, check_payload
 from .db import changelog, meta_get, meta_set, tx
+from .mask import MaskRangeUnknown, mask_contacts
 from .notion import T_UPDATE, NotionError, create_pages, relay, update_page
 
 KEY = "policy:ACME"
@@ -108,22 +109,6 @@ def pending(con, c):
     return out
 
 
-PHONE = re.compile(r"(?<!\d)(?:\+82[- ]?)?0?1[016789][- .]?\d{3,4}[- .]?\d{4}(?!\d)")
-EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-ADDR = re.compile(r"^(\s*[-*]?\s*(?:주소|거주지|address)\s*[:：].*)$", re.I | re.M)
-ADDR2 = re.compile(r"[가-힣]+(?:특별시|광역시|시|도)\s+[가-힣]+(?:구|군|시)\s+[가-힣0-9]+(?:로|길|동)\s*\d[\d-]*")
-
-
-def mask_contacts(text):
-    """보고서 사본용: 전화·이메일·주소 가림. → (가린 글, 가린 개수)."""
-    n = 0
-    for rx, rep in ((EMAIL, "[이메일 가림]"), (PHONE, "[전화 가림]"), (ADDR2, "[주소 가림]")):
-        text, k = rx.subn(rep, text)
-        n += k
-    text, k = ADDR.subn(lambda m: m.group(1).split(":")[0].split("：")[0] + ": [주소 가림]", text)
-    return text, n + k
-
-
 def split_md(text, size):
     """빈 줄 경계에서만 자른다(코드 블록·표 중간 금지). 한 덩어리가 size 를 넘으면 그대로 한 조각."""
     out, cur, n, fence = [], [], 0, False
@@ -148,7 +133,10 @@ def build(c, text, sha, spec=None):
     loc = "%s (sha1 %s)" % (p["path"].replace(os.path.expanduser("~"), "~"), sha[:12])
     masked = 0
     if p.get("mask_contacts"):
-        text, masked = mask_contacts(text)
+        try:
+            text, masked = mask_contacts(text)
+        except MaskRangeUnknown as e:  # 일부만 가린 글을 내보내지 않는다
+            return False, {}, [], {}, [str(e)]
     head = ("> **AI 관리 — 원본은 `%s`.** 이 페이지는 읽기 전용 사본이다. 여기서 고치면 작업자가 덮지 않고 '확인 필요'로 올린다. "
             "원본 해시 %s · 게시 %s%s\n\n---\n\n") % (p["path"].replace(os.path.expanduser("~"), "~"), sha[:12], now_iso()[:16],
                                                   " · 연락처 %d곳 가림" % masked if p.get("mask_contacts") else "")

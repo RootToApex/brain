@@ -182,3 +182,59 @@ class TCopyOwnerEdit(CopyBase):
         self.fail_at = None
         self.assertEqual(self.run_copy()["review"], "올림")
         self.assertEqual(self.writes, ["review", "review"])
+
+
+class TMaskAddress(CopyBase):
+    LEFT = ("테헤란로", "123", "101동", "202호", "래미안", "역삼동", "강남", "3층")
+
+    def masked(self, text):
+        out = policy.mask_contacts(text)[0]
+        for part in self.LEFT:
+            self.assertNotIn(part, out)
+        self.assertIn("[주소 가림]", out)
+        return out
+
+    def test_table_cells_are_masked_whole(self):
+        road = "서울특별시 강남구 테헤란로 123, 래미안 101동 202호 (역삼동)"
+        out = self.masked("| 항목 | 내용 |\n|---|---|\n| 이름 | 홍길동 |\n| **주소** | %s |\n| 학력 | 어느대학교 |\n" % road)
+        for kept in ("이름", "홍길동", "학력", "어느대학교", "주소"):
+            self.assertIn(kept, out)
+        out = self.masked("| 이름 | 주소 | 학력 |\n|:--|:-:|--:|\n| 홍길동 | 강남 래미안 | 어느대학교 |\n")  # 열 머리
+        self.assertIn("| 홍길동 | [주소 가림] | 어느대학교 |", out)
+        out = self.masked("| 주소 | %s |\n|---|---|\n| 학력 | 어느대학교 |\n" % road)  # 첫 쌍이 머리행 자리에 있는 표
+        self.assertIn("| 학력 | 어느대학교 |", out)
+        self.masked("| 구분 | 값 |\n|---|---|\n| 주소 | 서울 강남 |\n| | 래미안 101동 202호 |\n")  # 다음 행으로 이어짐
+        self.masked("| 구분 | 값 | 상세 |\n|---|---|---|\n| Address | 서울 강남 | 래미안 3층 |\n")
+        self.masked("이름 | 홍길동\n주소 | 강남 래미안 3층")  # 구분선 없는 표
+
+    def test_multi_line_fields_are_masked_whole(self):
+        for text in ("주소: 서울 강남구\n테헤란로 123\n래미안 101동 202호\n전화: 없음",
+                     "- **주소:** 서울 강남\n  래미안 3층\n- 전화: 없음",
+                     "- 거주지 주소(자택):\n  - 서울 강남\n  - 래미안 3층\n- 전화: 없음",
+                     "이름: 홍길동 / 주소: 강남 래미안 3층\n전화: 없음"):
+            with self.subTest(text):
+                self.assertIn("전화: 없음", self.masked(text))
+
+    def test_detail_after_an_unlabeled_address_is_masked(self):
+        out = self.masked("사는 곳은 서울특별시 강남구 테헤란로 123, 래미안 1차 101동 202호 (역삼동) 입니다. 그 밖에 101동 202호")
+        self.assertIn("입니다. 그 밖에", out)
+
+    def test_other_uses_of_the_word_are_kept(self):
+        text = "- 배송 주소 검증\n- 주소 검색 API 응답 시간\n| 기능 | 설명 |\n|---|---|\n| 주소록 | 연락처 12건 |\n"
+        self.assertEqual(policy.mask_contacts(text), (text, 0))
+
+    def test_unknown_range_holds_the_copy_without_leaking(self):
+        path = os.path.join(self.tmp, "sample.md")
+        for text in ("## 주소\n\n강남 래미안\n", "주소:\n\n강남 래미안\n", "<tr><td>주소</td><td>강남 래미안</td></tr>",
+                     "| 항목 | 내용 |\n|---|---|\n| 주소 | |\n\n강남 래미안\n"):
+            with self.subTest(text):
+                self.con.execute("DELETE FROM meta")
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+                spec = policy.pcfg(self.c, {"key": "report:r", "path": path, "kind": "보고서", "axis": "notes", "title": "보고서",
+                                            "record_key": "report:r", "mask_contacts": True})
+                out = policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [], spec=spec)
+                self.assertIn("주소 가림 범위", out["error"])
+                self.assertNotIn("래미안", out["error"])
+                self.assertIn("rejected", policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [], spec=spec))
+        self.assertEqual(self.writes, [])
