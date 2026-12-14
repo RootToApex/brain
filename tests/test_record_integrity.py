@@ -12,7 +12,7 @@ from unittest import mock
 import brain
 from brain import record
 from brain.record import __main__ as cli, importer, local, notion, rows
-from tests.test_record import Base, mkdec
+from tests.test_record import Base, line, mkdec, write_tr
 
 
 class CliBase(Base):
@@ -158,3 +158,34 @@ class ImportKeepsOriginal(CliBase):
         local.create(self.con, "decision", {"제목": "로컬"}, body="로컬 본문", display_id="DEC-1")
         local.create(self.con, "decision", {"제목": "로컬에만 있는 결정"}, display_id="DEC-9")
         self.refused([notion_row(1, "1")], "--overwrite", "--no-bodies", expect="건수")
+
+
+class OwnerQuoteSession(CliBase):
+    QUOTE = "배포는 금요일에 한다"
+
+    def setUp(self):
+        super().setUp()
+        for name in ("A.jsonl", "B.jsonl"):  # A 의 파일에 B 의 메시지가 섞여 있어도 B 의 말이다
+            write_tr(self.tmp, name, [line("b1", "user", self.QUOTE, sid="B")])
+
+    def rec(self, session):
+        code, _, err = self.cli("rec", "결정", "--title", "배포 요일", "--content", "금요일", "--evidence", "오너 말", "--quote",
+                                self.QUOTE, "--decider", "오너", "--session", session, "--message-uuid", "b1", "--no-wake")
+        self.assertEqual(code, 0, err)
+        return local.get(self.con, "DEC-1")
+
+    def test_message_of_another_session_does_not_confirm(self):
+        for collected in (False, True):
+            with self.subTest(collected=collected):
+                if collected:
+                    self.collect_all()
+                self.con.execute("DELETE FROM records")
+                self.con.execute("DELETE FROM candidates")
+                row = self.rec("A")
+                self.assertEqual(row["status"], "미확정")
+                self.assertIn("세션 A", json.loads(row["props"])["검토 사유"])
+
+    def test_resumed_session_copy_of_the_message_confirms(self):
+        self.collect_all()  # 같은 UUID 는 먼저 본 세션 B 로만 저장된다
+        write_tr(self.tmp, "C.jsonl", [line("b1", "user", self.QUOTE, sid="C")])
+        self.assertEqual(self.rec("C")["status"], "유효")

@@ -966,7 +966,7 @@ def hook_prompt(con, sid):
 
 
 def owner_messages(con, c, session=None, uuid=None, n=None, skipped=None):
-    """오너 메시지 후보 → [(uuid, text, ts, session_id)] 최근 먼저. uuid 를 주면 그 메시지 하나만.
+    """오너 메시지 후보 → [(uuid, text, ts, session_id)] 최근 먼저. uuid 를 주면 그 메시지 하나만, session 을 함께 주면 그 세션의 메시지일 때만.
     출처: messages 표 + 세션 jsonl(작업자가 아직 안 모은 방금 메시지 — 훅이 남긴 transcript 경로도 쓴다).
     프롬프트 훅이 남긴 본문(UUID 없음)은 넣지 않는다 — 유효 확정은 UUID 있는 실제 오너 메시지와 대조될 때만.
     skipped 목록을 주면 수집 제외 프로젝트라 열지 않은 원문 경로를 거기에 더한다."""
@@ -975,7 +975,7 @@ def owner_messages(con, c, session=None, uuid=None, n=None, skipped=None):
     sessions = [session] if session else recent_sessions(con)
     if uuid:
         r = con.execute("SELECT uuid, text, ts, session_id, role FROM messages WHERE uuid=?", (uuid,)).fetchone()
-        if r:
+        if r and (not session or r["session_id"] == session):  # 재개 세션에 복사된 메시지는 아래 그 세션 jsonl 에서 찾는다
             return [(r["uuid"], owner_body(r["text"]), r["ts"], r["session_id"])] if r["role"] == "user" else []
     seen, out = set(), []
     for sid in sessions:
@@ -987,7 +987,7 @@ def owner_messages(con, c, session=None, uuid=None, n=None, skipped=None):
         got += [(r["uuid"], r["text"], r["ts"], r["session_id"]) for r in con.execute(
             "SELECT uuid, text, ts, session_id FROM messages WHERE session_id=? AND role='user' ORDER BY ts DESC LIMIT ?", (sid, n))]
         # 인용 대조는 정제 본문에서만 — 정제 전 표 본문도 같은 함수로 뗀다. UUID 없는 줄은 근거가 못 된다
-        got = [(mu, owner_body(t), ts, s_) for mu, t, ts, s_ in got if mu and (uuid or not session or s_ == sid)]
+        got = [(mu, owner_body(t), ts, s_) for mu, t, ts, s_ in got if mu and (not session or s_ == sid)]
         got.sort(key=lambda x: x[2] or "", reverse=True)
         k = 0
         for m in got:
@@ -1015,7 +1015,7 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None):
     skipped = []
     msgs = owner_messages(con, c, session, uuid, skipped=skipped)
     if not msgs:
-        why = "오너 메시지를 못 찾음(%s)" % ("메시지 " + uuid if uuid else "세션 " + (session or "최근 세션 없음"))
+        why = "오너 메시지를 못 찾음(%s)" % (" · ".join(k + v for k, v in (("메시지 ", uuid), ("세션 ", session)) if v) or "최근 세션 없음")
         if skipped:
             why += ". 수집 제외 프로젝트의 원문은 조회하지 않는다"
         return {"ok": False, "why": why}
