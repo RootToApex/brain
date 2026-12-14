@@ -105,20 +105,10 @@ def drain_night(cfg, out_dir=None, *, deadline, clock=time.monotonic, embed_fn=N
 
 
 def _local_messages(cfg, state, now, previous_pieces):
-    """바뀐 파일과 색인된 위치를 잃은 UUID의 남은 사본을 읽는다."""
+    """바뀐 파일과 색인된 위치를 잃은 UUID의 남은 사본을 읽는다. 기록 DB 수집은 작업자의 수집 단계만 한다."""
     from . import cfg as record_cfg
-    from .collect import collect
-    from .db import connect
     from ..claude_app import iter_export_messages
-    rc = record_cfg() | cfg.get('record', {})
-    con = connect(rc['db'])
-    try:
-        changed = []
-        collect(con, rc, None, changed=changed)
-        con.commit()
-    finally:
-        con.close()
-    files = conv.list_files(rc=rc)
+    files = conv.list_files(rc=record_cfg() | cfg.get('record', {}))
     app = cfg.get('claude_app_export')
     app_files = []
     if app:
