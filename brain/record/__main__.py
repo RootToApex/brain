@@ -819,18 +819,20 @@ def _reclassify(con, c, apply):
         print("(미리보기 — --apply 로 적용)")
         return 0
     _reclassify_apply(con, change, open_segs)
-    fixed = _fix_prompt_meta(con, c)
+    fixed, kept = _fix_prompt_meta(con, c)
     print("적용: 메시지 %d개 역할 변경 · 미처리 구간 %d개 units 갱신 · 훅 '마지막 오너 프롬프트' 고침 %d개" % (len(change), len(open_segs), fixed))
+    if kept:
+        print("훅 '마지막 오너 프롬프트' 중 수집 제외 프로젝트라 그대로 둠 %d개" % kept)
     return 0
 
 
 def _fix_prompt_meta(con, c):
     """옛 훅이 meta prompt:<세션> 에 넣은 오너 아닌 입력(서브에이전트 보고·작업 알림)을 그 세션 jsonl 의 실제 마지막 오너 메시지로
-    바꾼다(없으면 키를 지운다). 변경 이력에 남긴다. → 고친 수."""
+    바꾼다(없으면 키를 지운다). 변경 이력에 남긴다. 수집 제외 프로젝트라 원문을 안 연 세션은 그대로 둔다. → (고친 수, 그대로 둔 수)."""
     from .collect import is_owner_text
     from .db import changelog
     from .rows import _jsonl_owner, _session_paths
-    n = 0
+    n = kept = 0
     for r in con.execute("SELECT k, v FROM meta WHERE k LIKE 'prompt:%'").fetchall():
         try:
             v = json.loads(r["v"])
@@ -842,6 +844,9 @@ def _fix_prompt_meta(con, c):
         got = []
         for p in _session_paths(con, c, sid):
             got += _jsonl_owner(p)
+        if not got and _session_paths(con, c, sid, excluded=True):
+            kept += 1
+            continue
         got.sort(key=lambda x: x[2] or "")
         with tx(con):
             if got:
@@ -853,7 +858,7 @@ def _fix_prompt_meta(con, c):
             changelog(con, "훅 마지막 오너 프롬프트 고침", r["k"], {"전": (v.get("text") or "")[:120],
                                                             "후": (got[-1][1][:120] if got else "(지움)")})
         n += 1
-    return n
+    return n, kept
 
 
 def _reclassify_apply(con, change, open_segs):

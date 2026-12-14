@@ -918,8 +918,8 @@ def _jsonl_owner(path, max_bytes=3_000_000):
     return out
 
 
-def _session_paths(con, c, sid):
-    """세션 원문 파일 경로. 수집 제외 프로젝트의 파일은 훅이 예전에 남긴 경로여도 넣지 않는다."""
+def _session_paths(con, c, sid, excluded=False):
+    """열어도 되는 세션 원문 파일 경로. 수집 제외 프로젝트의 파일은 훅이 예전에 남긴 경로여도 뺀다(excluded=True 면 그 뺀 경로만)."""
     import glob
     from .collect import excluded_project
     from .db import meta_get
@@ -933,7 +933,7 @@ def _session_paths(con, c, sid):
         except ValueError:
             pass
     paths += [p for p in glob.glob(c["projects_glob"].replace("*.jsonl", "%s.jsonl" % sid)) if p not in paths]
-    return [p for p in paths if not excluded_project(c, p)]
+    return [p for p in paths if excluded_project(c, p) == excluded]
 
 
 def recent_sessions(con, hours=6):

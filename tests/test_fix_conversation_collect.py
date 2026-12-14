@@ -202,6 +202,16 @@ class ExcludedProject(Base):
         self.assertIsNone(rows.rec_proposal(self.con, self.c, "S2", "u2"))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM meta WHERE k LIKE 'prompt:%'").fetchone()[0], 2)
 
+    def test_reclassify_keeps_the_stored_prompt_of_an_excluded_project(self):
+        for sid, path in (("S2", self.hidden), ("S3", os.path.join(self.tmp, "projects", "-Users-x-proj", "S3.jsonl"))):
+            meta_set(self.con, "prompt:" + sid, json.dumps({"transcript": path, "text": "<task-notification>알림"}))
+        before = meta_get(self.con, "prompt:S2")
+        with redirect_stdout(io.StringIO()) as out:
+            cmd_reclassify(argparse.Namespace(apply=True), self.c)
+        self.assertEqual(meta_get(self.con, "prompt:S2"), before)
+        self.assertIsNone(meta_get(self.con, "prompt:S3"))  # 제외와 무관하게 원문이 없는 세션은 전처럼 지운다
+        self.assertIn("제외 프로젝트라 그대로 둠 1개", out.getvalue())
+
     def test_collector_and_conversation_index_use_the_same_list(self):
         self.assertEqual(collect.list_files(self.c), [self.kept])
         self.assertEqual(conv.list_files(rc=self.c), [self.kept])
