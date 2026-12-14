@@ -382,9 +382,9 @@ def _publish_request(con, c, key):
 
 
 def retry_blocked_create(con, c, queue_id, reason):
-    """차단 또는 제외된 건을 원인 해소 뒤 대기로 돌린다. 로컬 행의 지금 내용과 설정의 지금 대상을 다시 담는다."""
+    """차단·제외·검사 거부된 건을 원인 해소 뒤 대기로 돌린다. 로컬 행의 지금 내용과 설정의 지금 대상을 다시 담는다."""
     with tx(con):
-        row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status IN ('차단','노션 제외')
+        row = con.execute("""SELECT * FROM queue WHERE id=? AND op='create' AND status IN ('차단','노션 제외','검사 거부')
           AND notion_id IS NULL""", (queue_id,)).fetchone()
         if not row:
             return "노션 생성 차단 건이 아님"

@@ -69,6 +69,18 @@ class TPublishGuard(Base):
         self.assertEqual(send.publish_verified(self.con, self.c)["대기"], 1)
         self.assertEqual(len(self.send()), 1)
 
+    def test_request_refused_for_an_empty_field_can_be_retried(self):
+        self.enqueue_knowledge("KNW-1")
+        evidence = rows.row_props(local.get(self.con, "KNW-1"))["근거"]
+        local.update(self.con, "KNW-1", {"근거": ""})
+        self.assertEqual(self.send(), [])
+        row = self.queue()
+        self.assertEqual(row["status"], "검사 거부")
+        self.assertIn("필수 칸 없음", send.retry_blocked_create(self.con, self.c, row["id"], "아직 빈 칸"))
+        local.update(self.con, "KNW-1", {"근거": evidence})
+        self.assertIsNone(send.retry_blocked_create(self.con, self.c, row["id"], "근거를 채움"))
+        self.assertEqual(len(self.send()), 1)
+
     def test_rejection_between_batches_stops_the_next_batch(self):
         self.c["notion_batch"] = 1
         self.enqueue_knowledge("KNW-1")
