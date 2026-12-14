@@ -919,7 +919,9 @@ def _jsonl_owner(path, max_bytes=3_000_000):
 
 
 def _session_paths(con, c, sid):
+    """세션 원문 파일 경로. 수집 제외 프로젝트의 파일은 훅이 예전에 남긴 경로여도 넣지 않는다."""
     import glob
+    from .collect import excluded_project
     from .db import meta_get
     paths = []
     h = meta_get(con, "prompt:%s" % sid)
@@ -931,7 +933,7 @@ def _session_paths(con, c, sid):
         except ValueError:
             pass
     paths += [p for p in glob.glob(c["projects_glob"].replace("*.jsonl", "%s.jsonl" % sid)) if p not in paths]
-    return paths
+    return [p for p in paths if not excluded_project(c, p)]
 
 
 def recent_sessions(con, hours=6):
@@ -1009,7 +1011,7 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None):
         return {"ok": False, "why": "인용 없음"}
     msgs = owner_messages(con, c, session, uuid)
     if not msgs:
-        return {"ok": False, "why": "오너 메시지를 못 찾음(%s)" % ("메시지 " + uuid if uuid else "세션 " + (session or "최근 세션 없음"))}
+        return {"ok": False, "why": "오너 메시지를 못 찾음(%s). 수집 제외 프로젝트의 원문은 조회하지 않는다" % ("메시지 " + uuid if uuid else "세션 " + (session or "최근 세션 없음"))}
     for mu, text, ts, sid in msgs:
         t = _ws(text)
         hit = (q == t or q.rstrip(".!?~ ") == t.rstrip(".!?~ ")) if len(q) < 4 else (q in t)

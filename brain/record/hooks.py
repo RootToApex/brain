@@ -289,7 +289,7 @@ def on_prompt(con, c, inp, *, deadline=None, capture=True):
     raw = inp.get("prompt") or ""
     sid = inp.get("session_id") or ""
     tr = inp.get("transcript_path") or ""
-    from .collect import OWNER_ORIGINS, is_owner_text, owner_body
+    from .collect import OWNER_ORIGINS, excluded_project, is_owner_text, owner_body
     # 훅 입력의 출처 필드도 본다 — 메타(스킬 인자 등)·압축 요약·사이드체인은 본문이 일반 문장이어도 오너 말이 아니다.
     # (그래도 훅 본문은 UUID 가 없어 '유효' 근거가 못 된다 — rows.owner_messages 는 UUID 있는 jsonl·messages 메시지만 대조한다.)
     owner = (is_owner_text(raw) and (inp.get("origin") or {}).get("kind") in OWNER_ORIGINS
@@ -304,7 +304,7 @@ def on_prompt(con, c, inp, *, deadline=None, capture=True):
             lines.append("- %s [%s·%s·%s] %s — %s" % (did, st, ax, src, title, re.sub(r"\s+", " ", excerpt or "")[:200]))
         return "\n".join(lines)
     finally:
-        if owner and capture:
+        if owner and capture and not excluded_project(c, tr):
             try:
                 _capture_prompt(con, c, sid, tr, body)
             except sqlite3.Error as e:
@@ -312,6 +312,9 @@ def on_prompt(con, c, inp, *, deadline=None, capture=True):
 
 
 def on_ask_answer(con, c, inp):
+    from .collect import excluded_project
+    if excluded_project(c, inp.get("transcript_path") or ""):
+        return
     ti = inp.get("tool_input") or {}
     tr = inp.get("tool_response")
     q = " | ".join("%s (선택지: %s)" % (x.get("question", ""), " / ".join(o.get("label", "") for o in x.get("options", [])))

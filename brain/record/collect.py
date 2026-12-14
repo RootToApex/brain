@@ -173,14 +173,14 @@ def _project_dir(path):
     return os.path.basename(os.path.dirname(path))
 
 
+def excluded_project(c, path):
+    """대화 파일이 수집 제외 프로젝트(exclude_project_regex)의 것인가. 수집·대화 색인·훅 저장·인용 원문 조회가 이 판정 하나를 쓴다."""
+    rx = c.get("exclude_project_regex")
+    return bool(rx and re.search(rx, _project_dir(path)))
+
+
 def list_files(c):
-    rx = re.compile(c["exclude_project_regex"]) if c.get("exclude_project_regex") else None
-    out = []
-    for p in glob.glob(c["projects_glob"]):
-        if rx and rx.search(_project_dir(p)):
-            continue
-        out.append(p)
-    return sorted(out)
+    return sorted(p for p in glob.glob(c["projects_glob"]) if not excluded_project(c, p))
 
 
 def _tail_hash(data):

@@ -6,8 +6,8 @@ import sqlite3
 from unittest import mock
 
 from brain import conv
-from brain.record import collect, worker
-from brain.record.db import connect
+from brain.record import collect, hooks, rows, worker
+from brain.record.db import connect, meta_set
 from tests.test_record import Base, SINCE, line, write_tr
 
 
@@ -154,3 +154,38 @@ class ReplacedFile(Base):
         con = connect(path)
         self.addCleanup(con.close)
         self.assertEqual(tuple(con.execute("SELECT offset, ident, tail_hash FROM files").fetchone()), (7, None, None))
+
+
+class ExcludedProject(Base):
+    ASK = {"tool_input": {"questions": [{"question": "어디로?", "options": [{"label": "가"}]}]},
+           "tool_response": {"answers": {"어디로?": "가"}}, "tool_use_id": "t"}
+
+    def setUp(self):
+        super().setUp()
+        self.kept = write_tr(self.tmp, "S1.jsonl", [line("p1", "assistant", "이렇게 할까요"), line("u1", "user", "그렇게 하자")])
+        self.hidden = write_tr(self.tmp, "S2.jsonl", [line("p2", "assistant", "이렇게 할까요", sid="S2"),
+                                                     line("u2", "user", "그렇게 하자", sid="S2")], proj="-private-tmp-x")
+
+    def test_hooks_store_nothing_from_an_excluded_project(self):
+        with mock.patch.object(hooks, "relevant", return_value=[]) as relevant:
+            for sid, path in (("S1", self.kept), ("S2", self.hidden)):
+                hooks.on_prompt(self.con, self.c, {"prompt": "해", "session_id": sid, "transcript_path": path})
+                hooks.on_ask_answer(self.con, self.c, dict(self.ASK, session_id=sid, transcript_path=path))
+        self.assertEqual(relevant.call_count, 2)  # 관련 결정 주입은 저장이 아니라 그대로 한다
+        self.assertEqual([r["k"] for r in self.con.execute("SELECT k FROM meta WHERE k LIKE 'prompt:%'")], ["prompt:S1"])
+        self.assertEqual([(r["path"], r["session_id"]) for r in self.con.execute("SELECT path, session_id FROM captures ORDER BY id")],
+                         [("승인 신호", "S1"), ("선택지 답", "S1")])
+
+    def test_quote_lookup_does_not_open_an_excluded_project(self):
+        for sid, path in (("S1", self.kept), ("S2", self.hidden)):  # 예전 훅이 남긴 경로도 열지 않는다
+            meta_set(self.con, "prompt:" + sid, json.dumps({"ts": "2026-10-12T01:00:00Z", "transcript": path, "text": "그렇게 하자"}))
+        self.assertTrue(rows.verify_owner_quote(self.con, self.c, "그렇게 하자", session="S1")["ok"])
+        res = rows.verify_owner_quote(self.con, self.c, "그렇게 하자", session="S2")
+        self.assertFalse(res["ok"])
+        self.assertIn("수집 제외", res["why"])
+        self.assertIsNone(rows.rec_proposal(self.con, self.c, "S2", "u2"))
+        self.assertEqual(self.con.execute("SELECT COUNT(*) FROM meta WHERE k LIKE 'prompt:%'").fetchone()[0], 2)
+
+    def test_collector_and_conversation_index_use_the_same_list(self):
+        self.assertEqual(collect.list_files(self.c), [self.kept])
+        self.assertEqual(conv.list_files(rc=self.c), [self.kept])

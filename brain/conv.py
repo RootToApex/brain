@@ -45,19 +45,16 @@ def _rec_cfg():
 
 def list_files(since_ts=None, rc=None):
     """수집기와 같은 대상: ~/.claude/projects/*/*.jsonl 중 임시 폴더 제외. since_ts(초)보다 오래 안 바뀐 파일은 뺀다."""
-    rc = rc or _rec_cfg()
-    rx = re.compile(rc["exclude_project_regex"]) if rc.get("exclude_project_regex") else None
+    from .record import collect
     out = []
-    for p in glob.glob(rc["projects_glob"]):
-        if rx and rx.search(os.path.basename(os.path.dirname(p))):
-            continue
+    for p in collect.list_files(rc or _rec_cfg()):
         try:
             if since_ts and os.path.getmtime(p) < since_ts:
                 continue
         except OSError:
             continue
         out.append(p)
-    return sorted(out)
+    return out
 
 
 def iter_messages(files, since_iso=None):
