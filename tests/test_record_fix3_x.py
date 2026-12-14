@@ -385,7 +385,8 @@ class TSecrets(unittest.TestCase):
 
 class TPublishBody(Base):
     def test_payload_has_content_sections(self):
-        props = {"제목": "UTC 버그", "종류": "트러블슈팅", "검증": "검증됨", "근거": "세션 S", "축": "ACME",
+        self.con.execute("INSERT INTO messages(uuid,session_id,role,text) VALUES('m1','S','user','시각이 이상해. 확인해 줘')")
+        props = {"제목": "UTC 버그", "종류": "트러블슈팅", "검증": "검증됨", "근거": "세션 S · 메시지 m1", "축": "ACME",
                  "내용": "로그 시각이 9시간 밀림", "증상": "알림이 새벽에 옴", "원인": "서버 TZ 가 UTC", "해결법": "ZoneId 명시", "결과": "정상"}
         did, _ = local.create(self.con, "note", props, "## 인용\n> 시각이 이상해")
         send.publish_verified(self.con, self.c)

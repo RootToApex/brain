@@ -6,11 +6,13 @@
 from collections import deque
 from contextlib import nullcontext
 import json
+import re
 import time
 
 from . import DEFAULTS, log, now_iso, parse_ts
 from .check import allowed, check_payload, load_allowlist
 from .db import changelog, tx
+from .history import source_texts
 from .notion import (INPUT_REJECTED, REQUEST_REJECTED, TARGET_MISSING, WRITE_DENIED, NotionError, confirmed_page_id,
                      create_pages, legacy_rejection, page_id_of, rows_by_keys, unescape)
 
@@ -348,12 +350,19 @@ def publish_body(props, body):
     return "\n".join(out).strip()
 
 
-def _publish_payload(row, key):
+def _publish_payload(con, row, key):
     full = json.loads(row["props"] or "{}")
     props = {k: v for k, v in full.items() if k in KNOWLEDGE_PROPS}
     props["기록 키"] = key
-    _, props, content, flags, miss = check_payload("knowledge", props, publish_body(full, row["body"] or ""),
-                                                   "로컬 %s" % row["display_id"])
+    body = row["body"] or ""
+    sources = source_texts(con, dict(row))
+    unknown = sources is None and re.search(r"^>", body, re.M)
+    if unknown:  # 원문에 비밀이 있는지 볼 수 없는 인용은 내보내지 않는다
+        body = "원문 메시지를 확인하지 못해 인용을 뺐다. 로컬 %s 에 있다." % row["display_id"]
+    _, props, content, flags, miss = check_payload("knowledge", props, publish_body(full, body),
+                                                   "로컬 %s" % row["display_id"], source_text="\n".join(sources or ()))
+    if unknown or flags["secret"]:  # 근거 칸에도 같은 원문의 인용이 들어 있다
+        props = {k: re.sub("“[^”]*”", "“원문 생략”", v) if k.startswith("근거") else v for k, v in props.items()}
     return json.dumps({"props": props, "content": content}, ensure_ascii=False), flags, miss
 
 
@@ -363,7 +372,7 @@ def _publish_request(con, c, key):
     record = con.execute("SELECT * FROM records WHERE page_id=?", (key[4:],)).fetchone()
     if not record or record["notion_page_id"] or record["status"] != "검증됨" or record["kind"] not in PUBLISH_KINDS:
         return None, None, ("노션 제외", NOT_CURRENT)
-    payload, flags, miss = _publish_payload(record, key)
+    payload, flags, miss = _publish_payload(con, record, key)
     refused = None
     if record["axis"] in c.get("notion_skip_axes", DEFAULTS["notion_skip_axes"]):
         refused = ("노션 제외", "노션 제외 축: " + record["axis"])

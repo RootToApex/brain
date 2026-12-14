@@ -135,3 +135,42 @@ class TPublishGuard(Base):
             self.c["notion"]["knowledge_ds"] = before
             send.resolve_uncertain(self.con, self.c, [], wait=0)
             self.assertEqual(lookup.call_count, 2)
+
+    SECRET = "비밀번호는 hunter2abc 이고 접속은 내부망에서만 된다"
+
+    def quoted(self, source, **cand):
+        """원문 메시지 일부만 인용한 검증된 지식. cand 로 후보의 원문 UUID 들을 준다."""
+        if source is not None:
+            self.con.execute("INSERT INTO messages(uuid,session_id,ts,role,text) VALUES('m1','S1','2026-10-12T01:00:00Z','user',?)", (source,))
+        if cand:
+            self.con.execute("INSERT INTO candidates(req_key,kind,src_uuid,proposal_uuid) VALUES('rk','지식',?,?)",
+                             (cand.get("src"), cand.get("proposal")))
+        local.create(self.con, "knowledge", {
+            "제목": "접속 경로", "종류": "TIL", "검증": "검증됨", "축": "전역", "기록 키": "rk" if cand else None, "내용": "내부망 접속",
+            "근거": "세션 S1 · 메시지 m1 · “접속은 내부망에서만 된다”"}, body="## 인용\n> 접속은 내부망에서만 된다\n\n## 원문 위치\n- /x.jsonl#1", display_id="KNW-1")
+        send.publish_verified(self.con, self.c)
+        (_, (page,)), = self.send()
+        return page
+
+    def test_secret_next_to_the_quote_hides_the_quote(self):
+        for cand in ({}, {"src": "m1"}, {"proposal": "m1"}):
+            with self.subTest(cand):
+                for table in ("queue", "records", "messages", "candidates"):
+                    self.con.execute("DELETE FROM " + table)
+                page = self.quoted(self.SECRET, **cand)
+                self.assertNotIn("접속은 내부망에서만", json.dumps(page, ensure_ascii=False))
+                self.assertEqual(page["properties"]["원문 생략"], "__YES__")
+                self.assertIn("시크릿", page["properties"]["원문 생략 사유"])
+                self.assertIn("접속은 내부망에서만", local.get(self.con, "KNW-1")["body"])  # 로컬 원문은 그대로
+
+    def test_plain_source_keeps_the_quote(self):
+        page = self.quoted("접속은 내부망에서만 된다. 나머지 설명")
+        self.assertIn("> 접속은 내부망에서만 된다", page["content"])
+        self.assertIn("“접속은 내부망에서만 된다”", page["properties"]["근거"])
+
+    def test_quote_without_a_known_source_stays_local(self):
+        page = self.quoted(None, src="m1")
+        self.assertNotIn("접속은 내부망에서만", json.dumps(page, ensure_ascii=False))
+        self.assertIn("원문 메시지를 확인하지 못해", page["content"])
+        self.assertIn("KNW-1", page["content"])
+        self.assertIn("내부망 접속", page["content"])  # 정리한 내용은 나간다

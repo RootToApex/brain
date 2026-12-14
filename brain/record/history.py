@@ -16,6 +16,21 @@ def candidate(con, row):
     return dict(r) if r else {}
 
 
+def source_texts(con, row):
+    """행이 근거로 든 원문 메시지 전문들 — 후보의 원문·제안 UUID 와 근거·본문에 적힌 UUID. 후보가 가리키는 메시지가 하나라도
+    없거나 아무 메시지도 찾지 못하면 None(출처를 확인할 수 없음)."""
+    cd, p = candidate(con, row), props(row)
+    linked = {cd.get('src_uuid'), cd.get('proposal_uuid')} - {None, ''}
+    named = ' '.join(str(x or '') for x in (p.get('근거'), p.get('근거 상세'), row.get('body')))
+    uuids = linked | set(re.findall(r'메시지\s+([\w-]+)', named)) | set(re.findall(r'\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b', named))
+    found = {}
+    for uuid in uuids:
+        message = con.execute('SELECT text FROM messages WHERE uuid=?', (uuid,)).fetchone()
+        if message:
+            found[uuid] = message['text'] or ''
+    return list(found.values()) if found and linked <= set(found) else None
+
+
 def origin(con, row):
     lo, hi = origin_bounds(con, row)
     cd = candidate(con, row)
