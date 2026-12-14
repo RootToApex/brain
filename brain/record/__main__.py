@@ -943,9 +943,10 @@ def cmd_import(a, c):
         importer.check_overwrite(con, a.overwrite)
         data = importer.read_all(c, cb, page_size=a.page_size)
         keep, skipped, idmap = importer.plan(data)
-        importer.check_read(data, keep, idmap)
+        importer.check_read(con, data, keep, idmap)
         bodies = {} if a.no_bodies else importer.fetch_bodies(c, keep, cb)
         with tx(con):
+            importer.check_read(con, data, keep, idmap)  # 본문을 받는 사이 생긴 로컬 행
             st = importer.apply(con, keep, idmap, bodies, overwrite_config=c if a.overwrite else None)
             rep = importer.verify(con, data, keep, idmap)
             if not rep["ok"]:

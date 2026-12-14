@@ -113,8 +113,8 @@ class ImportRefused(Exception):
     pass
 
 
-def check_read(data, keep, idmap):
-    """끝까지 읽었고 페이지마다 표시 ID 가 하나씩인지 — 아니면 거부."""
+def check_read(con, data, keep, idmap):
+    """끝까지 읽었고, 페이지마다 표시 ID 가 하나씩이고, 로컬에만 있는 행이 없는지 — 아니면 거부."""
     partial = [db for db, (_, complete) in data.items() if not complete]
     if partial:
         raise ImportRefused("노션 보기를 끝까지 읽지 못함(%s)" % ", ".join(partial))
@@ -122,6 +122,9 @@ def check_read(data, keep, idmap):
     shared = [did for did, n in ids.items() if n > 1]
     if shared:
         raise ImportRefused("여러 페이지의 표시 ID 가 같음(%s)" % ", ".join(shared[:20]))
+    local_only = [r["page_id"] for r in con.execute("SELECT page_id FROM records ORDER BY page_id") if r["page_id"] not in ids]
+    if local_only:
+        raise ImportRefused("로컬에만 있는 행 %d건(%s)" % (len(local_only), ", ".join(local_only[:20])))
 
 
 def check_overwrite(con, overwrite):

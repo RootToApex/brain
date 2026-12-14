@@ -13,7 +13,7 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli, extract, github, history, importer, local, notion, rows, search_text
+from brain.record import __main__ as cli, backup, extract, github, history, importer, local, notion, rows, search_text
 from brain.record.db import tx
 from tests.test_record import Base, line, mkdec, write_tr
 
@@ -163,6 +163,22 @@ class ImportKeepsOriginal(CliBase):
         with mock.patch.object(importer, "verify", side_effect=lambda *a: dict(real(*a), ok=False, props_diff=["DEC-1"])):
             self.refused([notion_row(1, "1")], "--overwrite", "--no-bodies", expect="속성 차이 ['DEC-1']")
 
+    def test_local_only_rows_are_refused_before_bodies_and_backup(self):
+        local.create(self.con, "decision", {"제목": "로컬에만 있는 결정"}, display_id="DEC-9")
+        self.refused([notion_row(1, "1")], "--overwrite", expect="DEC-9")  # 본문을 부르면 시험이 실패한다
+        self.assertFalse(os.path.exists(backup.bdir(self.c)))
+
+    def test_local_row_added_while_fetching_is_refused_before_backup(self):
+        local.create(self.con, "decision", {"제목": "로컬"}, body="로컬 본문", display_id="DEC-1")
+
+        def fetched(c, ids, cost):
+            local.create(self.con, "decision", {"제목": "그사이 추가"}, display_id="DEC-9")
+            return {pid: ("<content>\n본문\n</content>", "t") for pid in ids}
+        code, _, err = self.run_import([notion_row(1, "1")], "--overwrite", fetched=fetched)
+        self.assertEqual(code, 1)
+        self.assertIn("DEC-9", err)
+        self.assertEqual(local.get(self.con, "DEC-1")["body"], "로컬 본문")
+        self.assertFalse(os.path.exists(backup.bdir(self.c)))
 
 
 class OwnerQuoteSession(CliBase):
