@@ -33,13 +33,17 @@ import re
 # SOFTWARE.
 _PEM_HEAD = r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
 _PEM_END = r"-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
-_PEM_GAP = r"(?:\\[nrt]|[^A-Za-z가-힣])"  # 줄바꿈(글자 그대로의 \n 포함)과 줄 앞뒤에 붙는 따옴표·쉼표·더하기·주석·줄 번호
+_PEM_NEAR = r"(?:(?!-----(?:BEGIN|END))[\s\S]){0,200}?"  # 줄마다 붙은 파일명·로그 시각·주석, '(중략)' 같은 끼어든 글
+_PEM_LINE = r"(?![-_+/]{4})(?:[A-Za-z0-9+/]{60,}|[A-Za-z0-9_-]{60,})"
+_PEM_GAP = r"(?:\\[nrt]|[^A-Za-z가-힣])"
 _PEM_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash|Cipher)[ \t]*:[ \t]*[\x20-\x21\x23-\x5b\x5d-\x7e]*"
-_PEM_LONG = r"[A-Za-z0-9+/]{16,}={0,2}"
+_PEM_SHORT = r"[A-Za-z0-9+/]{16,}={0,2}"
 _PEM_TAIL = r"[A-Za-z0-9+/]{1,15}={0,2}(?=[ \t>]*(?:\r?\n|\\[nrt]|[\"']|\Z))"
-# 끝줄이 있으면 거기까지(사이에 한글이나 다른 머리줄이 있으면 열쇠가 아니라 언급이다), 없으면 열쇠 모양 덩어리가 이어지는 데까지
-_PEM = (r"%s(?:(?:(?!-----BEGIN)[^가-힣])*?%s|(?:%s*(?:%s|%s))*(?:%s*%s)?)"
-        % (_PEM_HEAD, _PEM_END, _PEM_GAP, _PEM_FIELD, _PEM_LONG, _PEM_GAP, _PEM_TAIL))
+_PEM_REST = "(?:%s*(?:%s|%s))*(?:%s*%s)?(?:%s*%s)?" % (_PEM_GAP, _PEM_FIELD, _PEM_SHORT, _PEM_GAP, _PEM_TAIL, _PEM_GAP, _PEM_END)
+# 머리줄 뒤 가까이에 열쇠 한 줄(60자 넘게 이어진 글자)이 나오면 이어지는 데까지, 아니면 바로 붙은 짧은 열쇠 모양까지.
+# 머리줄·끝줄을 말로만 언급한 글은 열쇠 줄이 없어 뒤가 남는다
+_PEM = "%s(?:(?:%s%s)+(?:%s%s|%s[A-Za-z0-9+/]{20,}={0,2}|%s)|%s)" % (
+    _PEM_HEAD, _PEM_NEAR, _PEM_LINE, _PEM_NEAR, _PEM_END, _PEM_NEAR.replace("200", "60"), _PEM_REST, _PEM_REST)
 
 SECRET_PATTERNS = [
     ("aws-access-key", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),

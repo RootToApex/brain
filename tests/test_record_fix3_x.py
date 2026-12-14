@@ -383,6 +383,17 @@ class TSecrets(unittest.TestCase):
                     masked = check.mask_secrets("\n".join(wrap % x for x in part) + "\n다음 결정은 유지한다")
                     self.assertNotIn(lines[1][:12], masked)
                     self.assertIn("다음 결정은 유지한다", masked)
+        key = [lines[0]] + ["%02d" % n + "Qx7" * 20 + "+/" for n in range(8)] + ["Zz9" * 9 + "="]  # 실제처럼 한 줄 64자, 마지막 줄은 짧다
+        wraps = {"파일명": "key.pem:12:%s", "로그": "2026-10-12 01:00:00 INFO %s", "명령": "echo '%s' >> k.pem", "한글 주석": "%s  # 열쇠 본문"}
+        for name, wrap in wraps.items():
+            for part in (key + [lines[-1]], key, key[:4] + ["... (중략) ..."] + key[4:]):
+                with self.subTest(name, part=len(part)):
+                    masked = check.mask_secrets("\n".join(wrap % x for x in part) + "\n다음 결정은 유지한다")
+                    self.assertNotIn("Qx7Qx7", masked)
+                    self.assertNotIn("Zz9Zz9", masked)
+                    self.assertIn("다음 결정은 유지한다", masked)
+        masked = check.mask_secrets("Detect %s headers. Decision: use dev. Also %s footers" % (lines[0], lines[-1]))
+        self.assertIn("Decision: use dev", masked)
         masked = check.mask_secrets("%s 줄이 있으면 막는다. %s 줄도 같다" % (lines[0], lines[-1]))
         self.assertNotIn(lines[0], masked)
         self.assertIn("줄이 있으면 막는다", masked)
