@@ -3,6 +3,7 @@ import tests
 import json
 import os
 import sqlite3
+from array import array
 from unittest import mock
 
 from brain import conv
@@ -274,3 +275,112 @@ class ConversationFiles(Base):
             self.assertEqual([(m["uuid"], os.path.basename(m["file"])) for m in conv.iter_messages(
                 collect.list_files(self.c), inventory=inventory)], [("a", "b.jsonl")])
             self.assertNotIn(path, inventory)
+
+    def test_file_deleted_right_after_rebuild_leaves_the_index(self):
+        for first in (True, False):  # 첫 색인과 이미 세대가 있는 재색인
+            with self.subTest(first=first):
+                path = self.write("a.jsonl", line("a", "user", "지울 말"), line("c", "user", "사본이 남는 말"))
+                kept = self.write("b.jsonl", line("b", "user", "남을 말"), line("c", "user", "사본이 남는 말"))
+                self.build()
+                os.remove(path)
+                self.tick()
+                self.assertEqual(self.found(), ["b", "c"])
+                self.assertEqual({p["file"] for p in conv.Corpus(self.dir).pieces}, {kept})
+
+    def test_app_export_deleted_right_after_rebuild_leaves_the_index(self):
+        export = os.path.join(self.tmp, "export")
+        os.makedirs(os.path.join(export, "design_chats"))
+        path = os.path.join(export, "design_chats", "d.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"uuid": "chat", "messages": [{"uuid": "app", "role": "user", "content": "앱 대화"}]}, f)
+        self.cfg["claude_app_export"] = export
+        conv.build(days=None, out_dir=self.dir, files=[], app_export=export)
+        self.assertEqual(self.found(), ["app"])
+        os.remove(path)
+        self.tick()
+        self.assertEqual(self.found(), [])
+
+    def test_tick_after_rebuild_reads_only_changed_files(self):
+        self.write("a.jsonl", line("a", "user", "그대로인 말"))
+        self.write("b.jsonl", line("b", "user", "앞말"))
+        self.build()
+        with mock.patch.object(conv, "iter_messages", wraps=conv.iter_messages) as read:
+            self.tick()
+            read.assert_not_called()
+            path = self.write("b.jsonl", line("b2", "user", "덧붙인 말"))
+            self.tick()
+        self.assertEqual([c.args[0] for c in read.call_args_list], [[path]])
+        self.assertEqual([p["uuid"] for p in conv.load_semantic_state(self.dir)["delta"]], ["b2"])
+        self.assertEqual(self.found(), ["a", "b", "b2"])
+
+    def test_rebuild_keeps_messages_of_an_unreadable_file_until_it_is_read_again(self):
+        path = self.write("a.jsonl", line("a", "user", "읽던 말"))
+        self.write("b.jsonl", line("b", "user", "다른 말"))
+        self.build()
+        self.denied.add(path)
+        self.assertEqual(self.build()["unreadable"], 1)
+        self.assertEqual(self.found(), ["a", "b"])
+        self.assertEqual(self.tick()["unreadable"], 1)
+        self.assertEqual(self.found(), ["a", "b"])
+        self.denied.clear()
+        self.assertNotIn("unreadable", self.tick())
+        self.assertEqual(self.found(), ["a", "b"])
+        os.remove(path)
+        self.tick()
+        self.assertEqual(self.found(), ["b"])
+
+    def test_message_that_returns_after_a_rebuild_is_indexed_again(self):
+        path = self.write("a.jsonl", line("a", "user", "돌아올 말"))
+        self.tick()
+        os.remove(path)
+        self.build()
+        self.assertEqual(self.found(), [])
+        self.write("a.jsonl", line("a", "user", "돌아올 말"))
+        self.tick()
+        self.assertEqual(self.found(), ["a"])
+
+    def test_messages_outside_a_limited_rebuild_return_on_the_next_tick(self):
+        path = self.write("a.jsonl", line("old", "user", "옛말", ts="1969-12-01T00:00:00Z"),
+                          line("new", "user", "새말", ts="1970-01-01T00:00:00Z"))
+        conv.build(days=1, out_dir=self.dir, files=[path], now=self.now)
+        self.assertEqual(self.found(), ["new"])
+        self.tick()
+        self.assertEqual(self.found(), ["new", "old"])
+
+    def test_concurrent_first_index_publishes_one_consistent_generation(self):
+        mine = self.write("a.jsonl", line("a", "user", "사과 이야기"))
+        other = self.write("b.jsonl", line("b", "user", "기차 이야기"))
+        write, rivals = conv._atomic, []
+
+        def racing(path, text):
+            write(path, text)
+            if path.endswith("pieces.jsonl") and not rivals:
+                rivals.append(None)
+                with self.assertRaises(SystemExit):  # 다 만들기 전에는 아무 세대도 보이지 않는다
+                    conv.Corpus(self.dir)
+                with self.assertRaises(RuntimeError):
+                    self.build([other])
+        with mock.patch.object(conv, "_atomic", side_effect=racing):
+            self.build([mine])
+        corpus = conv.Corpus(self.dir)
+        self.assertEqual([p["uuid"] for p in corpus.pieces], ["a"])
+        self.assertEqual(corpus.post, conv.piece_index(corpus.pieces)[0])
+
+    def test_index_without_pointer_is_readable_and_keeps_its_vectors_on_rebuild(self):
+        from brain import embed
+        path = self.write("a.jsonl", line("a", "user", "예전 색인의 말"))
+        message = next(conv.iter_messages([path]))
+        pieces = conv.message_pieces(message, self.cfg)
+        conv.private_makedirs(self.dir)
+        with open(os.path.join(self.dir, "pieces.jsonl"), "w", encoding="utf-8") as f:
+            f.write("".join(json.dumps(p) + "\n" for p in pieces))
+        with open(os.path.join(self.dir, "meta.json"), "w", encoding="utf-8") as f:
+            json.dump({"built_at": "2026-10-01T00:00:00Z"}, f)
+        h = [conv.piece_hash(p) for p in pieces]
+        embed.save_store("fake", 2, h, h, array("f", [1, 0]), os.path.join(self.dir, "vectors.f32"),
+                         os.path.join(self.dir, "vectors_meta.json"))
+        self.assertEqual(self.found(), ["a"])
+        self.build()
+        self.assertEqual(self.found(), ["a"])
+        self.assertEqual(conv.load_semantic_state(self.dir)["pending"], [])
+        self.assertEqual(conv._load_store(conv.Corpus(self.dir))["hashes"], h)

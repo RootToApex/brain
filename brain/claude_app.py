@@ -22,6 +22,12 @@ def _text(message):
     return "".join(parts) or message.get("text", "")
 
 
+def export_message_files(export_dir):
+    """내보내기에서 대화가 든 파일 경로."""
+    root = Path(export_dir).expanduser()
+    return [str(p) for p in [root / "conversations.json", *sorted((root / "design_chats").glob("*.json"))] if p.is_file()]
+
+
 def iter_export_messages(export_dir, paths=None):
     """conv.iter_messages 형태의 메시지. 순번은 빈 메시지도 포함한 원본 순번이다."""
     root = Path(export_dir).expanduser()

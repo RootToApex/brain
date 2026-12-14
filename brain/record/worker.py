@@ -547,7 +547,9 @@ def _run(c, no_sync, extract, send):
                 from .. import conv
                 m = conv.build(days=c.get("conv_days"))
                 res["conv_index"] = {"pieces": m["pieces"], "messages": m["messages"]}
-                stage_ok(con, "대화 색인", "조각 %s" % m["pieces"])
+                if m.get("unreadable"):
+                    res["conv_index"]["unreadable"] = m["unreadable"]
+                stage_ok(con, "대화 색인", "조각 %s · 못 읽은 파일 %d" % (m["pieces"], m.get("unreadable", 0)))
                 with tx(con):
                     meta_set(con, "last_conv_sync", now_iso())
                     _night_complete(con, pending, "conv", night)

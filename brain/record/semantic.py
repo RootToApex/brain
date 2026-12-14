@@ -1,5 +1,4 @@
 """낮 로컬 전용 의미 갱신. 외부 전송·추출·worker 진입점과 분리한다."""
-import json
 import os
 import time
 import uuid
@@ -107,14 +106,10 @@ def drain_night(cfg, out_dir=None, *, deadline, clock=time.monotonic, embed_fn=N
 def _local_messages(cfg, state, now, previous_pieces):
     """바뀐 파일과 색인된 위치를 잃은 UUID의 남은 사본을 읽는다. 기록 DB 수집은 작업자의 수집 단계만 한다."""
     from . import cfg as record_cfg
-    from ..claude_app import iter_export_messages
+    from ..claude_app import export_message_files, iter_export_messages
     files = conv.list_files(rc=record_cfg() | cfg.get('record', {}))
     app = cfg.get('claude_app_export')
-    app_files = []
-    if app:
-        from pathlib import Path
-        root = Path(app).expanduser()
-        app_files = [str(p) for p in [root/'conversations.json', *sorted((root/'design_chats').glob('*.json'))] if p.is_file()]
+    app_files = export_message_files(app) if app else []
     previous = state.get('files', {})
     current, messages, removed, unreadable = {}, [], set(), 0
     paths = files + app_files
@@ -187,7 +182,7 @@ def tick(cfg=None, out_dir=None, messages=None, embed_fn=None, now=None, clock=t
                 continue
             seen.add(key)
             pcs = conv.message_pieces(m, cfg)
-            fingerprint = text_hash(json.dumps(pcs, sort_keys=True, ensure_ascii=False))
+            fingerprint = conv.message_fingerprint(pcs)
             if fingerprints.get(key) != fingerprint:
                 changed.add(key)
                 additions.extend(pcs)

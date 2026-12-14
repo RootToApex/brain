@@ -64,7 +64,7 @@ def file_fingerprint(st):
 def iter_messages(files, since_iso=None, inventory=None):
     """→ dict(uuid, session_id, file, line(1부터), ts, role, text). UUID 전역 한 번. 파서 실패 줄은 센다.
     inventory 를 주면 끝까지 읽은 파일만 {경로: {fingerprint, keys}} 로 남긴다. keys 에는 다른 파일과 겹치는 메시지도 든다.
-    못 읽은 파일은 inventory 에 없고 메시지도 내지 않는다."""
+    since_iso 로 뺀 메시지가 있으면 fingerprint 는 None(다음 낮 갱신이 다시 읽는다). 못 읽은 파일은 inventory 에 없고 메시지도 내지 않는다."""
     from .record.collect import ParseError, parse_line
     seen = set()
     stats = {"parse_errors": 0}
@@ -87,6 +87,7 @@ def iter_messages(files, since_iso=None, inventory=None):
                         prev_hub = m["text"]
                     m["prev_hub"] = prev_hub if m["role"] == "user" else ""
                     if since_iso and m["ts"] and m["ts"] < since_iso:
+                        fingerprint = None
                         continue
                     m["file"], m["line"] = p, no
                     rows.append(m)
@@ -123,23 +124,57 @@ def _iso(ts):
 
 
 def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_chars=CTX_CHARS, app_export=None):
-    """조각 목록 + BM25 역색인. days=None 이면 남아 있는 대화 전부."""
+    """대화를 다시 읽어 조각·BM25 역색인·파일 목록을 한 세대로 만들고, 다 만든 뒤 포인터로 공개한다. 첫 색인도 같다.
+    days=None 이면 남아 있는 대화 전부. 못 읽은 파일의 조각은 이전 세대 것을 이어 쓴다."""
+    from .embed import save_store
     export_dir = app_export if app_export is not None else (
         load_config().get("claude_app_export") if out_dir is None else None
     )
     out_dir = out_dir or CONV_DIR
-    if os.path.exists(os.path.join(out_dir, 'semantic.json')):
-        return _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir)
-    now = now or time.time()
+    with writer_lock(out_dir) as got:
+        if not got:
+            raise RuntimeError('대화 writer 실행 중')
+        state = load_semantic_state(out_dir)
+        previous, store = semantic_snapshot(out_dir, state, segmented=True)
+        directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
+        meta, pieces, inventory, unreadable = _write_base(directory, days, files, now, size, ctx_chars, export_dir)
+        present = {message_key(p) for p in pieces}
+        kept = [p for p in previous if p['file'] in unreadable and message_key(p) not in present]
+        inventory.update((path, dict(fingerprint=None, keys=[])) for path in unreadable)
+        by_message = {}
+        for p in pieces + kept:
+            by_message.setdefault(message_key(p), []).append(p)
+        for key in dict.fromkeys(map(message_key, kept)):
+            inventory[by_message[key][0]['file']]['keys'].append(key)
+        wanted = {piece_id(p): piece_hash(p) for p in pieces + kept}
+        state['stale_hashes'] = stale_piece_hashes(previous, wanted, store, state, None)
+        if store:
+            retained = set(wanted.values()) | set(state['stale_hashes'].values())
+            hashes = [h for h in store['hashes'] if h in retained]
+            save_store(store['model'], store['dim'], hashes, hashes, vector_matrix(store, hashes),
+                       os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
+                       input_version='conv-v1', model_id=store.get('model_id'))
+        have = set(store['hashes']) if store else set()
+        update_pending(state, wanted.values(), have, time.time() if now is None else now)
+        state.update(base_dir=directory, delta=kept, replaced=[], vector_dir=None, files=inventory,
+                     fingerprints={key: message_fingerprint(pcs) for key, pcs in by_message.items()},
+                     built_at=meta['built_at'])
+        publish_semantic_state(out_dir, state)
+        return meta
+
+
+def _write_base(directory, days, files, now, size, ctx_chars, export_dir):
+    """새 세대 폴더에 조각과 역색인을 쓴다. → (meta, 조각, 파일별 목록, 못 읽은 파일)."""
+    from .claude_app import export_message_files
     t0 = time.time()
-    since_ts = now - days * 86400 if days else None
+    since_ts = (now or t0) - days * 86400 if days else None
     since_iso = _iso(since_ts) if since_ts else None
     files = files if files is not None else list_files(since_ts)
-    from .claude_app import iter_export_messages
-    app_messages = iter_export_messages(export_dir) if export_dir else ()
+    inventory = {}
     pieces, n_msgs = [], 0
     n_app, seen = 0, set()
-    for m in chain(iter_messages(files, since_iso), app_messages):
+    for m in chain(iter_messages(files, since_iso, inventory),
+                   iter_app_messages(export_dir, export_message_files(export_dir) if export_dir else (), inventory)):
         if m["uuid"] in seen:
             continue
         seen.add(m["uuid"])
@@ -148,24 +183,17 @@ def build(days=30, out_dir=None, files=None, now=None, size=PIECE_CHARS, ctx_cha
         n_msgs += 1
         pieces.extend(message_pieces(m, {'embed': {'max_chars': size}}, ctx_chars=ctx_chars))
     perr = getattr(iter_messages, "stats", {}).get("parse_errors", 0)
-    # 역색인: 용어 → [(조각, tf)]
-    post, dl = {}, []
-    for i, pc in enumerate(pieces):
-        tf = Counter(tokenize(pc["text"]))
-        dl.append(sum(tf.values()))
-        for w, n in tf.items():
-            post.setdefault(w, []).append((i, n))
-    restrict_conversation_files(out_dir)
+    unreadable = {p for p in files if p not in inventory}
+    post, dl = piece_index(pieces)
+    restrict_conversation_files(directory)
     meta = {"built_at": _iso(time.time()) + "Z", "days": days, "since": since_iso, "files": len(files),
-            "messages": n_msgs, "claude_app_messages": n_app, "pieces": len(pieces), "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr,
-            "sec": round(time.time() - t0, 1)}
-    _atomic(os.path.join(out_dir, "pieces.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pieces))
-    tmp = os.path.join(out_dir, "bm25.pkl.tmp.%d" % os.getpid())
-    with open(tmp, "wb", opener=private_open) as f:
+            "unreadable": len(unreadable), "messages": n_msgs, "claude_app_messages": n_app, "pieces": len(pieces),
+            "piece_chars": size, "ctx_chars": ctx_chars, "parse_errors": perr, "sec": round(time.time() - t0, 1)}
+    _atomic(os.path.join(directory, "pieces.jsonl"), "".join(json.dumps(p, ensure_ascii=False) + "\n" for p in pieces))
+    with open(os.path.join(directory, "bm25.pkl"), "wb", opener=private_open) as f:
         pickle.dump({"post": post, "dl": dl}, f, protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(tmp, os.path.join(out_dir, "bm25.pkl"))
-    _atomic(os.path.join(out_dir, "meta.json"), json.dumps(meta, ensure_ascii=False, indent=1))
-    return meta
+    _atomic(os.path.join(directory, "meta.json"), json.dumps(meta, ensure_ascii=False, indent=1))
+    return meta, pieces, inventory, unreadable
 
 
 def _atomic(path, text):
@@ -293,6 +321,11 @@ def piece_embed_text(pc, cfg=None):
 def message_key(message):
     source = 'claude_app' if 'title' in message else message.get('source', 'claude_code')
     return source + ':' + message['uuid']
+
+
+def message_fingerprint(pieces):
+    from .embed import text_hash
+    return text_hash(json.dumps(pieces, sort_keys=True, ensure_ascii=False))
 
 
 def message_pieces(message, cfg=None, ctx_chars=None):
@@ -586,32 +619,6 @@ def compact(out_dir=None, cfg=None, locked=False, state=None, *, snapshot=None):
     state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None)
     publish_semantic_state(out_dir, state)
     return True
-
-
-def _rebuild_semantic(out_dir, days, files, now, size, ctx_chars, export_dir):
-    from .embed import save_store
-    with writer_lock(out_dir) as got:
-        if not got:
-            raise RuntimeError('대화 writer 실행 중')
-        state = load_semantic_state(out_dir)
-        previous, store = semantic_snapshot(out_dir, state, segmented=True)
-        directory = os.path.join(out_dir, 'base-' + uuid.uuid4().hex)
-        meta = build(days, directory, files, now, size, ctx_chars, export_dir)
-        corpus = Corpus(directory)
-        wanted = {piece_id(p): piece_hash(p) for p in corpus.pieces}
-        state['stale_hashes'] = stale_piece_hashes(previous, wanted, store, state, None)
-        if store:
-            retained = set(wanted.values()) | set(state['stale_hashes'].values())
-            hashes = [h for h in store['hashes'] if h in retained]
-            save_store(store['model'], store['dim'], hashes, hashes, vector_matrix(store, hashes),
-                       os.path.join(directory, 'vectors.f32'), os.path.join(directory, 'vectors_meta.json'),
-                       input_version='conv-v1', model_id=store.get('model_id'))
-        have = set(store['hashes']) if store else set()
-        update_pending(state, wanted.values(), have, time.time() if now is None else now)
-        state.update(base_dir=directory, delta=[], replaced=[], vector_dir=None, files={},
-                     built_at=meta['built_at'])
-        publish_semantic_state(out_dir, state)
-        return meta
 
 
 def piece_hash(pc, cfg=None):

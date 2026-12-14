@@ -116,8 +116,8 @@ def _run(days=30, k=5, modes=("rg", "bm25"), with_all=True, out_dir=None, corpus
     corpus = corpus or conv.Corpus()
     if with_all and all_corpus is None:
         d = os.path.join(DATA, "conv_all")
-        if not os.path.exists(os.path.join(d, "meta.json")) or \
-                time.time() - os.path.getmtime(os.path.join(d, "meta.json")) > 3600:
+        pointer = os.path.join(d, "semantic.json")
+        if not os.path.exists(pointer) or time.time() - os.path.getmtime(pointer) > 3600:
             conv.build(days=None, out_dir=d)
         all_corpus = conv.Corpus(d)
     from .indexer import record_chunks

@@ -509,6 +509,7 @@ class TConv(unittest.TestCase):
         def emb(texts):
             return [[1.0, 0.0] if "점심" in t else [0.0, 1.0] for t in texts]
         conv.embed_sync(cp, cfg={"embed": {"model": "fake", "max_chars": 2000}}, embed_fn=emb)
+        cp = conv.Corpus(self.out)  # 벡터는 새 세대로 공개된다
         rs = conv.search("밥", 3, mode="vec", corpus=cp, cfg={"embed": {"topn": 10}}, qvec=[1.0, 0.0])
         self.assertEqual(rs[0]["uuid"], "u2")
         e = conv.estimate(cp)

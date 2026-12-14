@@ -136,6 +136,8 @@ def main(argv=None):
         if not args.estimate:
             m = conv.build(days=args.days or None)
             print("대화 %(files)d개 파일 · 메시지 %(messages)d · 조각 %(pieces)d · %(sec).1fs · 색인 %(built_at)s" % m)
+            if m.get("unreadable"):
+                print("못 읽은 파일 %d개 — 이전 색인을 유지하고 다음 낮 갱신이 다시 읽는다" % m["unreadable"])
         e = conv.estimate(rate=args.rate)
         print("임베딩 필요 조각 %d / 전체 %d · 초당 %.1f 기준 약 %.0f분" % (e["need"], e["pieces"], e["rate"], e["sec"] / 60))
         if args.embed:
