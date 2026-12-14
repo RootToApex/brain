@@ -28,6 +28,9 @@ class ClaudeError(Exception):
 
 CWD = os.path.expanduser("~/.local/state/brain/claude-cwd")  # 고정 작업 폴더 — 호출마다 ~/.claude/projects 에 빈 폴더가 생기지 않게
 
+# 노션 연결은 뒤에서 붙는다. 다 붙기 전에 첫 요청이 나가면 모델이 쓸 도구가 없으므로 시작할 때 기다리게 한다
+RELAY_ENV = {"MCP_CONNECTION_NONBLOCKING": "0", "MCP_CONNECT_TIMEOUT_MS": "30000"}
+
 
 def child_env():
     env = {k: v for k, v in os.environ.items() if k not in STRIP_ENV}
@@ -62,10 +65,10 @@ def notion_cmd(model, tools, approved=None):
         "--output-format", "stream-json", "--verbose"]
 
 
-def _run(cmd, prompt, timeout):
+def _run(cmd, prompt, timeout, env=None):
     os.makedirs(CWD, exist_ok=True)
     try:
-        p = subprocess.run(cmd, input=prompt, cwd=CWD, env=child_env(), capture_output=True,
+        p = subprocess.run(cmd, input=prompt, cwd=CWD, env=dict(child_env(), **(env or {})), capture_output=True,
                            text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         raise ClaudeError("시간 초과", "%ds" % timeout)
@@ -251,7 +254,7 @@ def run_notion_multi(items, model, timeout):
 def _guarded_relay(cmd, prompt, timeout, kind="notion"):
     gc = _guard(kind)
     try:
-        r = _relay_stream(_run(cmd, prompt, timeout))
+        r = _relay_stream(_run(cmd, prompt, timeout, RELAY_ENV))
     except Exception:
         _note(gc, kind, None, False)
         raise

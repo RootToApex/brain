@@ -55,6 +55,19 @@ class TWriteGuard(Base):
         self.assertEqual(cmd[cmd.index("--allowedTools") + 1], notion.T_CREATE)
         self.assertNotIn("--setting-sources", claude.notion_cmd("haiku", [notion.T_FETCH]))
 
+    def test_relay_waits_for_the_notion_connection(self):
+        # 사용자 설정을 안 읽으면 시작이 빨라, 기다리게 하지 않으면 연결이 뜨기 전에 첫 요청이 나가 도구가 없다
+        done = mock.Mock(stdout=json.dumps({"type": "result", "is_error": False}), stderr="", returncode=0)
+        for write in (True, False):
+            with mock.patch.object(claude, "_guard"), mock.patch.object(claude, "_note"), \
+                    mock.patch.object(claude, "CWD", str(self.tmp)), \
+                    mock.patch.object(claude.subprocess, "run", return_value=done) as run:
+                claude.run_notion(notion.T_FETCH, {"id": "self"}, "haiku", 180, write=write)
+            env = run.call_args.kwargs["env"]
+            self.assertEqual(env["MCP_CONNECTION_NONBLOCKING"], "0")
+            self.assertGreaterEqual(int(env["MCP_CONNECT_TIMEOUT_MS"]), 30000)
+        self.assertNotIn("MCP_CONNECTION_NONBLOCKING", claude.child_env())  # 노션을 안 쓰는 호출은 기다리지 않는다
+
     def relay_cmd(self, tool, args):
         done = mock.Mock(stdout=json.dumps({"type": "result", "is_error": False}), stderr="", returncode=0)
         with mock.patch.object(claude, "_guard"), mock.patch.object(claude, "_note"), \
