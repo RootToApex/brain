@@ -72,21 +72,14 @@ def _night_complete(con, pending, job, night):
     pending.remove(job)
 
 
-def _is_retro(units_json, since):
-    try:
-        u0 = (json.loads(units_json or "[]") or [{}])[0]
-    except ValueError:
-        return False
-    return bool(u0.get("ts") and since and u0["ts"] < since)
-
-
 def _has_live_work(con, c, since):
+    from .usage import is_retro_seg
     retro_sessions = set()
     for r in con.execute("SELECT session_id, units, status, attempts FROM segments WHERE status<>'성공' ORDER BY id"):
         session = r["session_id"]
         if session in retro_sessions:
             continue
-        if _is_retro(r["units"], since):
+        if is_retro_seg(since, r["units"]):
             retro_sessions.add(session)
         elif r["status"] in ("대기", "실패", "추출 중") and r["attempts"] < c["max_attempts"]:
             return True
@@ -380,12 +373,11 @@ def _run(c, no_sync, extract, send):
                 from .extract import extract_segment
                 cap = c["daily_extract_cap"] if c.get("cap_mode", "budget") == "segments" else 10 ** 9
                 ok = fail = 0
-                from .usage import log_call, rate_over, rcfg, retro_gate
+                from .usage import is_retro_seg, log_call, rate_over, rcfg, retro_gate
                 segs = [dict(r) for r in con.execute(
                     "SELECT * FROM segments WHERE status IN ('대기','실패','추출 중') AND attempts<? ORDER BY id", (c["max_attempts"],))]
                 for seg in segs:
-                    u0 = (json.loads(seg["units"] or "[]") or [{}])[0]
-                    seg["_retro"] = bool(u0.get("ts") and u0["ts"] < since)
+                    seg["_retro"] = is_retro_seg(since, seg["units"])
                 segs = order_segments(segs)  # 라이브 먼저, 같은 세션 안은 구간 id 순서
                 pend = pending_by_session(con)  # 같은 세션의 앞 구간이 아직 처리 안 됐으면 뒤 구간(라이브 포함)도 보류
                 retro_skipped = held = 0

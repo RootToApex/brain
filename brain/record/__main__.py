@@ -548,8 +548,8 @@ def _reextract(a, c):
     from .extract import extract_segment, retract_segments
     from .rows import merge_captures, plan_rows
     from .send import allow_ids
-    from .usage import gate, log_call, rate_over, retro_gate
-    from .worker import Locked, _is_retro, acquire
+    from .usage import gate, is_retro_seg, log_call, rate_over, retro_gate
+    from .worker import Locked, acquire
     try:
         fd = acquire(c)
     except Locked:
@@ -560,7 +560,7 @@ def _reextract(a, c):
             since = meta_get(con, "since") or ""
             segs = {r["id"]: dict(r) for r in con.execute(
                 "SELECT * FROM segments WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)} if ids else {}
-            retro = any(_is_retro(s["units"], since) for s in segs.values())
+            retro = any(is_retro_seg(since, s["units"]) for s in segs.values())
             okb, why = retro_gate(con, c) if retro else gate(c, probe_fn=logged_probe(c))
             print("사용량 관문(%s): %s" % ("소급" if retro else "라이브", why))
             if not okb:
@@ -578,7 +578,7 @@ def _reextract(a, c):
                     res["held"] += 1
                     print("구간 %d 건너뜀: 같은 세션 앞 구간 %s 가 아직 미처리(순서)" % (sid, early[:5]))
                     continue
-                kind = "retro" if _is_retro(seg["units"], since) else "live"
+                kind = "retro" if is_retro_seg(since, seg["units"]) else "live"
                 try:
                     k, meta = extract_segment(con, c, dict(seg))
                     res["ok"] += 1

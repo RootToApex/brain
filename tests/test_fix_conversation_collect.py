@@ -1,14 +1,18 @@
 """대화 수집·대화 색인이 새 발화를 잃거나 사라진 발화를 남기지 않는지 본다."""
 import tests
+import argparse
+import io
 import json
 import os
 import sqlite3
 from array import array
+from contextlib import redirect_stdout
 from unittest import mock
 
 from brain import conv
-from brain.record import collect, hooks, rows, semantic, usage, worker
-from brain.record.db import connect, meta_set
+from brain.record import collect, hooks, rows, semantic, status, usage, worker
+from brain.record.__main__ import cmd_reclassify
+from brain.record.db import connect, meta_get, meta_set
 from tests.test_record import Base, SINCE, line, write_tr
 
 
@@ -204,6 +208,26 @@ class RetroBoundary(Base):
         self.assertEqual(usage.skip_retro_segments(self.con, self.c, since), 1)
         self.assertEqual([tuple(r) for r in self.con.execute("SELECT session_id, status FROM segments ORDER BY session_id")],
                          [("A", "대기"), ("B", "성공")])
+
+    def test_worker_does_not_close_a_live_message_without_owner_speech(self):
+        since = "2026-10-12T00:00:00Z"
+        write_tr(self.tmp, "a.jsonl", [line("before", "assistant", "기준 직전", ts="2026-10-11T23:59:00Z", sid="A"),
+                                       line("after", "assistant", "기준 직후", ts="2026-10-12T00:01:00Z", sid="A")])
+        write_tr(self.tmp, "b.jsonl", [line("old", "assistant", "옛말", ts="2026-10-10T00:00:00Z", sid="B")])
+        self.collect_all()
+        meta_set(self.con, "since", since)
+        with mock.patch("brain.record.usage.retro_gate", return_value=(True, "")), \
+                mock.patch("brain.record.extract.extract_segment", return_value=(0, {"cost": 0, "calls": 0})) as extract:
+            worker.run(self.c, no_sync=True, send=False)
+        self.assertEqual([call.args[2]["session_id"] for call in extract.call_args_list], ["A"])
+        self.assertEqual(self.con.execute("SELECT reason FROM segments WHERE session_id='B'").fetchone()[0],
+                         "소급: 오너 발화 없음 — 모델 안 부름")
+
+    def test_status_counts_only_fully_retro_segments(self):
+        meta_set(self.con, "since", "2026-10-12T00:00:00Z")
+        for stamps in (["2026-10-11T00:00:00Z"], ["2026-10-11T00:00:00Z", "2026-10-13T00:00:00Z"]):
+            self.con.execute("INSERT INTO segments(units,status) VALUES(?,'대기')", (json.dumps([{"ts": t} for t in stamps]),))
+        self.assertEqual(status.retro_progress(self.con, self.c)["left"], 1)
 
 
 class ConversationFiles(Base):

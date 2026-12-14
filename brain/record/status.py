@@ -271,18 +271,14 @@ def missed_lines(con, c):
 def retro_progress(con, c, now=None):
     """소급 남은 구간·주당 처리량·예상 완료. 처리량 = 지난 7일 실적(없으면 주간 상한 ÷ 구간당 %p)."""
     from .db import meta_get
-    from .usage import rcfg
+    from .usage import is_retro_seg, rcfg
     r = rcfg(c)
     since = meta_get(con, "since")
     if not r["enabled"] or not since:
         return None
     left = done7 = 0
     for row in con.execute("SELECT status, units, updated_at FROM segments"):
-        try:
-            u0 = (json.loads(row["units"] or "[]") or [{}])[0]
-        except ValueError:
-            continue
-        if not (u0.get("ts") and u0["ts"] < since):
+        if not is_retro_seg(since, row["units"]):
             continue
         if row["status"] != "성공":
             left += 1
