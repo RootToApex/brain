@@ -171,6 +171,30 @@ class ConfigGitB(Base):
         self.assertNotIn(sample, logged)
         self.assertNotIn("large input.txt", cfggit.git(str(self.d), "ls-files"))
 
+    def test_secret_text_never_becomes_a_git_object(self):
+        sample = "fixture ghp_" + "c" * 36 + "\n"
+        leak = self.d / "hooks" / "leak.txt"
+        leak.write_text(sample)
+        digest = cfggit.git(str(self.d), "hash-object", "hooks/leak.txt").strip()
+        r = cfggit.run(self.con, self.c, self.ids)
+        self.assertEqual(r["excluded"], ["hooks/leak.txt"])
+        has = subprocess.run(["git", "-C", str(self.d), "cat-file", "-e", digest], capture_output=True)
+        self.assertNotEqual(has.returncode, 0)
+        self.assertEqual(cfggit.git(str(self.d), "ls-files", "--stage", "--", "hooks/leak.txt"), "")
+
+    def test_init_keeps_existing_gitignore_and_applies_managed_rules_separately(self):
+        d = Path(self.tmp) / "fresh"
+        (d / "hooks").mkdir(parents=True)
+        mine = "hooks/private.sh\n"
+        (d / ".gitignore").write_text(mine)
+        (d / "hooks" / "private.sh").write_text("echo 내 파일\n")
+        (d / "hooks" / "a.sh").write_text("echo a\n")
+        (d / "notes.txt").write_text("관리 대상 밖\n")
+        self.assertTrue(cfggit.init_repo(str(d), self.author))
+        self.assertEqual((d / ".gitignore").read_text(), mine)
+        tracked = set(cfggit.git(str(d), "ls-files").split())
+        self.assertEqual(tracked, {".gitignore", "hooks/a.sh"})
+
     def test_secret_screen_keeps_unrelated_edit_to_legacy_file(self):
         path = self.d / "hooks" / "legacy.txt"
         legacy = "fixture ghp_" + "b" * 36 + "\n"

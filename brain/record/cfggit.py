@@ -55,11 +55,18 @@ def is_repo(d):
 
 
 def init_repo(d, author):
-    """등록 스크립트가 부른다. 이미 있으면 아무것도 안 함."""
+    """등록 스크립트가 부른다. 이미 있으면 아무것도 안 함.
+    기존 .gitignore 가 있으면 그대로 두고 관리 규칙은 .git/info/exclude 에 둔다."""
     if is_repo(d):
         return False
     git(d, "init", "-q")
-    with open(os.path.join(d, ".gitignore"), "w", encoding="utf-8") as f:
+    own = os.path.join(d, ".gitignore")
+    if os.path.lexists(own):
+        target = os.path.join(d, ".git", "info", "exclude")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+    else:
+        target = own
+    with open(target, "w", encoding="utf-8") as f:
         f.write(GITIGNORE)
     autocommit(d, author, msg="설정 추적 시작(초기 스냅샷)")
     return True
@@ -69,24 +76,42 @@ def _secret_matches(text):
     return Counter((name, match.group()) for name, rx in _SECRET_RX for match in rx.finditer(text))
 
 
+def _stage(d, f):
+    """작업 폴더 파일 하나를 읽어, 시크릿 검사를 통과한 바이트만 객체로 쓰고 인덱스에 올린다. → 제외했으면 True."""
+    path = os.path.join(d, f)
+    if not os.path.lexists(path):
+        git(d, "update-index", "--force-remove", "--", f)
+        return False
+    if os.path.islink(path):
+        data, mode = os.fsencode(os.readlink(path)), "120000"
+    elif os.path.isfile(path):
+        with open(path, "rb") as fh:
+            data = fh.read()
+        mode = "100755" if os.stat(path).st_mode & 0o111 else "100644"
+    else:
+        return False
+    after = _secret_matches(data.decode("utf-8", "surrogateescape"))
+    if after:
+        before = _secret_matches(git(d, "cat-file", "blob", "HEAD:" + f, check=False))
+        # 기존 패턴과 여러 줄에 걸친 새 패턴을 구분한다.
+        if after - before:
+            return True
+    blob = subprocess.run(["git", "-C", d, "hash-object", "-w", "--stdin", "--path", f], input=data,
+                          capture_output=True, timeout=60)
+    if blob.returncode != 0:
+        raise RuntimeError("git hash-object: %s" % blob.stderr.decode("utf-8", "replace").strip()[:300])
+    git(d, "update-index", "--add", "--cacheinfo", "%s,%s,%s" % (mode, blob.stdout.decode().strip(), f))
+    return False
+
+
 def autocommit(d, author, msg=None):
     """→ dict(commit, files, excluded) 또는 None(변경 없음)."""
-    git(d, "add", "-A")
+    changed = git(d, "status", "--porcelain=v1", "-z", "--no-renames", "-uall").split("\0")
+    excluded = [f for f in sorted({e[3:] for e in changed if e}) if _stage(d, f)]
     entries = git(d, "diff", "--cached", "--no-renames", "--name-status", "-z").split("\0")
-    if not entries[0]:
-        return None
-    files, excluded = [], []
-    for status, f in zip(entries[::2], entries[1::2]):
-        if status != "D":
-            # 커밋될 인덱스의 내용만 비교한다. 기존 패턴과 여러 줄에 걸친 새 패턴을 구분한다.
-            after = _secret_matches(git(d, "show", ":" + f))
-            if after and (status == "A" or after - _secret_matches(git(d, "show", "HEAD:" + f))):
-                excluded.append(f)
-                git(d, "reset", "-q", "--", ":(literal)" + f)
-                continue
-        files.append(f)
+    files = entries[1::2] if entries[0] else []
     if not files:
-        return {"commit": None, "files": [], "excluded": excluded}
+        return {"commit": None, "files": [], "excluded": excluded} if excluded else None
     name, _, email = author.partition(" <")
     stat = git(d, "diff", "--cached", "--stat").strip().splitlines()
     git(d, "-c", "user.name=%s" % name, "-c", "user.email=%s" % email.rstrip(">"), "commit", "-q", "-m",
