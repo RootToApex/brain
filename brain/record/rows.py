@@ -790,22 +790,44 @@ def plan_done(con, c, cand, data):
 _AUTO_EDITS = ("포착 경로 추가", "중복 의심 연결", "검색 문장 채움", "갱신(gh:", "재추출 되돌림(")
 
 
-def _undo(con, did, by, caused, blocked=False):
-    """거두는 후보(by)가 이미 있던 행 did 에 가한 전이를 변경 이력의 앞 값으로 되돌린다. caused(앞 값, 뒤 값)가 그 전이를 고른다.
-    사람이 한 전이·그 뒤 고친 행·이력이 없는 행은 그대로 두고 허브 확인으로 올린다. → 되돌렸나."""
+def _row_log(con, did):
+    """행의 변경 이력 → [(이력 번호, 사유, 내용)] 오래된 것 먼저."""
+    return [(e["id"], e["kind"][len("로컬 행 "):], json.loads(e["detail"])) for e in con.execute(
+        "SELECT id, kind, detail FROM changelog WHERE page_id=? AND kind LIKE '로컬 행 %' ORDER BY id", (did,))]
+
+
+def _settled_valid(con, did):
+    """정산이 행을 만든 그 자리에서 유효로 올린 결정인가. confirm·주간 검토가 올린 행은 미확정 사유가 있었거나 그 사이 다른 이력이 있다."""
+    log = _row_log(con, did)
+    at = max((i for i, (_, why, _) in enumerate(log) if why.startswith("유효(")), default=None)
+    if at is None:
+        return False
+    reasons = merge_reasons((log[at][2].get("전") or {}).get("검토 사유"))
+    return (all(why in ("생성", "중복 의심 연결") for _, why, _ in log[:at])
+            and not any(x.startswith(VALID_CLEAR) for x in reasons))
+
+
+def _undo(con, did, by, caused, settled, hold=""):
+    """거두는 후보(by)가 이미 있던 행 did 에 가한 전이를 변경 이력의 앞 값으로 되돌린다. caused(앞 값, 뒤 값)가 그 전이를 고르고
+    settled(사유)가 정산이 자동으로 한 전이인지 가린다. 못 되돌리면(hold = 호출부가 아는 이유) 그대로 두고 허브 확인으로 올린다. → 되돌렸나."""
     from . import local
     p = row_props(local.get(con, did))
-    log = [(e["id"], e["kind"][len("로컬 행 "):], json.loads(e["detail"])) for e in con.execute(
-        "SELECT id, kind, detail FROM changelog WHERE page_id=? AND kind LIKE '로컬 행 %' ORDER BY id", (did,))]
+    log = _row_log(con, did)
     at = max((i for i, (_, _, d) in enumerate(log) if caused(d.get("전") or {}, d.get("후") or {})), default=None)
-    if at is not None and not blocked and not log[at][1].endswith("(supersede)"):
-        eid, _, d = log[at]
+    if at is None:
+        hold = hold or "변경 이력에 그 전이가 없음"
+    elif not hold:
+        eid, label, d = log[at]
         undone = {m.group(1) for _, why, _ in log for m in [re.match(r"재추출 되돌림\(이력 (\d+)\)", why)] if m}
-        touched = any(str(i) not in undone and not why.startswith(_AUTO_EDITS) for i, why, _ in log[at + 1:])
-        if not touched and all(p.get(k) == v for k, v in d["후"].items()):
-            return local.update(con, did, {k: d["전"].get(k) for k in d["후"]}, "재추출 되돌림(이력 %d)" % eid)
+        if not settled(label):
+            hold = "자동 정산이 한 전이가 아님"
+        elif (any(str(i) not in undone and not why.startswith(_AUTO_EDITS) for i, why, _ in log[at + 1:])
+              or any(p.get(k) != v for k, v in d["후"].items())):
+            hold = "그 뒤 고친 행"
+    if not hold:
+        return local.update(con, did, {k: d["전"].get(k) for k in d["후"]}, "재추출 되돌림(이력 %d)" % eid)
     rp = {}
-    review(rp, "재추출로 거둔 %s 이(가) 바꾼 상태 — 손댄 뒤라 되돌리지 않음" % by, owner="허브",
+    review(rp, "재추출로 거둔 %s 이(가) 바꾼 상태를 되돌리지 않음(%s)" % (by, hold), owner="허브",
            nxt="지금 상태·관계가 맞는지 보고 고치거나 그대로 둔다")
     _append_review(con, did, rp)
     return False
@@ -816,15 +838,16 @@ def undo_replacements(con, r):
     from . import local
     mine = r["page_id"]
     p = row_props(r)
+    newer = p.get("대체된 결정")  # r 을 대체한 결정이 살아 있으면 옛 결정을 되살리지 않는다
+    hold = "%s 이(가) 다시 대체함" % ", ".join(newer) if newer else ""
     back, held = [], []
     for did in p.get("대체한 결정") or []:
         old = local.get(con, did)
         op = row_props(old) if old else {}
         if mine not in (op.get("대체된 결정") or []) or op.get(RETRACT_MARK):
             continue  # 전이가 적용된 적 없거나 그 행도 이미 거뒀다
-        # r 자신이 다른 결정으로 대체됐으면 그 결정이 아직 살아 있다 — 옛 결정을 되살리지 않는다
         ok = _undo(con, did, mine, lambda a, b: mine in (b.get("대체된 결정") or []) and mine not in (a.get("대체된 결정") or []),
-                   blocked=bool(p.get("대체된 결정")))
+                   lambda why: why.endswith("(정산)") or why.endswith("(확정)") and _settled_valid(con, mine), hold)
         (back if ok else held).append(did)
     return back, held
 
@@ -836,7 +859,8 @@ def undo_done(con, cand):
     if not t or t["status"] != "끝남":
         return None
     ev = evidence(cand)
-    return _undo(con, t["page_id"], "끝남 신호", lambda a, b: b.get("상태") == "끝남" and (b.get("끝남 근거") or "").startswith(ev))
+    return _undo(con, t["page_id"], "끝남 신호", lambda a, b: b.get("상태") == "끝남" and (b.get("끝남 근거") or "").startswith(ev),
+                 lambda why: why == "끝남(정산)")
 
 
 def rec_near(con, c, cand, data):

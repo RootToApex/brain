@@ -159,8 +159,10 @@ class ImportKeepsOriginal(CliBase):
 
     def test_verification_failure_rolls_back(self):
         local.create(self.con, "decision", {"제목": "로컬"}, body="로컬 본문", display_id="DEC-1")
-        local.create(self.con, "decision", {"제목": "로컬에만 있는 결정"}, display_id="DEC-9")
-        self.refused([notion_row(1, "1")], "--overwrite", "--no-bodies", expect="건수")
+        real = importer.verify
+        with mock.patch.object(importer, "verify", side_effect=lambda *a: dict(real(*a), ok=False, props_diff=["DEC-1"])):
+            self.refused([notion_row(1, "1")], "--overwrite", "--no-bodies", expect="속성 차이 ['DEC-1']")
+
 
 
 class OwnerQuoteSession(CliBase):
@@ -293,18 +295,23 @@ class RetractRestores(CliBase):
     def setUp(self):
         super().setUp()
         self.keys = itertools.count()
-        mkdec(self.con, "DEC-1", {"제목": "옛 규칙", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})
-        local.create(self.con, "todo", {"제목": "배포", "상태": "진행", "근거": "x"}, display_id="TSK-5")
+        self.reset()
         for seg, uuid, text in ((1, "b", "새 규칙으로 바꾼다"), (1, "d", "배포 끝났어"), (2, "e", "다시 바꾼다")):
             self.con.execute("INSERT OR IGNORE INTO segments(id,session_id,units,status) VALUES(?,'S1','[]','성공')", (seg,))
             self.con.execute("INSERT INTO messages(uuid,session_id,ts,role,text,seg_id) VALUES(?,'S1','2026-10-12T01:00:00Z','user',?,?)",
                              (uuid, text, seg))
 
-    def cand(self, seg, uuid, kind, related, **data):
+    def reset(self):
+        for table in ("records", "candidates", "changelog"):
+            self.con.execute("DELETE FROM " + table)
+        mkdec(self.con, "DEC-1", {"제목": "옛 규칙", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})
+        local.create(self.con, "todo", {"제목": "배포", "상태": "진행", "근거": "x"}, display_id="TSK-5")
+
+    def cand(self, seg, uuid, kind, related, speaker="오너", **data):
         quote = self.con.execute("SELECT text FROM messages WHERE uuid=?", (uuid,)).fetchone()[0]
         self.con.execute("""INSERT INTO candidates(seg_id,req_key,kind,quote,src_uuid,src_start,src_end,speaker,decider,certainty,axis,
-          data,paths,session_id,ts,status) VALUES(?,?,?,?,?,0,?,'오너','오너','승인','ACME',?,'["정산"]','S1','2026-10-12T01:00:00Z','대기')""",
-                         (seg, "k%d" % next(self.keys), kind, quote, uuid, len(quote),
+          data,paths,session_id,ts,status) VALUES(?,?,?,?,?,0,?,?,'오너','승인','ACME',?,'["정산"]','S1','2026-10-12T01:00:00Z','대기')""",
+                         (seg, "k%d" % next(self.keys), kind, quote, uuid, len(quote), speaker,
                           json.dumps(dict({"title": quote, "content": quote, "related": related}, **data))))
         rows.plan_rows(self.con, self.c, set())
 
@@ -359,12 +366,64 @@ class RetractRestores(CliBase):
         self.assertEqual(self.retract(1)["확인 필요"], 1)
         self.assertEqual(self.props("DEC-1")["상태"], "대체됨")
 
+    def unconfirmed(self):
+        """정산이 미확정으로 둔 번복(발화를 허브로 봄) → DEC-2."""
+        self.cand(1, "b", "번복", "DEC-1", speaker="허브")
+        self.assertEqual((self.props("DEC-1")["상태"], self.props("DEC-2")["상태"]), ("유효", "미확정"))
+
+    def assert_held(self, did, status, why):
+        self.assertEqual(self.retract(1)["확인 필요"], 1)
+        self.assertEqual(self.props(did)["상태"], status)
+        self.assertEqual(local.get(self.con, did)["review_owner"], "허브")
+        self.assertIn(why, self.props(did)["검토 사유"])
+
+    def test_confirmed_by_hand_is_left_for_review(self):
+        evidence = "세션 S1 · 메시지 b · 2026-10-12 · “새 규칙으로 바꾼다”"  # 정산이 쓰는 근거와 글자까지 같아도 손으로 한 확정이다
+        for args in (["--quote", "새 규칙으로 바꾼다"], ["--quote", "새 규칙으로 바꾼다", "--evidence", evidence],
+                     ["--decider", "허브", "--evidence", "허브 확인"]):
+            with self.subTest(args=args):
+                self.reset()
+                self.unconfirmed()
+                self.assertEqual(self.cli("confirm", "DEC-2", *args)[0], 0)
+                self.assert_held("DEC-1", "대체됨", "자동 정산이 한 전이가 아님")
+
+    def test_confirmed_after_automatic_attempt_failed_is_left_for_review(self):
+        with mock.patch.object(rows, "verify_owner_quote", return_value={"ok": False, "why": "원문 없음"}):
+            self.cand(1, "b", "번복", "DEC-1")
+        self.assertEqual(self.cli("confirm", "DEC-2", "--quote", "새 규칙으로 바꾼다")[0], 0)
+        self.assert_held("DEC-1", "대체됨", "자동 정산이 한 전이가 아님")
+
+    def test_transition_logged_by_older_version_comes_back(self):
+        self.cand(1, "b", "번복", "DEC-1")
+        self.con.execute("UPDATE changelog SET kind='로컬 행 대체됨(정산)' WHERE kind='로컬 행 대체됨(확정)'")
+        self.con.execute("DELETE FROM changelog WHERE kind LIKE '로컬 행 유효(%'")
+        self.retract(1)
+        self.assertEqual(self.props("DEC-1")["상태"], "유효")
+
+    def test_todo_finished_by_hand_is_left_for_review(self):
+        self.cand(1, "d", "할 일 끝남", "TSK-5")
+        evidence = self.props("TSK-5")["끝남 근거"]
+        local.update(self.con, "TSK-5", {"상태": "열림"}, "갱신(gh:재열림)")
+        self.assertEqual(self.cli("done", "TSK-5", "--evidence", evidence)[0], 0)
+        self.assert_held("TSK-5", "끝남", "자동 정산이 한 전이가 아님")
+
+    def test_review_names_the_actual_reason(self):
+        self.cand(1, "b", "번복", "DEC-1")
+        self.con.execute("DELETE FROM changelog WHERE page_id='DEC-1'")
+        self.assert_held("DEC-1", "대체됨", "변경 이력에 그 전이가 없음")
+        self.reset()
+        self.cand(1, "b", "번복", "DEC-1")
+        self.cand(2, "e", "번복", "DEC-2")
+        self.assert_held("DEC-1", "대체됨", "DEC-3 이(가) 다시 대체함")
+        self.reset()
+        self.cand(1, "b", "번복", "DEC-1")
+        self.assertEqual(self.cli("set-axis", "DEC-1", "backend")[0], 0)
+        self.assert_held("DEC-1", "대체됨", "그 뒤 고친 행")
+
     def test_chain(self):
         for segs in ((1,), (1, 2), (2, 1), None):
             with self.subTest(segs=segs):
-                for table in ("records", "candidates", "changelog"):
-                    self.con.execute("DELETE FROM " + table)
-                mkdec(self.con, "DEC-1", {"제목": "옛 규칙", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01"})
+                self.reset()
                 self.cand(1, "b", "번복", "DEC-1")
                 self.cand(2, "e", "번복", "DEC-2")
                 if segs:
