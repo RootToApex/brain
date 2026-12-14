@@ -50,17 +50,20 @@ def make(con, c, day=None):
     root = bdir(c)
     d = os.path.join(root, day)
     os.makedirs(root, exist_ok=True)
-    _drop_stale(root)
     stage = tempfile.mkdtemp(prefix=".%s.new-" % day, dir=root)
     try:
         db_p = os.path.join(stage, "record.db")
         dst = sqlite3.connect(db_p)
         try:
             con.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # 백업 DB 는 -wal·-shm 없이 파일 하나로 둔다
             dst.row_factory = sqlite3.Row
             snap = snapshot(dst)
         finally:
             dst.close()
+        for ext in ("-wal", "-shm"):  # 전환 뒤 남는 빈 보조 파일
+            if os.path.exists(db_p + ext):
+                os.remove(db_p + ext)
         txt = json.dumps(snap, ensure_ascii=False, indent=0)
         with open(os.path.join(stage, "records.json"), "w", encoding="utf-8") as f:
             f.write(txt)
@@ -80,6 +83,7 @@ def make(con, c, day=None):
             raise
         if old:
             shutil.rmtree(old, ignore_errors=True)
+        _drop_stale(root)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -129,22 +133,30 @@ def check_manifest(bpath):
     jp, mp = _paths(bpath)
     with open(jp, "rb") as f:
         raw = f.read()
-    snap = json.loads(raw.decode("utf-8"))
+    try:
+        snap = json.loads(raw.decode("utf-8"))
+        counts = {db: len(v) for db, v in snap["dbs"].items()}
+        deleted = len(snap["deleted"])
+    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        return "손상", ["records.json 을 읽을 수 없음: %s: %s" % (type(e).__name__, e)]
     try:
         with open(mp, encoding="utf-8") as f:
             man = json.load(f)
+        if not isinstance(man, dict):
+            raise ValueError("명세가 객체가 아님")
     except FileNotFoundError:
         return "없음", []
+    except ValueError as e:
+        return "손상", ["manifest.json 이 비었거나 깨짐: %s" % e]
     problems = []
     status = "없음"
     if man.get("records_sha1"):
         status = "일치" if hashlib.sha1(raw).hexdigest() == man["records_sha1"] else "불일치"
         if status == "불일치":
             problems.append("records.json 지문이 명세와 다름")
-    counts = {db: len(v) for db, v in snap["dbs"].items()}
     if "counts" in man and man["counts"] != counts:
         problems.append("행 수가 명세와 다름 %s != %s" % (counts, man["counts"]))
-    if "deleted" in man and man["deleted"] != len(snap["deleted"]):
+    if "deleted" in man and man["deleted"] != deleted:
         problems.append("삭제 이력 수가 명세와 다름")
     return status, problems
 
@@ -177,8 +189,10 @@ def restore_local(bpath, target_db):
 
 def verify(bpath, con):
     """백업 ↔ 복원본 대조(행·속성·관계·근거·본문). 관계는 표시 ID 가 복원본 안에 있어야 이어진 것. → 보고 dict."""
-    snap = load(bpath)
     fingerprint, problems = check_manifest(bpath)
+    if fingerprint == "손상":
+        return {"ok": False, "fingerprint": fingerprint, "manifest_problems": problems}
+    snap = load(bpath)
     rep = {"fingerprint": fingerprint, "manifest_problems": problems, "extra": [], "deleted_missing": [],
            "deleted_extra": [], "rows": 0, "rows_ok": 0, "props_diff": [], "missing": [], "relations": 0, "relations_ok": 0,
            "relations_dangling": [], "evidence": 0, "evidence_ok": 0, "bodies": 0, "bodies_ok": 0}

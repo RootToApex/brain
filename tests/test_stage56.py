@@ -223,6 +223,48 @@ class TBackup(Base):
         self.assertFalse(rep["ok"])
         self.assertEqual((rep["extra"], rep["deleted_missing"], rep["deleted_extra"]), (["TSK-7"], ["n1"], ["n2"]))
 
+    def test_backup_folder_has_three_files_and_db_opens_alone(self):
+        self._fill()
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        self.assertEqual(sorted(os.listdir(d)), ["manifest.json", "record.db", "records.json"])
+        with closing(sqlite3.connect(os.path.join(d, "record.db"))) as db:
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM records").fetchone()[0], 3)
+        self.assertEqual(sorted(os.listdir(d)), ["manifest.json", "record.db", "records.json"])
+
+    def test_previous_generation_survives_failed_make_after_crash_mid_publish(self):
+        self._fill()
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        root = backup.bdir(self.c)
+        hidden = os.path.join(root, ".2026-10-12.old-crash")
+        os.makedirs(hidden)
+        os.rename(d, os.path.join(hidden, "prev"))  # 공개 도중 죽어 날짜 폴더가 없다
+        old = time.time() - 7200
+        os.utime(hidden, (old, old))
+        with mock.patch.object(backup.json, "dump", side_effect=OSError("중단")):
+            with self.assertRaises(OSError):
+                backup.make(self.con, self.c, day="2026-10-12")
+        self.assertTrue(os.path.exists(os.path.join(hidden, "prev", "records.json")))
+        backup.make(self.con, self.c, day="2026-10-12")  # 성공한 뒤에야 낡은 작업 폴더를 지운다
+        self.assertEqual(os.listdir(root), ["2026-10-12"])
+
+    def test_empty_or_broken_manifest_is_refused_with_reason(self):
+        self._fill()
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        for text in ("", "{깨짐", "[]"):
+            with open(os.path.join(d, "manifest.json"), "w", encoding="utf-8") as f:
+                f.write(text)
+            status, problems = backup.check_manifest(d)
+            self.assertEqual(status, "손상")
+            self.assertIn("manifest.json", problems[0])
+            with self.assertRaisesRegex(ValueError, "manifest.json"):
+                backup.restore_local(d, os.path.join(self.tmp, "m.db"))
+        with open(os.path.join(d, "records.json"), "w", encoding="utf-8") as f:
+            f.write("")
+        with self.assertRaisesRegex(ValueError, "records.json"):
+            backup.restore_local(d, os.path.join(self.tmp, "m.db"))
+        self.assertFalse(backup.verify(d, self.con)["ok"])
+
     def test_prune_keeps_daily_weekly_monthly(self):
         root = os.path.join(self.tmp, "bk")
         import datetime
