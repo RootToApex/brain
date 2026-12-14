@@ -80,6 +80,7 @@ class TWriteGuard(Base):
         with mock.patch.object(notion, "run_notion", run), self.assertRaises(notion.NotionError) as caught:
             notion.relay(self.c, notion.T_CREATE, ARGS)
         self.assertEqual((caught.exception.kind, caught.exception.uncertain), (notion.WRITE_DENIED, False))
+        self.assertIn("승인한 인자와 달라 실행하지 않음", str(caught.exception))  # 훅이 죽어서 막힌 것과 구분된다
         executed = {"name": notion.T_CREATE, "input": ARGS, "result": "{}", "is_error": False}
         with mock.patch.object(notion, "run_notion", return_value=self.denied(ARGS, executed)), \
                 self.assertRaises(notion.NotionError) as caught:

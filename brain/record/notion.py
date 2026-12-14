@@ -81,7 +81,7 @@ def _write_result(r, tool, args, calls):
     if not uses and not calls:
         raise NotionError("호출 안 됨", "도구를 부르지 않음")
     if len(uses) == len(r["calls"]) and all(x["is_error"] and _HOOK_BLOCK.match(x["result"]) for x in r["calls"]):
-        raise NotionError(WRITE_DENIED, "모델이 인자를 바꿔 호출해 실행 전에 막음", calls=calls)
+        raise NotionError(WRITE_DENIED, r["calls"][0]["result"][:300], calls=calls)
     if uses != [tool] or len(calls) != 1 or r["denials"]:
         raise NotionError("쓰기 호출 불일치", "요청한 도구 한 건의 결과를 확인할 수 없음", uncertain=True, calls=calls)
     call = calls[0]
