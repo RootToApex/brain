@@ -13,7 +13,7 @@ from unittest import mock
 
 import brain
 from brain import record
-from brain.record import __main__ as cli, extract, history, importer, local, notion, rows
+from brain.record import __main__ as cli, extract, github, history, importer, local, notion, rows
 from brain.record.db import tx
 from tests.test_record import Base, line, mkdec, write_tr
 
@@ -386,3 +386,35 @@ class RetractRestores(CliBase):
         self.retract(1)
         self.assertEqual(self.props("DEC-1")["상태"], "유효")
         self.assertNotIn("대체된 결정", self.props("DEC-1"))
+
+
+class GithubLookupRace(CliBase):
+    def sync(self, edit):
+        """조회 응답이 오기 전에 edit 를 한다."""
+        local.create(self.con, "todo", {"제목": "배포", "상태": "열림", "근거": "x", "끝남 기준": "PR #7 머지",
+                                        "GitHub 이슈·PR": "https://github.com/o/r/pull/7"}, display_id="TSK-5")
+
+        def runner(cmd):
+            edit()
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "MERGED", "closed": True, "mergedAt": "t"}), "")
+        return github.sync_github(self.con, self.c, runner=runner)
+
+    def test_edit_during_lookup_is_kept_and_rechecked_next_time(self):
+        edits = []
+
+        def edit():
+            if not edits:
+                edits.append(local.update(self.con, "TSK-5", {"끝남 기준": "PR #8 머지"}))
+        st = self.sync(edit)
+        row = local.get(self.con, "TSK-5")
+        self.assertEqual((row["status"], local.props(row)["끝남 기준"]), ("열림", "PR #8 머지"))
+        self.assertNotIn("끝남 근거", local.props(row))
+        self.assertEqual((st["갱신"], st["바뀐 행 건너뜀"]), (0, 1))
+        st = github.sync_github(self.con, self.c, runner=lambda cmd: subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"state": "MERGED", "closed": True, "mergedAt": "t"}), ""))
+        self.assertEqual(st["갱신"], 1)
+        self.assertIn("pull/8", local.props(local.get(self.con, "TSK-5"))["끝남 근거"])
+
+    def test_unchanged_row_is_updated(self):
+        self.assertEqual(self.sync(lambda: None)["갱신"], 1)
+        self.assertEqual(local.get(self.con, "TSK-5")["status"], "끝남")

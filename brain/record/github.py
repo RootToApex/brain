@@ -71,11 +71,12 @@ def decide(row_props, gs, runner=None):
 
 
 def sync_github(con, c, runner=None):
-    """로컬 할 일 중 GitHub 링크가 있는 행 → 상태 비교 → 바뀐 것만 로컬 원본 갱신(노션 호출 없음)."""
+    """로컬 할 일 중 GitHub 링크가 있는 행 → 상태 비교 → 바뀐 것만 로컬 원본 갱신(노션 호출 없음).
+    조회를 기다리는 사이 고친 행은 옛 기준으로 낸 판정이라 쓰지 않고 다음 조회로 넘긴다."""
     from .rows import enqueue
     from .send import allow_ids
     ids = allow_ids(con, c)
-    stats = {"조회": 0, "실패": 0, "갱신": 0, "검토": 0}
+    stats = {"조회": 0, "실패": 0, "갱신": 0, "검토": 0, "바뀐 행 건너뜀": 0}
     for r in [dict(x) for x in con.execute("SELECT * FROM records WHERE db='todo'")]:
         p = json.loads(r["props"] or "{}")
         url = p.get("GitHub 이슈·PR")
@@ -99,11 +100,16 @@ def sync_github(con, c, runner=None):
             continue  # 상태가 그대로 — 사본 문구만 다른 것으로 호출하지 않는다
         if why:
             review(up, why, nxt="GitHub 결과와 끝남 기준을 대조해 끝남·미실행 종결·중복·대체 판정")
-            stats["검토"] += 1
         key = "gh:%s:%s:%s" % (r["page_id"], up["GitHub 상태 사본"], up.get("상태", ""))
         with tx(con):
+            now = con.execute("SELECT props FROM records WHERE page_id=?", (r["page_id"],)).fetchone()
+            if now is None or now["props"] != r["props"]:
+                stats["바뀐 행 건너뜀"] += 1
+                continue
             enqueue(con, c, key, "update", "todo", r["page_id"], up, None, None, ids)
             if ev:
                 changelog(con, ev, r["page_id"], {"github": gs})
         stats["갱신"] += 1
+        if why:
+            stats["검토"] += 1
     return stats
