@@ -95,7 +95,7 @@ while :; do
   show_changes
   NEW=$(mktemp "$S.XXXXXX")
   cp "$TMP" "$NEW"
-  chmod "$(stat -f %Lp "$S" 2>/dev/null || stat -c %a "$S")" "$NEW"
+  chmod "$(stat -L -f %Lp "$S" 2>/dev/null || stat -L -c %a "$S")" "$NEW"
   if cmp -s "$SNAP" "$S"; then
     mv "$NEW" "$S"
     NEW=""

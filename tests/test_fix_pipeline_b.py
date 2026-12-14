@@ -289,6 +289,18 @@ class ShellB(Base):
         self.assertEqual(len(list((home / ".claude" / "backups").rglob("settings.json.pre-record-hooks-*"))), 1)
 
     @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
+    def test_hook_registration_keeps_permission_of_linked_settings(self):
+        home, _, _, env = self._install_env()
+        target = Path(self.tmp) / "real-settings.json"
+        target.write_text("{}")
+        target.chmod(0o600)
+        settings = home / ".claude" / "settings.json"
+        settings.symlink_to(target)
+        result = self._register(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+
+    @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
     def test_hook_registration_keeps_setting_added_by_another_writer(self):
         home, fake_bin, _, env = self._install_env()
         settings = home / ".claude" / "settings.json"
