@@ -2,6 +2,8 @@
 모델·노션 호출은 전부 가짜. 실제 POLICY.md·노션·~/.claude 를 건드리지 않는다."""
 import tests  # 공통 기본 저장 경로 격리: brain 모듈보다 먼저 불러온다.
 import io
+import sqlite3
+from contextlib import closing
 import json
 import os
 import sys
@@ -153,6 +155,73 @@ class TBackup(Base):
         self.assertFalse(rep["ok"])
         self.assertEqual(rep["missing"], ["DEC-1"])
         self.assertTrue(rep["relations_dangling"])
+
+    def test_make_builds_json_and_db_from_one_snapshot(self):
+        self._fill()
+        live = self.con
+
+        class Proxy:
+            def __getattr__(self, name):
+                return getattr(live, name)
+
+            def backup(self, dst):
+                local.create(live, "todo", {"제목": "백업 도중 추가", "근거": "u9"}, display_id="TSK-9")
+                live.backup(dst)
+
+        d, _ = backup.make(Proxy(), self.c, day="2026-10-12")
+        with closing(sqlite3.connect(os.path.join(d, "record.db"))) as db:
+            in_db = {r[0] for r in db.execute("SELECT page_id FROM records")}
+        in_json = {r["page_id"] for rows in backup.load(d)["dbs"].values() for r in rows}
+        self.assertEqual(in_json, in_db)
+        self.assertIn("TSK-9", in_json)
+
+    def test_interrupted_remake_keeps_previous_generation_whole(self):
+        self._fill()
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        before = {n: open(os.path.join(d, n), "rb").read() for n in os.listdir(d)}
+        local.create(self.con, "todo", {"제목": "새 할 일", "근거": "u4"}, display_id="TSK-2")
+        with mock.patch.object(backup.json, "dump", side_effect=OSError("중단")):
+            with self.assertRaises(OSError):
+                backup.make(self.con, self.c, day="2026-10-12")
+        self.assertEqual({n: open(os.path.join(d, n), "rb").read() for n in os.listdir(d)}, before)
+        self.assertEqual(os.listdir(backup.bdir(self.c)), ["2026-10-12"])
+        d2, _ = backup.make(self.con, self.c, day="2026-10-12")
+        self.assertEqual(d2, d)
+        self.assertEqual(backup.load(d)["counts"], {"decision": 2, "todo": 2})
+        self.assertEqual(os.listdir(backup.bdir(self.c)), ["2026-10-12"])
+
+    def test_damaged_backup_is_refused_and_old_format_still_restores(self):
+        self._fill()
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        snap = backup.load(d)
+        snap["dbs"]["todo"].pop()
+        with open(os.path.join(d, "records.json"), "w", encoding="utf-8") as f:
+            json.dump(snap, f, ensure_ascii=False)
+        self.assertEqual(backup.check_manifest(d)[0], "불일치")
+        with self.assertRaisesRegex(ValueError, "명세"):
+            backup.restore_local(d, os.path.join(self.tmp, "bad.db"))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "bad.db")))
+        # 옛 형식(명세 없음)은 복원되고 지문 없음을 알린다
+        d, _ = backup.make(self.con, self.c, day="2026-10-13")
+        os.remove(os.path.join(d, "manifest.json"))
+        con2, n = backup.restore_local(d, os.path.join(self.tmp, "old.db"))
+        self.assertEqual(n, 3)
+        rep = backup.verify(d, con2)
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(rep["fingerprint"], "없음")
+
+    def test_verify_catches_extra_rows_and_deleted_history_both_ways(self):
+        self._fill()
+        self.con.execute("INSERT INTO notion_deleted(page_id,db,title,props,deleted_at,last_seen) VALUES('n1','decision','t','{}','a','b')")
+        d, _ = backup.make(self.con, self.c, day="2026-10-12")
+        con2, _ = backup.restore_local(d, os.path.join(self.tmp, "r.db"))
+        self.assertTrue(backup.verify(d, con2)["ok"])
+        local.create(con2, "todo", {"제목": "복원본에만", "근거": "u"}, display_id="TSK-7")
+        con2.execute("DELETE FROM notion_deleted")
+        con2.execute("INSERT INTO notion_deleted(page_id,db,title,props,deleted_at,last_seen) VALUES('n2','decision','t','{}','a','b')")
+        rep = backup.verify(d, con2)
+        self.assertFalse(rep["ok"])
+        self.assertEqual((rep["extra"], rep["deleted_missing"], rep["deleted_extra"]), (["TSK-7"], ["n1"], ["n2"]))
 
     def test_prune_keeps_daily_weekly_monthly(self):
         root = os.path.join(self.tmp, "bk")
