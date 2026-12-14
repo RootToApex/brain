@@ -189,3 +189,30 @@ class OwnerQuoteSession(CliBase):
         self.collect_all()  # 같은 UUID 는 먼저 본 세션 B 로만 저장된다
         write_tr(self.tmp, "C.jsonl", [line("b1", "user", self.QUOTE, sid="C")])
         self.assertEqual(self.rec("C")["status"], "유효")
+
+
+class ExplicitTarget(CliBase):
+    def setUp(self):
+        super().setUp()
+        mkdec(self.con, "DEC-1", {"제목": "DEC-900 관련 조사", "상태": "유효", "축": "ACME", "date:날짜:start": "2026-10-01",
+                                  "기록 키": "k1"})
+        self.con.execute("INSERT INTO candidates(req_key,kind,src_uuid,data,status) VALUES('k1','결정','m1','{}','행됨')")
+
+    def test_missing_id_does_not_fall_back_to_title(self):
+        write_tr(self.tmp, "S1.jsonl", [line("u1", "user", "새 방식으로 간다")])
+        code, _, _ = self.cli("rec", "결정", "--title", "새 방식", "--content", "새 방식", "--evidence", "오너 말", "--axis", "ACME",
+                              "--quote", "새 방식으로 간다", "--decider", "오너", "--session", "S1", "--supersedes", "DEC-900", "--no-wake")
+        self.assertEqual(code, 0)
+        old, new = local.get(self.con, "DEC-1"), local.get(self.con, "DEC-2")
+        self.assertEqual((old["status"], new["status"]), ("유효", "미확정"))
+        self.assertIn("DEC-900", json.loads(new["props"])["검토 사유"])
+        self.assertNotIn("대체한 결정", json.loads(new["props"]))
+
+    def test_missing_id_is_not_replaced_by_message_reference(self):
+        for related, expected in (("DEC-900 (m1)", None), ("P-abcd1234", None), ("900", None), ("m1", "DEC-1"), ("관련 조사", "DEC-1")):
+            with self.subTest(related=related):
+                props = {}
+                target = rows.resolve_target(self.con, "번복", {"related": related, "_related_uuid": "m1"}, props)
+                self.assertEqual(target and target["page_id"], expected)
+                if not expected:
+                    self.assertIn(related, props["검토 사유"])

@@ -382,23 +382,32 @@ def _copy_rows(con, db):
     return lrows(con, db)
 
 
-def find_target(con, related):
-    """번복·철회 대상: 표시 ID(DEC-12 / D-12 / 12), 노션 시절 P-xxxxxxxx, 또는 제목 일치 하나일 때만."""
-    if not related:
-        return None
-    rows = _copy_rows(con, "decision")
+def _target_ids(related):
+    """대상 글에 적힌 ID → (노션 페이지 끝 8자리, 표시 ID). 없으면 None."""
     pm = re.search(r"P-([0-9a-f]{8})", related)
-    if pm:
-        hit = [r for r in rows if (r.get("notion_page_id") or "").replace("-", "").endswith(pm.group(1))]
-        if len(hit) == 1:
-            return hit[0]
     # 한글 조사와 붙은 표시 ID는 허용하고 영문 식별자에 들어간 D는 제외한다.
     m = re.search(r"(?<![A-Za-z0-9_])(?:DEC|D)-\s*(\d+)(?![A-Za-z0-9_])", related)
     m = m or re.fullmatch(r"\s*(\d+)\s*", related)
-    if m:
-        hit = [r for r in rows if r["display_id"] == "DEC-%s" % m.group(1)]
+    return pm and pm.group(1), m and "DEC-%s" % m.group(1)
+
+
+def find_target(con, related):
+    """번복·철회 대상: 표시 ID(DEC-12 / D-12 / 12), 노션 시절 P-xxxxxxxx, 또는 제목 일치 하나일 때만.
+    ID 를 적었으면 그 행만 본다 — 없는 ID 를 제목에서 찾지 않는다."""
+    if not related:
+        return None
+    rows = _copy_rows(con, "decision")
+    page, did = _target_ids(related)
+    if page:
+        hit = [r for r in rows if (r.get("notion_page_id") or "").replace("-", "").endswith(page)]
         if len(hit) == 1:
             return hit[0]
+    if did:
+        hit = [r for r in rows if r["display_id"] == did]
+        if len(hit) == 1:
+            return hit[0]
+    if page or did:
+        return None
     hit = [r for r in rows if related.strip() and related.strip() in (r["title"] or "")]
     return hit[0] if len(hit) == 1 else None
 
@@ -570,7 +579,7 @@ def resolve_target(con, kind, data, props):
     if kind not in ("번복", "철회") and not (kind == '결정' and data.get('supersedes')):
         return None
     target = find_target(con, data.get("related"))
-    if not target and data.get("_related_uuid"):
+    if not target and data.get("_related_uuid") and not any(_target_ids(data.get("related") or "")):
         target = local_target(con, data["_related_uuid"], data.get("related") or "")
     if not target:
         review(props, "번복·철회 대상 모호(%s)" % (data.get("related") or "-"))
