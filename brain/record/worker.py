@@ -296,9 +296,12 @@ def _run(c, no_sync, extract, send):
             csince = min(since, rcfg(c)["since"]) if rcfg(c)["enabled"] and rcfg(c).get("since") else since
             n, errs, bad = collect(con, c, csince)
             made = segment(con, c)
-            res.update({"new_messages": n, "parse_errors": errs, "segments_made": made})
-            if errs:
-                stage_err(con, "수집", "파서 실패", "%d줄(건수 미확인) %s" % (errs, bad[:3]))
+            unreadable = sum(isinstance(e, str) for _, e in bad)
+            res.update({"new_messages": n, "parse_errors": errs, "unreadable_files": unreadable, "segments_made": made})
+            if bad:
+                parts = (["파서 실패 %d줄(건수 미확인)" % errs] if errs else []) + (
+                    ["못 읽은 파일 %d개" % unreadable] if unreadable else [])
+                stage_err(con, "수집", "파서 실패" if errs else "읽기 실패", "%s %s" % (" · ".join(parts), bad[:3]))
             else:
                 stage_ok(con, "수집", "새 메시지 %d · 새 구간 %d" % (n, made))
         except Exception as e:

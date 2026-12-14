@@ -66,7 +66,7 @@ class BadLineStaysInItsLine(Base):
                 raise PermissionError(13, "거부", p)
             return open(p, *args, **kw)
         with mock.patch.object(collect, "open", side_effect=deny, create=True):
-            self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 1, [(path, "PermissionError")]))
+            self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 0, [(path, "PermissionError")]))
         self.assertEqual(collect.collect(self.con, self.c, SINCE), (1, 0, []))
 
     def test_broken_surrogate_in_an_identifier_is_counted_and_next_file_is_collected(self):
@@ -79,6 +79,19 @@ class BadLineStaysInItsLine(Base):
                 finally:
                     os.remove(path)
 
+    def test_worker_reports_unreadable_files_apart_from_bad_lines(self):
+        c = dict(self.c, since=SINCE, llm_extract=False)
+        for bad, kind, detail in (([("a", 2)], "파서 실패", "파서 실패 2줄"),
+                                  ([("a", "PermissionError")], "읽기 실패", "못 읽은 파일 1개"),
+                                  ([("a", 2), ("b", "PermissionError")], "파서 실패", "파서 실패 2줄(건수 미확인) · 못 읽은 파일 1개")):
+            with self.subTest(bad):
+                lines = sum(e for _, e in bad if isinstance(e, int))
+                with mock.patch.object(collect, "collect", return_value=(0, lines, bad)):
+                    res = worker.run(c, no_sync=True, send=False)
+                self.assertEqual((res["parse_errors"], res["unreadable_files"]), (lines, len(bad) - bool(lines)))
+                state = self.con.execute("SELECT err_kind, detail FROM worker_state WHERE stage='수집'").fetchone()
+                self.assertEqual(state["err_kind"], kind)
+                self.assertTrue(state["detail"].startswith(detail), state["detail"])
 
     def test_database_error_is_not_hidden_as_a_bad_line(self):
         write_tr(self.tmp, "a.jsonl", [line("a", "user", "말")])

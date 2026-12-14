@@ -1039,7 +1039,7 @@ def cmd_review(a, c):
 def _worker_exit_code(c, result, started):
     if result.get("skip"):
         return 3
-    if (any(result.get(k) for k in ("parse_errors", "extract_failed", "send_failed", "record_vectors_error",
+    if (any(result.get(k) for k in ("parse_errors", "unreadable_files", "extract_failed", "send_failed", "record_vectors_error",
                                    "conv_index_error"))
             or _has_refusals(result.get("rows", {})) or _has_refusals(result.get("publish", {}))
             or result.get("auth", "claude.ai") != "claude.ai"):

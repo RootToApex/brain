@@ -273,13 +273,13 @@ def link_captures(con, m):
 
 
 def collect(con, c, since):
+    """→ (새 메시지 수, 파서 실패 줄 수, [(파일, 파서 실패 줄 수 또는 읽기 오류 이름)])."""
     tot_new = tot_err = 0
     bad = []
     for p in list_files(c):
         try:
             n, e = scan_file(con, c, p, since)
         except OSError as error:  # 못 읽은 파일은 지점을 옮기지 않아 다음 회차에 다시 읽는다. DB 오류는 그대로 올린다
-            tot_err += 1
             bad.append((p, type(error).__name__))
             continue
         tot_new += n
