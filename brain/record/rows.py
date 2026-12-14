@@ -7,7 +7,7 @@ import json
 import re
 
 from . import now_iso, parse_ts, today
-from .check import mask_secrets
+from .check import find_masked, mask_secrets
 from .db import bump, changelog, tx
 from .local import props as row_props
 from ..text import jaccard, trigrams
@@ -1106,10 +1106,32 @@ def owner_messages(con, c, session=None, uuid=None, n=None, skipped=None):
     return out
 
 
+def match_owner_quote(msgs, quote, masked=False):
+    """msgs = [(uuid, 본문, ts, session)] 중 인용이 든 첫 메시지 → dict(ok, uuid, start, end, quote, session, ts, why) 또는 None.
+    masked=True 면 모델이 본 가린 본문(check.mask_secrets)에서 찾고(check.find_masked — 가려진 글자가 걸리면 여러 메시지를 통틀어
+    원문이 한 가지일 때만), 돌려주는 인용은 그 위치의 원문이다. 4글자 미만 인용('해')은 가린 글자와 무관하므로 원문에서 본다."""
+    q = _ws(quote)
+    if masked and len(q) >= 4:
+        hit = find_masked([(mask_secrets(text or ""), text or "") for _, text, _, _ in msgs], quote, loose_ws=True)
+        if hit is None:
+            return None
+        n, a, b, raw = hit
+        mu, _, ts, sid = msgs[n]
+        return {"ok": True, "uuid": mu, "start": a, "end": b, "quote": raw, "session": sid, "ts": ts, "why": ""}
+    for mu, text, ts, sid in msgs:
+        t = _ws(text)
+        hit = (q == t or q.rstrip(".!?~ ") == t.rstrip(".!?~ ")) if len(q) < 4 else (q in t)
+        if hit:
+            match = re.search(r"\s+".join(re.escape(w) for w in quote.strip().split()), text or "")
+            a, b = match.span() if match else (0, len(text or ""))
+            return {"ok": True, "uuid": mu, "start": a, "end": b, "quote": (text or "")[a:b],
+                    "session": sid, "ts": ts, "why": ""}
+    return None
+
+
 def verify_owner_quote(con, c, quote, session=None, uuid=None, masked=False):
     """인용이 오너 원문 메시지에 실제로 있나. → dict(ok, uuid, start, end, session, ts, why).
-    4글자 미만 인용('해')은 메시지 전체가 그 말일 때만 맞다고 본다.
-    masked=True 면 모델이 본 가린 본문(check.mask_secrets)에서 찾고, 돌려주는 인용은 그 위치의 원문이다."""
+    4글자 미만 인용('해')은 메시지 전체가 그 말일 때만 맞다고 본다. masked 는 match_owner_quote 참고."""
     if not (session or uuid):
         return {"ok": False, "why": "--session 또는 --message-uuid 가 필요"}
     q = _ws(quote)
@@ -1122,15 +1144,9 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None, masked=False):
         if skipped:
             why += ". 수집 제외 프로젝트의 원문은 조회하지 않는다"
         return {"ok": False, "why": why}
-    for mu, text, ts, sid in msgs:
-        seen = mask_secrets(text) if masked else text
-        t = _ws(seen)
-        hit = (q == t or q.rstrip(".!?~ ") == t.rstrip(".!?~ ")) if len(q) < 4 else (q in t)
-        if hit:
-            match = re.search(r"\s+".join(re.escape(w) for w in quote.strip().split()), seen or "")
-            a, b = match.span() if match else (0, len(text or ""))
-            return {"ok": True, "uuid": mu, "start": a, "end": b, "quote": (text or "")[a:b],
-                    "session": sid, "ts": ts, "why": ""}
+    found = match_owner_quote(msgs, quote, masked)
+    if found:
+        return found
     return {"ok": False, "why": "인용이 %s 오너 메시지 %d개에 없음" % ("지정한" if uuid else "최근", len(msgs))}
 
 

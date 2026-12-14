@@ -16,7 +16,7 @@ import os
 import re
 
 from . import now_iso, today
-from .check import mask_secrets
+from .check import find_masked, mask_secrets
 from .claude import ClaudeError, run_extract as _run_extract
 from .db import changelog, meta_get, meta_set, tx
 
@@ -115,7 +115,7 @@ def judge_notes(con, c, cost_box, model=None, limit=40, batch=5):
             txt = p.get("근거", "") + " " + (r["body"] or "")
             uu = re.findall(r"메시지 ([0-9A-Za-z-]{2,})", txt) + UUID_RX.findall(txt)
             src = source_window(con, uu[0]) if uu else ""
-            fields = mask_secrets("\n".join("%s: %s" % (k, p.get(k)) for k in ("제목", "종류", "내용", "증상", "원인", "해결법", "결과") if p.get(k)))
+            fields = "\n".join("%s: %s" % (k, p.get(k)) for k in ("제목", "종류", "내용", "증상", "원인", "해결법", "결과") if p.get(k))
             items.append("### 초안 %s\n%s\n--- 원문 구간\n%s" % (r["page_id"], fields, src or "(원문 없음)"))
         try:
             out, meta = run_extract(JUDGE_PROMPT.format(items="\n\n".join(items)), JUDGE_SCHEMA, model, c["claude_timeout_sec"], c=c)
@@ -211,12 +211,13 @@ def _pieces(msgs, n, skip=None):
 
 
 def _original_quote(m, quote, offset):
-    """모델이 가려진 본문에서 옮긴 인용을 그 위치의 원문으로 되돌린다. 인용이 없으면 조각 앞 200자(원문)."""
+    """모델이 가린 본문에서 옮긴 인용을 그 위치의 원문으로 되돌린다(조각 시작 offset 부터 찾는다). 못 찾으면 모델이 준 그대로,
+    인용이 없으면 조각 앞 200자(원문)."""
     raw = m["text"] or ""
     q = quote or ""
-    i = mask_secrets(raw).find(q) if q else -1
-    if i >= 0:
-        return raw[i:i + len(q)]
+    hit = find_masked([(mask_secrets(raw), raw)], q, offset)
+    if hit:
+        return hit[3]
     return q or raw[offset:offset + 200]
 
 
@@ -499,7 +500,7 @@ def judge_pending(con, c, cost_box, model=None, limit=None, batch=5):
         for r, u, win in part:
             p = json.loads(r["props"] or "{}")
             items.append("### 결정 %s\n제목: %s\n내용: %s\n사유(왜 미확정): %s\n--- 원문 구간\n%s" % (
-                r["page_id"], mask_secrets(r["title"]), mask_secrets(p.get("내용") or "")[:500],
+                r["page_id"], r["title"], mask_secrets(p.get("내용") or "")[:500],
                 mask_secrets(p.get("검토 사유") or "")[:200], _fmt_window(win, u)))
         try:
             out, meta = run_extract(PENDING_PROMPT.format(items="\n\n".join(items)), PENDING_SCHEMA, model, c["claude_timeout_sec"], c=c)
@@ -547,18 +548,13 @@ def judge_pending(con, c, cost_box, model=None, limit=None, batch=5):
 
 def owner_quote_in_window(con, c, quote, win):
     """모델이 댄 오너의 말이 원문 구간의 오너 메시지 중 하나에 실제로 있나 → 대조 결과(dict, ok=True) 또는 None.
-    대조는 rows.verify_owner_quote(오너 인용 대조 공통 함수)가 한다 — 4글자 미만은 메시지 전체가 그 말일 때만."""
-    from .rows import verify_owner_quote
+    대조는 rows.match_owner_quote(오너 인용 대조 공통 함수)가 구간의 오너 메시지 전체를 놓고 한다 — 4글자 미만은 메시지 전체가 그 말일 때만."""
+    from .rows import match_owner_quote, owner_messages
     q = _norm_ws(quote)
     if not q:
         return None
-    for w in win:
-        if w["role"] != "user":
-            continue
-        v = verify_owner_quote(con, c, q, uuid=w["uuid"], masked=True)
-        if v.get("ok"):
-            return v
-    return None
+    msgs = [m for w in win if w["role"] == "user" for m in owner_messages(con, c, uuid=w["uuid"])]
+    return match_owner_quote(msgs, q, masked=True)
 
 
 def make_valid(con, c, r, quote, decider, ver, reason, st=None):
@@ -713,7 +709,7 @@ def judge_dups(con, c, cost_box, model=None, limit=None, batch=5):
             for tag, r in (("A", a), ("B", b)):
                 p = json.loads(r["props"] or "{}")
                 u = record_source(con, r)
-                blk.append("[%s] %s %s\n내용: %s\n--- 원문 구간\n%s" % (tag, r["page_id"], mask_secrets(r["title"]), mask_secrets(p.get("내용") or "")[:400],
+                blk.append("[%s] %s %s\n내용: %s\n--- 원문 구간\n%s" % (tag, r["page_id"], r["title"], mask_secrets(p.get("내용") or "")[:400],
                                                                    _fmt_window(window_messages(con, u, 2, 2), u, 1500) if u else "(원문 없음)"))
             items.append("\n".join(blk))
         try:
@@ -789,7 +785,7 @@ def judge_axes(con, c, cost_box, model=None, limit=None, batch=8):
                 folder = os.path.basename(os.path.dirname(f["file"] or "")) if f else ""
             p = json.loads(r["props"] or "{}")
             items.append("### %s [%s]\n제목: %s\n내용: %s\n작업 폴더: %s%s\n--- 원문 구간\n%s" % (
-                r["page_id"], r["db"], mask_secrets(r["title"]), mask_secrets(p.get("내용") or p.get("해결법") or p.get("다음 행동") or "")[:300], folder or "-",
+                r["page_id"], r["db"], r["title"], mask_secrets(p.get("내용") or p.get("해결법") or p.get("다음 행동") or "")[:300], folder or "-",
                 (" (힌트: %s)" % fa[folder]) if folder in fa else "", _fmt_window(win, u, 1500) if win else "(원문 없음)"))
         try:
             out, meta = run_extract(AXIS_PROMPT.format(axes=hints, items="\n\n".join(items)), AXIS_SCHEMA, model, c["claude_timeout_sec"], c=c)

@@ -16,7 +16,7 @@ import json
 import os
 
 from . import EXTRACT_VER, KINDS, now_iso, parse_ts, today
-from .check import mask_secrets
+from .check import find_masked, mask_secrets
 from .claude import ClaudeError, run_extract
 from .db import bump, meta_get, meta_set, tx
 from .search_text import CONTRACT as SEARCH_TEXT_CONTRACT, MAX_CHARS as SEARCH_TEXT_MAX_CHARS
@@ -252,15 +252,14 @@ def locate(con, unit, quote):
     못 찾으면 단위 전체 + 표시(인용은 모델이 준 그대로)."""
     r = con.execute("SELECT text FROM messages WHERE uuid=?", (unit["uuid"],)).fetchone()
     raw = r["text"] if r else ""
-    full = mask_secrets(raw)
+    texts = [(mask_secrets(raw), raw)]
     q = (quote or "").strip()
-    i = full.find(q, unit["start"]) if q else -1
-    if i >= 0 and i < unit["end"]:
-        return i, i + len(q), True, raw[i:i + len(q)]
-    head = q[:40]
-    i = full.find(head, unit["start"]) if head else -1
-    if i >= 0 and i < unit["end"]:
-        return i, min(len(full), i + len(q)), False, quote or ""
+    hit = find_masked(texts, q, unit["start"], unit["end"])
+    if hit:
+        return hit[1], hit[2], True, hit[3]
+    hit = find_masked(texts, q[:40], unit["start"], unit["end"])
+    if hit:
+        return hit[1], min(len(raw), hit[1] + len(q)), False, quote or ""
     return unit["start"], unit["end"], False, quote or ""
 
 

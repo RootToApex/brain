@@ -42,7 +42,7 @@ def generate(n=30, seed=42, chunks=None):
     picked = pick_files(chunks, n, seed)
     items = []
     for i, (r, cs) in enumerate(picked):
-        items.append("[%d]\n%s\n%s" % (i, mask_secrets(r["description"]), mask_secrets(cs[0]["text"])[:500]))
+        items.append("[%d]\n%s\n%s" % (i, r["description"], mask_secrets(cs[0]["text"])[:500]))
     prompt = ("아래는 사용자의 메모 파일 %d개다. 각 메모에 대해, 사용자가 그 메모를 찾으려고 검색창에 칠 법한 "
               "한국어 질문 1개를 만들어라. 규칙: 메모에 나온 핵심 단어·고유명사·파일명을 거의 쓰지 말고 "
               "일상적인 다른 표현으로 돌려 말할 것. 한 문장.\n"

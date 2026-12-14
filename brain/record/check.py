@@ -31,6 +31,15 @@ import re
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+_PEM_HEAD = r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
+_PEM_END = r"-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
+_PEM_GAP = r"(?:[ \t>]|\r?\n|\\[nrt])"  # 공백·인용 기호·줄바꿈(글자 그대로의 \n·\r·\t 포함)
+_PEM_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash|Cipher)[ \t]*:[ \t]*[\x20-\x21\x23-\x5b\x5d-\x7e]*"
+_PEM_LONG = r"=?[A-Za-z0-9+/]{16,}={0,2}"
+_PEM_TAIL = r"=?[A-Za-z0-9+/]{1,15}={0,2}(?=[ \t>]*(?:\r?\n|\\[nrt]|-----END|[\"']|\Z))"
+_PEM = ("%s(?:%s*(?:%s|%s))*(?:%s*%s)?(?:%s*%s)?"
+        % (_PEM_HEAD, _PEM_GAP, _PEM_FIELD, _PEM_LONG, _PEM_GAP, _PEM_TAIL, _PEM_GAP, _PEM_END))
+
 SECRET_PATTERNS = [
     ("aws-access-key", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
     ("github-pat", r"\bghp_[0-9A-Za-z]{36}\b"),
@@ -44,8 +53,8 @@ SECRET_PATTERNS = [
     ("gcp-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("stripe-key", r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}\b"),
     ("notion-token", r"\b(?:secret_[A-Za-z0-9]{43}|ntn_[A-Za-z0-9]{40,})\b"),
-    # PEM 개인키: 머리줄만이 아니라 BEGIN~END 블록 전체(본문 Base64 포함, END 가 없으면 끝까지)
-    ("private-key", r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----|\Z)"),
+    # PEM 개인키: 머리줄 + 열쇠 모양 본문(긴 Base64 덩어리·마지막 짧은 덩어리·줄바꿈·들여쓰기·머리 칸) + 있으면 끝줄. 보통 문장이 나오면 멈춘다
+    ("private-key", _PEM),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     ("generic-assignment", r"(?i)\b(?:api[_-]?key|secret|token|passw(?:or)?d|access[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/=]{16,}"),
     # 한국어 키워드 할당: "비번: …", "비밀번호는 …", "토큰 = …", "API 키: …". 값은 영숫자·기호 한 덩어리(비번류 6자+·숫자 포함, 키·토큰 12자+)
@@ -76,6 +85,31 @@ def mask_secrets(text):
     for _, rx in _SECRET_RX:
         text = rx.sub(lambda m: re.sub(r"\S", "*", m.group(0)), text)
     return text
+
+
+def find_masked(texts, quote, lo=0, hi=None, loose_ws=False):
+    """가린 본문에서 모델이 옮긴 인용을 찾는다. texts = [(가린 글, 원문)](글자 수가 같다). lo 이상·hi 미만에서 시작하는 것만 본다.
+    → (글 번호, 시작, 끝, 그 위치의 원문) 또는 None. loose_ws 면 공백 모양이 달라도 같은 말로 본다.
+    맞은 구간에 가려진 글자가 하나라도 있으면 별표와 공백을 뺀 글자가 4자 이상이고, 후보 전체에서 맞는 원문이 한 가지뿐일 때만 인정한다
+    (모양이 같은 별표가 다른 비밀이 든 자리에 맞는 것을 막는다). 가려진 글자가 없으면 첫 번째를 그대로 돌려준다."""
+    q = (quote or "").strip()
+    if not q:
+        return None
+    rx = re.compile(r"\s+".join(re.escape(w) for w in q.split()) if loose_ws else re.escape(q))
+    hits = []
+    for n, (masked, raw) in enumerate(texts):
+        for m in rx.finditer(masked, lo):
+            if hi is not None and m.start() >= hi:
+                break
+            a, b = m.span()
+            hits.append((n, a, b, raw[a:b], masked[a:b] != raw[a:b]))
+    if not hits:
+        return None
+    if any(h[4] for h in hits):
+        letters = sum(1 for ch in q if ch != "*" and not ch.isspace())
+        if letters < 4 or len({h[3] for h in hits}) != 1:
+            return None
+    return hits[0][:4]
 
 
 def _norm_id(s):
