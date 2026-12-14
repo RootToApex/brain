@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from itertools import chain
 
 from . import DATA, load_config
-from .embed import private_makedirs, private_open, restrict_files, restrict_store_files
+from .embed import is_local_url, local_json, private_makedirs, private_open, restrict_files, restrict_store_files
 from .text import tokenize
 
 CONV_DIR = os.path.join(DATA, "conv")
@@ -858,11 +858,7 @@ def ce_cfg(cfg=None):
 
 
 def _http_json(url, body=None, timeout=5):
-    import urllib.request
-    req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
-                                 {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.loads(r.read())
+    return local_json(url, body, timeout)
 
 
 def ce_alive(rc):
@@ -884,6 +880,8 @@ def ce_server_cmd(rc):
 def ce_server_start(cfg=None, wait=True, *, started=None):
     """llama-server 를 떼어 띄운다(이미 살아 있으면 그대로). → 준비됐나."""
     rc = ce_cfg(cfg)
+    if not is_local_url(rc["url"]):
+        return False
     if ce_alive(rc):
         return True
     if not os.path.exists(os.path.expanduser(rc["model"])):

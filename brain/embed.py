@@ -54,14 +54,42 @@ def normalize(v):
     return [x / n for x in v]
 
 
+LOCAL_HOSTS = ("127.0.0.1", "::1", "localhost")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError("로컬 모델 서버가 다른 곳으로 리디렉션함: %s" % newurl)
+
+
+# 환경의 프록시 설정도 타지 않는다(본문이 로컬 밖으로 나가지 않게)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+
+
+def is_local_url(url):
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(url)
+        return parts.scheme in ("http", "https") and parts.hostname in LOCAL_HOSTS
+    except ValueError:
+        return False
+
+
+def local_json(url, body=None, timeout=5):
+    """로컬 모델 서버(127.0.0.1·::1·localhost)에만 JSON 을 보낸다. 이름 조회 없이 주소 문자열로 판정하고 리디렉션은 거부한다."""
+    if not is_local_url(url):
+        raise ValueError("로컬 모델 서버 주소만 허용: %s" % url)
+    req = urllib.request.Request(url, json.dumps(body).encode() if body is not None else None,
+                                 {"Content-Type": "application/json"})
+    with _LOCAL_OPENER.open(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
 def ollama_embed(texts, cfg=None, timeout=None):
     """ollama /api/embed 호출 → 정규화된 벡터 리스트. 실패 시 예외."""
     url = _opt(cfg, "url", "http://localhost:11434") + "/api/embed"
-    body = json.dumps({"model": _opt(cfg, "model", "bge-m3"), "input": texts,
-                       "keep_alive": _opt(cfg, "keep_alive", "30m")}).encode()
-    req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout or _opt(cfg, "timeout_sec", 120)) as r:
-        out = json.loads(r.read())["embeddings"]
+    body = {"model": _opt(cfg, "model", "bge-m3"), "input": texts, "keep_alive": _opt(cfg, "keep_alive", "30m")}
+    out = local_json(url, body, timeout or _opt(cfg, "timeout_sec", 120))["embeddings"]
     if len(out) != len(texts):
         raise RuntimeError("임베딩 개수 불일치")
     _validate_vectors(out)
