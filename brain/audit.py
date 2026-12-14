@@ -691,6 +691,9 @@ def run(transcript, since=None, max_items=40, runner=None, now=None):
 
     cands = [candidates(it, corpus, chunks, cfg, a) for it in items]
     sess_mem = session_memory_files(transcript, first_timestamp(transcript))
+    if sess_mem:  # 색인에서 빠진 메모는 전문도 보내지 않는다
+        indexed = {os.path.realpath(p) for p, _ in collect(cfg)}
+        sess_mem = [p for p in sess_mem if os.path.realpath(p) in indexed]
     session_list = "\n".join("- (구간 %s) [%s] %s" % (it.get("seg", "?"), it.get("kind", "?"), it["content"])
                              for it in items)
     bs = max(1, int(a["judge_batch"]))
