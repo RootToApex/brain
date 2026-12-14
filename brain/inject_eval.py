@@ -12,7 +12,7 @@ from itertools import product
 from . import load_config
 from .conv import parse_rerank
 from .record.hooks import relevant_pool
-from .record.inject_vec import (candidate_order, select_result, semantic_relevant, rerank_candidates,
+from .record.inject_vec import (candidate_order, cap_final, select_result, semantic_relevant, rerank_candidates,
                                 W_DEFAULTS, W_GATE_KEYS, wide_options, gate_result, wide_document,
                                 wide_query, _ce_scores)
 from .record.vectors import load_record_store, projection_config
@@ -152,7 +152,7 @@ def _item(q, rows, bm25, result, setting):
     ce_scores = result.get('ce_scores') if not result.get('ce_fallback') else None
     ce_order = sorted(ce_scores or {}, key=lambda i: (-ce_scores[i], i))
     ce_positions = {i: n + 1 for n, i in enumerate(ce_order)}
-    indices = select_result(bm25, result, setting)
+    indices = cap_final(select_result(bm25, result, setting), result['maximum'])
     ids = [rows[i]['display_id'] for i in indices]
     gold = set(q['gold_any'])
     allowed = set(q['allowed_ids'])

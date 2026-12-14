@@ -34,6 +34,27 @@ class InjectMaximumTests(unittest.TestCase):
                     self.assertFalse(result['fallback'])
                     self.assertEqual(result['indices'], list(range(maximum)))
 
+    def test_eval_replay_drops_gold_that_the_hook_would_cut(self):
+        from brain.inject_eval import _item
+        rows = [dict(display_id='R%d' % i) for i in range(4)]
+        bm25 = [(4, i) for i in range(4)]
+        cosines = [0.9, 0.8, 0.7, 0.6]
+        question = dict(id='q', q='질문', label='positive', gold_any=['R3'], allowed_ids=['R3'], forbidden_ids=[])
+        setting = dict(candidate='B', threshold=0.55)
+        result = dict(fallback=False, cosines=cosines, indices=[], lexical_indices=[], reason='selected', sec=0.0,
+                      generation=1, min_score=3.0, maximum=3)
+        item = _item(question, rows, bm25, result, setting)
+        self.assertEqual(item['ids'], ['R0', 'R1', 'R2'])
+        self.assertFalse(item['hit'])
+        # 훅이 실제로 보내는 결과와 같은 행이다.
+        cfg = dict(record=dict(inject_max=3, inject_candidate='B', inject_threshold=0.55))
+        computed = dict(indices=[], cosines=cosines, lexical_indices=[])
+        with patch('brain.record.inject_vec._compute', return_value=computed):
+            hook = semantic_relevant(rows, cfg, '질문', bm25)
+        self.assertEqual([rows[i]['display_id'] for i in hook['indices']], item['ids'])
+        result['maximum'] = 4
+        self.assertTrue(_item(question, rows, bm25, result, setting)['hit'])
+
     def test_w_and_bm25_fallback_respect_maximum(self):
         cfg = dict(record=dict(inject_candidate='W', inject_max=3))
         with patch('brain.record.inject_vec._wide_relevant', return_value=dict(indices=list(range(5)))):

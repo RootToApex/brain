@@ -77,6 +77,11 @@ def final_indices(indices, lexical_indices=()):
     return list(dict.fromkeys(list(indices) + list(lexical_indices)))[:5]
 
 
+def cap_final(indices, maximum):
+    """훅이 실제로 내보내는 최종 상한. 평가 재생도 같은 함수를 거친다."""
+    return indices[:maximum]
+
+
 def select_result(bm25, result, setting):
     if result['fallback'] or setting['candidate'] == 'W':
         return result['indices']
@@ -382,6 +387,6 @@ def semantic_relevant(rows, cfg, prompt, bm25, store=None, embed_fn=None,
             result.update(computed, fallback=False, reason='selected' if computed['indices'] else 'abstain')
         except Exception as exc:
             result['reason'] = type(exc).__name__ + ':' + str(exc)
-    result['indices'] = result['indices'][:rc.get('inject_max', 5)]
+    result['indices'] = cap_final(result['indices'], rc.get('inject_max', 5))
     result['sec'] = clock() - start
     return result
