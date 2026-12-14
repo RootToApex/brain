@@ -4,7 +4,8 @@
 # 시각·이벤트 한 줄을 남긴다 — brain-rec status 가 읽어 보인다.
 FAIL="${BRAIN_HOOK_FAIL_FILE:-$HOME/.local/state/brain/hook-fail.txt}"
 ERR=$(mktemp "${TMPDIR:-/tmp}/rec-hook.XXXXXX" 2>/dev/null) || ERR=/dev/null
-PYTHONPATH="${BRAIN_ROOT:-/Users/dev/Developer/projects/brain}" /usr/bin/python3 -m brain.record.hooks "$1" 2>"$ERR"
+ROOT="${BRAIN_ROOT:-$(cd "$(dirname "$0")/../.." && pwd -P)}"
+PYTHONPATH="$ROOT" /usr/bin/python3 -m brain.record.hooks "$1" 2>"$ERR"
 rc=$?
 if [ "$rc" -ne 0 ]; then
   mkdir -p "$(dirname "$FAIL")" 2>/dev/null

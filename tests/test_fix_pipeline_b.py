@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import subprocess
 from unittest import mock, skipUnless
 
@@ -209,17 +210,29 @@ class ConfigGitB(Base):
 
 
 class ShellB(Base):
-    @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
-    def test_hook_registration_deduplicates_all_five_and_is_idempotent(self):
-        settings = Path(self.tmp) / "settings.json"
-        candidate = Path(self.tmp) / "candidate.json"
-        bak = Path(self.tmp) / "backups"
+    def _install_env(self):
+        """HOME 을 임시 폴더로 바꾸고 launchctl 을 기록만 하는 가짜로 바꾼 환경."""
+        home = Path(self.tmp) / "home"
+        (home / ".claude").mkdir(parents=True)
         fake_bin = Path(self.tmp) / "bin"
         fake_bin.mkdir()
-        diff = fake_bin / "diff"
-        diff.write_text('#!/bin/sh\ncp "$3" "$CANDIDATE"\n')
-        diff.chmod(0o755)
-        hook = "/Users/dev/Developer/projects/brain/ops/hooks/rec-hook.sh"
+        calls = Path(self.tmp) / "launchctl.log"
+        fake = fake_bin / "launchctl"
+        fake.write_text('#!/bin/sh\necho "$@" >> "%s"\n' % calls)
+        fake.chmod(0o755)
+        env = dict(os.environ, HOME=str(home), TMPDIR=self.tmp, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        for name in ("SETTINGS", "BACKUP_DIR"):
+            env.pop(name, None)
+        return home, fake_bin, calls, env
+
+    def _register(self, env, *args):
+        return subprocess.run(["/bin/sh", str(OPS / "register-hooks.sh"), *args], env=env, capture_output=True, text=True)
+
+    @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
+    def test_hook_registration_deduplicates_all_five_and_is_idempotent(self):
+        home, _, calls, env = self._install_env()
+        settings = home / ".claude" / "settings.json"
+        hook = str(OPS / "hooks" / "rec-hook.sh")
         events = {"SessionStart": "session-start", "UserPromptSubmit": "prompt", "PostToolUse": "ask-answer",
                   "ConfigChange": "config-change", "SessionEnd": "session-end"}
         unrelated = {"type": "command", "command": "echo fixture"}
@@ -229,27 +242,102 @@ class ShellB(Base):
             wrapped = dict(cmd, command="/bin/sh " + cmd["command"])
             matcher = {"matcher": "AskUserQuestion"} if event == "PostToolUse" else {}
             hooks[event] = [dict(matcher, hooks=[wrapped, unrelated]), dict(matcher, hooks=[cmd, wrapped])]
-        settings.write_text(json.dumps({"hooks": hooks, "other": 1}))
-        env = dict(os.environ, SETTINGS=str(settings), BACKUP_DIR=str(bak), CANDIDATE=str(candidate),
-                   TMPDIR=self.tmp, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"])
+        hidden = "fixture-hidden-value-9731"
+        settings.write_text(json.dumps({"hooks": hooks, "other": 1, "env": {"TOKEN": hidden}}, separators=(",", ":")))
+        settings.chmod(0o600)
 
-        def candidate_settings():
-            # dry-run 의 jq 결과를 임시 파일로 복사한다. 설치 단계는 시작하지 않는다.
-            subprocess.run(["/bin/sh", str(OPS / "register-hooks.sh"), "--dry-run"],
-                           check=True, env=env, capture_output=True, text=True)
-            return candidate.read_bytes()
+        # 미리보기는 아무것도 바꾸지 않고 설정 값을 출력하지 않는다. 옵션 위치와 무관하다.
+        before = settings.read_bytes()
+        for args in (("--dry-run",), ("x", "--dry-run")):
+            dry = self._register(env, *args)
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            self.assertNotIn(hidden, dry.stdout + dry.stderr)
+            self.assertEqual(settings.read_bytes(), before)
+            self.assertFalse(calls.exists())
+            self.assertFalse((home / "Library").exists())
+            self.assertFalse((home / ".claude" / "backups").exists())
 
-        first = candidate_settings()
-        data = json.loads(first)
-        self.assertEqual(data["other"], 1)
+        first = self._register(env)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertNotIn(hidden, first.stdout + first.stderr)
+        data = json.loads(settings.read_text())
+        self.assertEqual((data["other"], data["env"]), (1, {"TOKEN": hidden}))
         for event, arg in events.items():
             groups = data["hooks"][event]
             self.assertEqual([h["command"] for g in groups for h in g["hooks"]],
                              [unrelated["command"], "/bin/sh " + hook + " " + arg])
             if event == "PostToolUse":
                 self.assertTrue(all(g["matcher"] == "AskUserQuestion" for g in groups))
-        settings.write_bytes(first)
-        self.assertEqual(candidate_settings(), first)
+        self.assertEqual(stat.S_IMODE(settings.stat().st_mode), 0o600)
+        backups = list((home / ".claude" / "backups").rglob("settings.json.pre-record-hooks-*"))
+        self.assertEqual([b.read_bytes() for b in backups], [before])
+        # 설치한 plist 는 이 사본의 폴더와 지금의 HOME 을 가리킨다.
+        agents = home / "Library" / "LaunchAgents"
+        for name in ("com.dev.brain-record.plist", "com.dev.brain-record-review.plist"):
+            plist = (agents / name).read_text()
+            self.assertIn(str(OPS.parent), plist)
+            self.assertIn(str(home), plist)
+            self.assertNotIn("@ROOT@", plist + "@")
+            self.assertNotIn("/Users/dev/", plist.replace(str(OPS.parent), "").replace(str(home), ""))
+        self.assertIn("bootstrap", calls.read_text())
+
+        # 다시 실행해도 같다: 설정은 그대로, 새 백업 없음.
+        done = settings.read_bytes()
+        again = self._register(env)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(settings.read_bytes(), done)
+        self.assertEqual(len(list((home / ".claude" / "backups").rglob("settings.json.pre-record-hooks-*"))), 1)
+
+    @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
+    def test_hook_registration_keeps_setting_added_by_another_writer(self):
+        home, fake_bin, _, env = self._install_env()
+        settings = home / ".claude" / "settings.json"
+        settings.write_text('{"hooks":{},"first":1}')
+        # 첫 jq 실행 직후 다른 작성자가 무관한 설정 하나를 추가한다.
+        fake = fake_bin / "jq"
+        fake.write_text('#!/bin/sh\n'
+                        'if [ ! -e "%(m)s" ]; then : > "%(m)s"; "%(jq)s" "$@" || exit $?; '
+                        '"%(jq)s" \'. + {"added": 2}\' "%(s)s" > "%(s)s.w" && mv "%(s)s.w" "%(s)s"; exit 0; fi\n'
+                        'exec "%(jq)s" "$@"\n' % {"m": Path(self.tmp) / "jq-ran", "jq": shutil.which("jq"), "s": settings})
+        fake.chmod(0o755)
+        result = self._register(env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = json.loads(settings.read_text())
+        self.assertEqual((data["first"], data["added"]), (1, 2))
+        self.assertEqual(len(data["hooks"]), 5)
+        self.assertFalse(Path(str(settings) + ".brain-lock").exists())
+
+    def test_install_renders_plist_with_this_copy_and_current_home(self):
+        home, _, calls, env = self._install_env()
+        root = Path(self.tmp) / "copy"
+        shutil.copytree(OPS, root / "ops")
+        result = subprocess.run(["/bin/sh", str(root / "ops" / "install.sh")], env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        plist = (home / "Library" / "LaunchAgents" / "com.dev.brain-maintain.plist").read_text()
+        self.assertIn("<string>%s</string>" % root.resolve(), plist)
+        self.assertIn("%s/data/maintain/launchd.log" % root.resolve(), plist)
+        self.assertIn("<string>%s</string>" % home, plist)
+        self.assertNotIn("@", plist)
+        self.assertNotIn("/Users/dev", plist)
+        self.assertTrue((root / "data" / "maintain").is_dir())
+        self.assertIn("load", calls.read_text())
+
+    def test_hook_script_uses_modules_next_to_it(self):
+        root = Path(self.tmp) / "copy"
+        (root / "ops" / "hooks").mkdir(parents=True)
+        (root / "brain" / "record").mkdir(parents=True)
+        shutil.copy(OPS / "hooks" / "rec-hook.sh", root / "ops" / "hooks" / "rec-hook.sh")
+        (root / "brain" / "__init__.py").write_text("")
+        (root / "brain" / "record" / "__init__.py").write_text("")
+        (root / "brain" / "record" / "hooks.py").write_text(
+            "import sys\nfrom pathlib import Path\nPath(sys.argv[1] + '.ran').write_text(__file__)\n")
+        env = dict(os.environ, HOME=self.tmp, TMPDIR=self.tmp)
+        env.pop("BRAIN_ROOT", None)
+        marker = Path(self.tmp) / "marker"
+        result = subprocess.run(["/bin/sh", str(root / "ops" / "hooks" / "rec-hook.sh"), str(marker)],
+                                cwd=self.tmp, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(str(marker) + ".ran").read_text(), str(root.resolve() / "brain" / "record" / "hooks.py"))
 
     def test_usage_measure_stops_before_call_when_extraction_is_off_or_db_is_an_alias(self):
         root = Path(self.tmp) / "fixture"

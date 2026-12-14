@@ -12,13 +12,13 @@
     <string>--auto</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/dev/Developer/projects/brain</string>
+  <string>@ROOT@</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/Users/dev/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key>
-    <string>/Users/dev</string>
+    <string>@HOME@</string>
   </dict>
   <key>StartCalendarInterval</key>
   <dict>
@@ -28,8 +28,8 @@
     <integer>30</integer>
   </dict>
   <key>StandardOutPath</key>
-  <string>/Users/dev/Developer/projects/brain/data/maintain/launchd.log</string>
+  <string>@ROOT@/data/maintain/launchd.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/dev/Developer/projects/brain/data/maintain/launchd.log</string>
+  <string>@ROOT@/data/maintain/launchd.log</string>
 </dict>
 </plist>

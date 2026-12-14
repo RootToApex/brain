@@ -12,15 +12,15 @@
     <string>review</string>
   </array>
   <key>WorkingDirectory</key>
-  <string>/Users/dev/Developer/projects/brain</string>
+  <string>@ROOT@</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
-    <string>/Users/dev/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>@HOME@/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>HOME</key>
-    <string>/Users/dev</string>
+    <string>@HOME@</string>
     <key>PYTHONPATH</key>
-    <string>/Users/dev/Developer/projects/brain</string>
+    <string>@ROOT@</string>
   </dict>
   <key>StartCalendarInterval</key>
   <dict>
@@ -38,8 +38,8 @@
   <key>Nice</key>
   <integer>10</integer>
   <key>StandardOutPath</key>
-  <string>/Users/dev/.local/state/brain/launchd-record-review.log</string>
+  <string>@HOME@/.local/state/brain/launchd-record-review.log</string>
   <key>StandardErrorPath</key>
-  <string>/Users/dev/.local/state/brain/launchd-record-review.log</string>
+  <string>@HOME@/.local/state/brain/launchd-record-review.log</string>
 </dict>
 </plist>
