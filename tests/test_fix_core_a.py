@@ -14,6 +14,7 @@ from brain.record.db import connect, meta_set, tx
 
 PAGE = "11111111-1111-1111-1111-111111111111"
 URL = "https://app.notion.com/p/" + PAGE.replace("-", "")
+EDITED = "2000-01-01T00:00:00.000Z"  # 작업자 쓰기보다 이른 노션 편집 시각
 
 
 class CoreFixes(unittest.TestCase):
@@ -93,6 +94,7 @@ class CoreFixes(unittest.TestCase):
                     mock.patch.object(policy, "create_pages", side_effect=[
                         notion.NotionError("시간 초과", "결과 미확인", uncertain=True), [{"id": PAGE}]]) as create, \
                     mock.patch.object(notion, "rows_by_keys", side_effect=[[], [{"기록 키": key, "url": URL}]]) as lookup, \
+                    mock.patch.object(notion, "fetch_page", return_value={"edited": EDITED}), \
                     mock.patch.object(policy, "update_content") as content, mock.patch.object(policy, "update_page"):
                 ids = send.allow_ids(self.con, self.c)
                 with self.assertRaises(notion.NotionError):
@@ -125,9 +127,10 @@ class CoreFixes(unittest.TestCase):
     def test_copy_skips_rejected_hash_until_source_changes(self):
         path = self.policy_source()
         meta_set(self.con, "policy_page_id", PAGE)
+        meta_set(self.con, "policy_last_write", cli.now_iso())
         ids = send.allow_ids(self.con, self.c) | {PAGE.replace("-", "")}
         with mock.patch.object(policy, "build", return_value=(False, {}, [], {}, ["검사 거부"])) as build, \
-                mock.patch.object(notion, "fetch_page", return_value={}) as fetch:
+                mock.patch.object(notion, "fetch_page", return_value={"edited": EDITED}) as fetch:
             policy.run_all(self.con, self.c, ids, [])
             policy.run_all(self.con, self.c, ids, [])
             self.assertEqual((build.call_count, fetch.call_count), (1, 1))
@@ -144,7 +147,7 @@ class CoreFixes(unittest.TestCase):
         meta_set(self.con, "policy_page_id", PAGE)
         ids = send.allow_ids(self.con, self.c) | {PAGE.replace("-", "")}
         meta_set(self.con, "policy_review_sent", cli.now_iso())
-        with mock.patch.object(notion, "fetch_page", return_value={"props": {"검토": "확인 필요"}}) as fetch:
+        with mock.patch.object(notion, "fetch_page", return_value={"edited": EDITED, "props": {"검토": "확인 필요"}}) as fetch:
             policy.run_all(self.con, self.c, ids, [])
             self.assertEqual(fetch.call_count, 0)
             meta_set(self.con, "policy_review_sent", "2000-01-01T00:00:00.000Z")

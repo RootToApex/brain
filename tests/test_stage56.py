@@ -305,7 +305,7 @@ class TPolicy(Base):
         self.pol = os.path.join(self.tmp, "POLICY.md")
         with open(self.pol, "w") as f:
             f.write("# 정책\n\n## 1\n문단 하나.\n\n```\n코드\n\n안\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n## 2\n검토는 codex 가 한다. 다음 문장.\n")
-        self.c["policy"] = {"enabled": True, "path": self.pol, "chunk_chars": 20, "own_write_slack_sec": 60}
+        self.c["policy"] = {"enabled": True, "path": self.pol, "chunk_chars": 20}
 
     def test_split_md_respects_fence_and_table(self):
         text = open(self.pol).read()
@@ -375,7 +375,7 @@ class TPolicy(Base):
             f.write(P1 + "\n")
         with mock.patch.object(policy, "create_pages", return_value=[{"id": P1}]), \
                 mock.patch.object(policy, "relay", flaky), mock.patch.object(policy, "update_page"), \
-                mock.patch("brain.record.notion.fetch_page", return_value={"edited": None, "props": {}}):
+                mock.patch("brain.record.notion.fetch_page", return_value={"edited": "2000-01-01T00:00:00.000Z", "props": {}}):
             with self.assertRaises(notion.NotionError):
                 policy.run(self.con, self.c, send.allow_ids(self.con, self.c), [])
             self.assertTrue(meta_get(self.con, "policy_progress"))

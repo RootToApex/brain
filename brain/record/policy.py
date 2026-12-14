@@ -6,8 +6,8 @@
 - 원본은 POLICY.md. 노션 행은 한 방향 사본이다. 본문 맨 위에 'AI 관리 — 원본은 POLICY.md' 를 적는다.
 - 원본 해시가 바뀌면 작업자가 다시 게시한다(본문 전체 교체 → 나머지 덧붙이기. 중간에 끊기면 다음 실행이 처음부터).
 - 쓰기 직전 검사: 단어(codex|코덱스)가 든 문장은 바꿔 '요약' 표시 + 원문 생략(단어) + 원문 위치. 시크릿이 나오면 게시 안 함.
-- 덮기 직전에 페이지를 읽어(fetch) '마지막 편집'이 작업자 마지막 쓰기보다 늦으면 덮지 않고 확인 필요로 올린다.
-  오너가 검토를 '없음'으로 돌리면 다음 게시 때 원본으로 덮는다.
+- 덮기 직전에 페이지를 읽어(fetch) '마지막 편집'이 작업자 마지막 쓰기보다 늦으면 덮지 않고 확인 필요로 올린다(끊긴 게시를 이을 때도).
+  오너가 검토를 '없음'으로 돌리면 다음 게시 때 원본으로 덮는다. 편집 시각이나 검토 값을 읽지 못하면 덮지 않는다.
 """
 import hashlib
 import json
@@ -23,7 +23,7 @@ from .notion import T_UPDATE, NotionError, create_pages, relay, update_page
 KEY = "policy:ACME"
 REVIEW_RECHECK_SEC = 24 * 60 * 60
 DEFAULT = {"path": "~/docs/POLICY.md", "axis": "ACME", "chunk_chars": 8000, "model": "sonnet",
-           "title": "ACME POLICY.md 사본 (읽기 전용 · AI 관리)", "own_write_slack_sec": 180}
+           "title": "ACME POLICY.md 사본 (읽기 전용 · AI 관리)"}
 BLOG_DEFAULT = {"enabled": True, "globs": ["~/docs/blog/초안/*.md", "~/docs/blog/완성/*.md"],
                 "axis": "blog"}
 REPORT_DEFAULT = {"enabled": False, "axis": "notes", "files": []}
@@ -103,7 +103,7 @@ def pending(con, c):
         key = sp["key"]
         if meta_get(con, key + "_rejected_hash") == sha:
             continue
-        if meta_get(con, key + "_progress") or (meta_get(con, key + "_src_hash") != sha and review_due(con, key)):
+        if (meta_get(con, key + "_progress") or meta_get(con, key + "_src_hash") != sha) and review_due(con, key):
             out.append(sp)
     return out
 
@@ -175,15 +175,63 @@ def update_content(c, page_id, command, cost_box=None, **kw):
 
 
 def owner_edited(con, c, pid, cost_box, key="policy"):
-    """덮기 직전 확인: 페이지 '마지막 편집'이 작업자 마지막 쓰기보다 늦으면 누군가(오너) 고친 것. → (편집 시각 or None, 현재 속성)."""
+    """덮기 직전 확인: 페이지 '마지막 편집'이 작업자 마지막 쓰기보다 늦으면 누군가(오너) 고친 것. → (고쳐졌나, fetch 결과).
+    작업자 쓰기 시각은 노션 응답을 받은 뒤에 적으므로 우리 쓰기의 편집 시각은 그보다 이르다 — 여유 시간을 두지 않는다."""
     from .notion import fetch_page
     cur = fetch_page(c, pid, cost_box)
     last = meta_get(con, key + "_last_write")
-    a, b = parse_ts(cur.get("edited")), parse_ts(last)
-    slack = pcfg(c)["own_write_slack_sec"]
-    if a and b and a.timestamp() > b.timestamp() + slack:
-        return cur.get("edited"), cur.get("props") or {}
-    return None, cur.get("props") or {}
+    if not parse_ts(cur.get("edited")):
+        raise NotionError("편집 시각 못 읽음", "오너가 고쳤는지 확인할 수 없어 덮지 않음")
+    return not last or cur["edited"] > last, cur  # 둘 다 밀리초 UTC 글자. parse_ts 는 초 아래를 버려 같은 초의 편집을 놓친다
+
+
+def hold_for_owner(con, c, p, pid, cost_box, force=False):
+    """덮기 직전 관문. 오너가 고쳤거나 검토가 풀리지 않았으면 덮지 않는 이유(결과 dict), 덮어도 되면 None."""
+    K = p["key"]
+    waiting = {"owner_edit": meta_get(con, K + "_owner_edit"), "review": "대기(덮지 않음)"}
+    sent = meta_get(con, K + "_review_sent")
+    if sent:
+        if not force and not review_due(con, K):
+            return waiting
+        meta_set(con, K + "_review_checked", now_iso())
+    edited, cur = owner_edited(con, c, pid, cost_box, K)
+    if sent:
+        review = (cur.get("props") or {}).get("검토")
+        if review == "확인 필요":
+            return waiting
+        if review != "없음":
+            return dict(waiting, error="검토 값을 확인할 수 없음(%s) — 덮지 않음. 덮어도 되면 '없음'으로 둘 것" % review)
+        with tx(con):  # 오너가 검토를 내렸다 → 지금 본 편집까지는 덮어도 된다
+            for k in (K + "_owner_edit", K + "_review_sent", K + "_review_checked"):
+                con.execute("DELETE FROM meta WHERE k=?", (k,))
+            meta_set(con, K + "_last_write", cur["edited"])
+            changelog(con, p["kind"] + " 사본 검토 해제", pid, {"검토": review})
+        return None
+    if not edited:
+        return None
+    up = {"검토": "확인 필요", "검토 담당": "허브",
+          "검토 사유": "노션 사본이 작업자 쓰기 뒤에 고쳐짐(%s) — 원본(%s)과 다를 수 있음" % (cur["edited"], os.path.basename(p["path"])),
+          "검토 다음 행동": "고친 내용을 원본 md 에 반영할지 확인. 끝나면 검토를 '없음'으로 — 그다음 원본이 바뀔 때 다시 게시",
+          "date:검토 올린 날:start": today()}
+    update_page(c, pid, up, cost_box)
+    with tx(con):
+        meta_set(con, K + "_owner_edit", cur["edited"])
+        meta_set(con, K + "_last_write", now_iso())
+        meta_set(con, K + "_review_sent", now_iso())
+        changelog(con, p["kind"] + " 사본 확인 필요", pid, up)
+    return {"owner_edit": cur["edited"], "review": "올림"}
+
+
+def own_write(con, key, write, *args, **kw):
+    """사본 쓰기 하나. 끝난 시각, 또는 반영됐는지 모르게 끊긴 시각을 남긴다 — 그보다 늦은 편집만 오너 것으로 본다."""
+    try:
+        result = write(*args, **kw)
+    except NotionError as e:
+        if e.uncertain:
+            meta_set(con, key + "_last_write", now_iso())
+        raise
+    meta_set(con, key + "_last_write", now_iso())
+    return result
 
 
 def find_created(c, record_key, cost_box):
@@ -223,31 +271,10 @@ def run(con, c, ids, cost_box, force=False, spec=None):
     ds = c["notion"]["knowledge_ds"]
     if not allowed(ds, ids) or (pid and not allowed(pid, ids)):  # 아래의 모든 노션 읽기·쓰기보다 먼저
         return {"error": "대상 거부(허용 목록 밖)"}
-    if pid and not prog:  # 처음부터 다시 게시하는 경우만(중간에 끊긴 게시를 잇는 중이면 우리 쓰기가 마지막 편집이다)
-        sent = meta_get(con, K + "_review_sent")
-        if sent:
-            if not force and not review_due(con, K):
-                return {"owner_edit": meta_get(con, K + "_owner_edit"), "review": "대기(덮지 않음)"}
-            meta_set(con, K + "_review_checked", now_iso())
-        edited, cur = owner_edited(con, c, pid, cost_box, K)
-        if sent:
-            if cur.get("검토") == "확인 필요":
-                return {"owner_edit": meta_get(con, K + "_owner_edit"), "review": "대기(덮지 않음)"}
-            with tx(con):  # 오너가 검토를 내렸다 → 원본으로 다시 게시
-                for k in (K + "_owner_edit", K + "_review_sent", K + "_review_checked"):
-                    con.execute("DELETE FROM meta WHERE k=?", (k,))
-                changelog(con, p["kind"] + " 사본 검토 해제", pid, {"검토": cur.get("검토")})
-        elif edited:
-            up = {"검토": "확인 필요", "검토 담당": "허브", "검토 사유": "노션 사본이 작업자 쓰기 뒤에 고쳐짐(%s) — 원본(%s)과 다를 수 있음" % (edited, os.path.basename(p["path"])),
-                  "검토 다음 행동": "고친 내용을 원본 md 에 반영할지 확인. 끝나면 검토를 '없음'으로 — 그다음 원본이 바뀔 때 다시 게시",
-                  "date:검토 올린 날:start": today()}
-            update_page(c, pid, up, cost_box)
-            with tx(con):
-                meta_set(con, K + "_owner_edit", edited)
-                meta_set(con, K + "_last_write", now_iso())
-                meta_set(con, K + "_review_sent", now_iso())
-                changelog(con, p["kind"] + " 사본 확인 필요", pid, up)
-            return {"owner_edit": edited, "review": "올림"}
+    if pid:
+        held = hold_for_owner(con, c, p, pid, cost_box, force)
+        if held:
+            return held
     ok, props, chunks, flags, miss = build(c, text, sha, spec)
     if not ok:
         with tx(con):
@@ -263,7 +290,7 @@ def run(con, c, ids, cost_box, force=False, spec=None):
             recovered = bool(pid)
         if not pid:
             try:
-                out = create_pages(c, ds, [{"properties": props, "content": chunks[0]}], cost_box)
+                out = own_write(con, K, create_pages, c, ds, [{"properties": props, "content": chunks[0]}], cost_box)
                 pid = out[0]["id"] if out else None
                 if not pid:
                     raise NotionError("결과 없음", "사본 페이지 ID 를 확인할 수 없음", uncertain=True)
@@ -278,23 +305,22 @@ def run(con, c, ids, cost_box, force=False, spec=None):
             add_allowed(con, c, pid, p["title"])
             action = " 사본 생성 확인" if recovered else " 사본 생성"
             changelog(con, p["kind"] + action, pid, {"sha": sha[:12]})
+        if recovered:  # 만들어진 뒤 이번 실행까지 사이에 오너가 고쳤을 수 있다
+            held = hold_for_owner(con, c, p, pid, cost_box, force)
+            if held:
+                return held
     if existing or recovered:
-        update_content(c, pid, "replace_content", cost_box, new_str=chunks[0])
-    with tx(con):
-        meta_set(con, K + "_last_write", now_iso())
-        meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": 1, "n": len(chunks)}))
+        own_write(con, K, update_content, c, pid, "replace_content", cost_box, new_str=chunks[0])
+    meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": 1, "n": len(chunks)}))
     for i in range(1, len(chunks)):
-        update_content(c, pid, "insert_content", cost_box, content=chunks[i], position={"type": "end"})
-        with tx(con):
-            meta_set(con, K + "_last_write", now_iso())
-            meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": i + 1, "n": len(chunks)}))
+        own_write(con, K, update_content, c, pid, "insert_content", cost_box, content=chunks[i], position={"type": "end"})
+        meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": i + 1, "n": len(chunks)}))
     # 속성(근거·원문 생략)은 게시가 다 끝난 뒤에 — 원문 생략 표시를 지울 일도 있어 명시적으로 씀
     up = {"근거": props["근거"], "원문 생략": props.get("원문 생략", "__NO__"), "원문 생략 사유": props.get("원문 생략 사유", "")}
-    update_page(c, pid, up, cost_box)
+    own_write(con, K, update_page, c, pid, up, cost_box)
     from .send import AI_PROPS
     with tx(con):
         copy_upsert(con, "knowledge", pid, up, {k: v for k, v in up.items() if k in AI_PROPS})
-        meta_set(con, K + "_last_write", now_iso())
         meta_set(con, K + "_src_hash", sha)
         con.execute("DELETE FROM meta WHERE k IN (?,?)", (K + "_progress", K + "_rejected_hash"))
         con.execute("INSERT OR REPLACE INTO bodies(page_id,db,content,source,edited,fetched_at) VALUES(?,?,?,?,?,?)",

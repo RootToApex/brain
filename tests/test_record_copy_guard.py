@@ -68,3 +68,117 @@ class TCopyAllowlist(CopyBase):
                 self.assertEqual(self.writes, [])
                 fetch.assert_not_called()
         self.assertIsNone(meta_get(self.con, "policy_review_sent"))
+
+
+class TCopyOwnerEdit(CopyBase):
+    def last_write(self):
+        return meta_get(self.con, "policy_last_write")
+
+    def plus(self, seconds):
+        """마지막 작업자 쓰기에서 seconds 뒤의 노션 편집 시각."""
+        import datetime
+        t = datetime.datetime.strptime(self.last_write(), "%Y-%m-%dT%H:%M:%S.%fZ") + datetime.timedelta(seconds=seconds)
+        return t.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+    def interrupted(self):
+        """둘째 조각을 쓰다 끊긴 게시."""
+        self.fail_at = 2
+        with self.assertRaises(notion.NotionError):
+            self.run_copy()
+        self.fail_at = None
+        self.writes.clear()
+        self.assertTrue(meta_get(self.con, "policy_progress"))
+
+    def test_edit_soon_after_publish_is_kept(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        self.page["edited"] = self.plus(0.5)
+        self.assertEqual(self.run_copy()["review"], "올림")
+        self.assertEqual(self.writes, ["review"])
+
+    def test_own_write_is_not_an_owner_edit(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        self.page["edited"] = self.plus(-2)
+        self.assertIn("published", self.run_copy())
+
+    def test_edit_before_resume_is_kept(self):
+        self.interrupted()
+        self.page["edited"] = self.plus(60)
+        self.assertEqual(self.run_copy()["review"], "올림")
+        self.assertEqual(self.run_copy()["review"], "대기(덮지 않음)")
+        self.assertEqual(self.writes, ["review"])
+        self.assertEqual(policy.pending(self.con, self.c), [])  # 검토를 기다리는 동안 회차마다 다시 잡지 않는다
+
+    def test_resume_without_edit_republishes_from_the_start(self):
+        self.interrupted()
+        self.page["edited"] = self.plus(-1)  # 끊긴 쓰기가 노션에는 반영된 경우
+        self.assertIn("published", self.run_copy())
+        self.assertEqual(self.writes[0], "replace_content")
+
+    def test_recovered_page_edited_before_resume_is_kept(self):
+        self.fail_at = 1
+        with self.assertRaises(notion.NotionError):
+            self.run_copy()
+        self.fail_at = None
+        self.writes.clear()
+        self.page["edited"] = self.plus(60)
+        found = [{"기록 키": policy.KEY, "url": "https://app.notion.com/p/" + PAGE.replace("-", "")}]
+        with mock.patch.object(notion, "rows_by_keys", return_value=found):
+            self.assertEqual(self.run_copy()["review"], "올림")
+        self.assertEqual(self.writes, ["review"])
+
+    def test_page_without_a_recorded_write_goes_to_review(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        self.con.execute("DELETE FROM meta WHERE k='policy_last_write'")
+        self.assertEqual(self.run_copy()["review"], "올림")
+
+    def test_unreadable_edit_time_does_not_overwrite(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        for edited in (None, "", "어제"):
+            self.page["edited"] = edited
+            with self.subTest(edited), self.assertRaisesRegex(notion.NotionError, "편집 시각"):
+                self.run_copy()
+        self.assertEqual(self.writes, [])
+
+    def reviewed(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        self.page["edited"] = LATER
+        self.run_copy()
+        self.writes.clear()
+        meta_set(self.con, "policy_review_sent", OLD)
+
+    def test_only_an_explicit_release_allows_overwrite(self):
+        self.reviewed()
+        for props in ({}, {"검토": None}, {"검토": ""}, {"검토": "모르는 값"}):
+            with self.subTest(props):
+                self.page["props"] = props
+                self.con.execute("DELETE FROM meta WHERE k='policy_review_checked'")
+                self.assertIn("검토 값을 확인할 수 없음", self.run_copy()["error"])
+                self.assertEqual(self.writes, [])
+                self.assertTrue(meta_get(self.con, "policy_review_sent"))
+        self.page["props"] = {"검토": "없음"}
+        self.con.execute("DELETE FROM meta WHERE k='policy_review_checked'")
+        self.assertIn("published", self.run_copy())
+
+    def test_release_survives_a_failed_republish(self):
+        self.reviewed()
+        self.page["props"] = {"검토": "없음"}
+        with mock.patch.object(policy, "relay", side_effect=notion.NotionError("노션 호출 실패", "사용량 예산")), \
+                self.assertRaises(notion.NotionError):
+            self.run_copy()
+        self.assertIn("published", self.run_copy())
+
+    def test_failed_review_mark_is_tried_again(self):
+        self.publish()
+        self.source("바뀐 원본\n")
+        self.page["edited"] = self.plus(0.5)
+        self.fail_at = 1
+        with self.assertRaises(notion.NotionError):
+            self.run_copy()
+        self.fail_at = None
+        self.assertEqual(self.run_copy()["review"], "올림")
+        self.assertEqual(self.writes, ["review", "review"])
