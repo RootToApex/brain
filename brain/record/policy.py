@@ -16,7 +16,7 @@ import re
 import time
 
 from . import log, now_iso, parse_ts, today
-from .check import check_payload
+from .check import allowed, check_payload
 from .db import changelog, meta_get, meta_set, tx
 from .notion import T_UPDATE, NotionError, create_pages, relay, update_page
 
@@ -220,6 +220,9 @@ def run(con, c, ids, cost_box, force=False, spec=None):
         return {"rejected": sha[:12]}
     if not force and meta_get(con, K + "_src_hash") == sha and not prog:
         return {"same": sha[:12]}
+    ds = c["notion"]["knowledge_ds"]
+    if not allowed(ds, ids) or (pid and not allowed(pid, ids)):  # 아래의 모든 노션 읽기·쓰기보다 먼저
+        return {"error": "대상 거부(허용 목록 밖)"}
     if pid and not prog:  # 처음부터 다시 게시하는 경우만(중간에 끊긴 게시를 잇는 중이면 우리 쓰기가 마지막 편집이다)
         sent = meta_get(con, K + "_review_sent")
         if sent:
@@ -251,10 +254,6 @@ def run(con, c, ids, cost_box, force=False, spec=None):
             meta_set(con, K + "_rejected_hash", sha)
             changelog(con, p["kind"] + " 사본 검사 거부", pid, {"missing": miss})
         return {"error": "쓰기 직전 검사 거부: %s" % ", ".join(miss)}
-    ds = c["notion"]["knowledge_ds"]
-    from .check import allowed
-    if not allowed(ds, ids) or (pid and not allowed(pid, ids)):
-        return {"error": "대상 거부(허용 목록 밖)"}
     with tx(con):
         meta_set(con, K + "_progress", json.dumps({"sha": sha, "done": 0, "n": len(chunks)}))
     existing, recovered = bool(pid), False

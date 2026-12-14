@@ -125,29 +125,31 @@ class CoreFixes(unittest.TestCase):
     def test_copy_skips_rejected_hash_until_source_changes(self):
         path = self.policy_source()
         meta_set(self.con, "policy_page_id", PAGE)
+        ids = send.allow_ids(self.con, self.c) | {PAGE.replace("-", "")}
         with mock.patch.object(policy, "build", return_value=(False, {}, [], {}, ["검사 거부"])) as build, \
                 mock.patch.object(notion, "fetch_page", return_value={}) as fetch:
-            policy.run_all(self.con, self.c, [], [])
-            policy.run_all(self.con, self.c, [], [])
+            policy.run_all(self.con, self.c, ids, [])
+            policy.run_all(self.con, self.c, ids, [])
             self.assertEqual((build.call_count, fetch.call_count), (1, 1))
             self.assertEqual(self.con.execute("SELECT COUNT(*) FROM changelog").fetchone()[0], 1)
             self.assertEqual(policy.pending(self.con, self.c), [])
             with open(path, "a", encoding="utf-8") as f:
                 f.write("바뀐 본문\n")
-            policy.run_all(self.con, self.c, [], [])
+            policy.run_all(self.con, self.c, ids, [])
         self.assertEqual((build.call_count, fetch.call_count), (2, 2))
         self.assertEqual(self.con.execute("SELECT COUNT(*) FROM changelog").fetchone()[0], 2)
 
     def test_copy_waiting_review_polls_once_per_interval(self):
         self.policy_source()
         meta_set(self.con, "policy_page_id", PAGE)
+        ids = send.allow_ids(self.con, self.c) | {PAGE.replace("-", "")}
         meta_set(self.con, "policy_review_sent", cli.now_iso())
         with mock.patch.object(notion, "fetch_page", return_value={"props": {"검토": "확인 필요"}}) as fetch:
-            policy.run_all(self.con, self.c, [], [])
+            policy.run_all(self.con, self.c, ids, [])
             self.assertEqual(fetch.call_count, 0)
             meta_set(self.con, "policy_review_sent", "2000-01-01T00:00:00.000Z")
-            policy.run_all(self.con, self.c, [], [])
-            policy.run_all(self.con, self.c, [], [])
+            policy.run_all(self.con, self.c, ids, [])
+            policy.run_all(self.con, self.c, ids, [])
         self.assertEqual(fetch.call_count, 1)
 
     def test_word_rule_preserves_record_key_and_summarizes_text(self):
