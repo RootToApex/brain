@@ -1129,9 +1129,9 @@ def match_owner_quote(msgs, quote, masked=False):
     return None
 
 
-def verify_owner_quote(con, c, quote, session=None, uuid=None, masked=False):
+def verify_owner_quote(con, c, quote, session=None, uuid=None):
     """인용이 오너 원문 메시지에 실제로 있나. → dict(ok, uuid, start, end, session, ts, why).
-    4글자 미만 인용('해')은 메시지 전체가 그 말일 때만 맞다고 본다. masked 는 match_owner_quote 참고."""
+    4글자 미만 인용('해')은 메시지 전체가 그 말일 때만 맞다고 본다."""
     if not (session or uuid):
         return {"ok": False, "why": "--session 또는 --message-uuid 가 필요"}
     q = _ws(quote)
@@ -1144,7 +1144,7 @@ def verify_owner_quote(con, c, quote, session=None, uuid=None, masked=False):
         if skipped:
             why += ". 수집 제외 프로젝트의 원문은 조회하지 않는다"
         return {"ok": False, "why": why}
-    found = match_owner_quote(msgs, quote, masked)
+    found = match_owner_quote(msgs, quote)
     if found:
         return found
     return {"ok": False, "why": "인용이 %s 오너 메시지 %d개에 없음" % ("지정한" if uuid else "최근", len(msgs))}

@@ -375,6 +375,17 @@ class TSecrets(unittest.TestCase):
         self.assertIn("원문 생략", p["내용"])
         self.assertEqual(f["secret"], ["private-key"])
         self.assertTrue(check.find_secrets("-----BEGIN PRIVATE KEY-----\nMIIEvQ"))  # END 없이 잘린 블록도
+        lines = pem.split("\n")  # 가림은 열쇠 본문까지 덮고, 뒤에 오는 보통 문장은 남긴다
+        wraps = {"그대로": "%s", "이어 붙인 문자열": '  "%s\\n" +', "배열": "  '%s',", "주석": "# %s", "diff": "-%s", "줄 번호": "  12\t%s"}
+        for name, wrap in wraps.items():
+            for part in (lines, lines[:2], [lines[0], lines[1][:12]]):  # 끝줄이 있는 것, 잘린 것, 첫 줄부터 짧게 잘린 것
+                with self.subTest(name, part=len("".join(part))):
+                    masked = check.mask_secrets("\n".join(wrap % x for x in part) + "\n다음 결정은 유지한다")
+                    self.assertNotIn(lines[1][:12], masked)
+                    self.assertIn("다음 결정은 유지한다", masked)
+        masked = check.mask_secrets("%s 줄이 있으면 막는다. %s 줄도 같다" % (lines[0], lines[-1]))
+        self.assertNotIn(lines[0], masked)
+        self.assertIn("줄이 있으면 막는다", masked)
 
     def test_korean_keywords(self):
         for t in ("비번: hunter2abc", "비밀번호는 abc12345", "토큰 = abcdef1234567890", "API 키: AKz8x9y0zzzzzz"):

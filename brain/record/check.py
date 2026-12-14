@@ -33,12 +33,13 @@ import re
 # SOFTWARE.
 _PEM_HEAD = r"-----BEGIN[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
 _PEM_END = r"-----END[ A-Z0-9_-]{0,100}PRIVATE KEY(?: BLOCK)?-----"
-_PEM_GAP = r"(?:[ \t>]|\r?\n|\\[nrt])"  # 공백·인용 기호·줄바꿈(글자 그대로의 \n·\r·\t 포함)
+_PEM_GAP = r"(?:\\[nrt]|[^A-Za-z가-힣])"  # 줄바꿈(글자 그대로의 \n 포함)과 줄 앞뒤에 붙는 따옴표·쉼표·더하기·주석·줄 번호
 _PEM_FIELD = r"(?:Proc-Type|DEK-Info|Version|Comment|Charset|Hash|Cipher)[ \t]*:[ \t]*[\x20-\x21\x23-\x5b\x5d-\x7e]*"
-_PEM_LONG = r"=?[A-Za-z0-9+/]{16,}={0,2}"
-_PEM_TAIL = r"=?[A-Za-z0-9+/]{1,15}={0,2}(?=[ \t>]*(?:\r?\n|\\[nrt]|-----END|[\"']|\Z))"
-_PEM = ("%s(?:%s*(?:%s|%s))*(?:%s*%s)?(?:%s*%s)?"
-        % (_PEM_HEAD, _PEM_GAP, _PEM_FIELD, _PEM_LONG, _PEM_GAP, _PEM_TAIL, _PEM_GAP, _PEM_END))
+_PEM_LONG = r"[A-Za-z0-9+/]{16,}={0,2}"
+_PEM_TAIL = r"[A-Za-z0-9+/]{1,15}={0,2}(?=[ \t>]*(?:\r?\n|\\[nrt]|[\"']|\Z))"
+# 끝줄이 있으면 거기까지(사이에 한글이나 다른 머리줄이 있으면 열쇠가 아니라 언급이다), 없으면 열쇠 모양 덩어리가 이어지는 데까지
+_PEM = (r"%s(?:(?:(?!-----BEGIN)[^가-힣])*?%s|(?:%s*(?:%s|%s))*(?:%s*%s)?)"
+        % (_PEM_HEAD, _PEM_END, _PEM_GAP, _PEM_FIELD, _PEM_LONG, _PEM_GAP, _PEM_TAIL))
 
 SECRET_PATTERNS = [
     ("aws-access-key", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b"),
@@ -53,7 +54,7 @@ SECRET_PATTERNS = [
     ("gcp-api-key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("stripe-key", r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,}\b"),
     ("notion-token", r"\b(?:secret_[A-Za-z0-9]{43}|ntn_[A-Za-z0-9]{40,})\b"),
-    # PEM 개인키: 머리줄 + 열쇠 모양 본문(긴 Base64 덩어리·마지막 짧은 덩어리·줄바꿈·들여쓰기·머리 칸) + 있으면 끝줄. 보통 문장이 나오면 멈춘다
+    # PEM 개인키: 머리줄만이 아니라 본문까지, 뒤에 오는 보통 문장은 남긴다
     ("private-key", _PEM),
     ("jwt", r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
     ("generic-assignment", r"(?i)\b(?:api[_-]?key|secret|token|passw(?:or)?d|access[_-]?key)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9_\-+/=]{16,}"),
