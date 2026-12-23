@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tempfile
+import unicodedata
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,6 +64,24 @@ class T(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             paths = ["~/old-preview", "~/.claude/skills/_bak-old/"]
             self.assertEqual(M.broken_refs(" ".join(paths), home=td), paths)
+
+    def test_broken_refs_follow_names_with_spaces(self):
+        with tempfile.TemporaryDirectory() as td:
+            os.makedirs(os.path.join(td, "Pics", "Photos Library.lib", "originals"))
+            os.makedirs(os.path.join(td, "work", unicodedata.normalize("NFD", "초안 1:23")))
+            open(os.path.join(td, "work", "초안 1:23", "a.txt"), "w").close()
+            ok = "`~/Pics/Photos Library.lib/originals/<x>/<id>.heic` 와 `~/work/초안 1:23/a.txt` 는 있다. ~/work/초안 1:23에서 본다"
+            self.assertEqual(M.broken_refs(ok, home=td), [])
+            bad = "`~/Pics/Photos Library.lib/gone.txt` ~/Pics/Photos 앨범 ~/work/없음 1:23"
+            self.assertEqual(M.broken_refs(bad, home=td),
+                             ["~/Pics/Photos Library.lib/gone.txt", "~/Pics/Photos", "~/work/없음"])
+
+    def test_broken_refs_skip_other_account_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            text = "~/projects/app ~/.other/logs/log.jsonl ~/projects-old/x ~/Developer/projects/gone"
+            self.assertEqual(M.broken_refs(text, home=td, other_home=["~/projects", "~/.other"]),
+                             ["~/projects-old/x", "~/Developer/projects/gone"])
+            self.assertEqual(len(M.broken_refs(text, home=td)), 4)
 
     def test_path_with_korean_particle(self):
         with tempfile.TemporaryDirectory() as td:

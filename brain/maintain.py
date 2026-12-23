@@ -14,6 +14,7 @@ import re
 import shlex
 import sys
 import time
+import unicodedata
 from contextlib import contextmanager
 
 from . import DATA, ROOT, expand, load_config, short
@@ -45,6 +46,7 @@ DEFAULTS = {
     "copy_body_jaccard": 0.9,     # 본문 trigram Jaccard 이 이상이면 단순 복사본
     "index_max_age_hours": 24,
     "timeout_sec": 400,
+    "other_home_paths": [],  # 다른 계정 홈의 경로. 이 계정에선 볼 수 없어 깨짐으로 세지 않는다
     "global_skills_glob": "~/.claude/skills/*/SKILL.md",
     "global_claude_md": "~/.claude/CLAUDE.md",
     "themes_file": "~/skill-loop/data/themes_merged.json",
@@ -160,13 +162,36 @@ def build_dupe_proposals(docs, cfg):
 
 
 # ───────────────────────── 4. 깨진 참조 ─────────────────────────
-_PATH = re.compile(r"(?<![\w/.])(?:~|/Users/dev)/[^\s`'\"<>()\[\]{}|,;*?$\\]+")
+_TAIL = re.compile(r"[^\s`'\"<>()\[\]{}|,;*?$\\]+")
+_PATH = re.compile(r"(?<![\w/.])(?:~|/Users/dev)/" + _TAIL.pattern)
 
 
-def extract_paths(text):
+def _real(p, home=None):
+    return os.path.expanduser(p) if home is None else p.replace("~", home, 1)
+
+
+def _through_spaces(text, m, home=None):
+    """이름에 공백이 든 폴더·파일이 실제로 있으면 그 이름을 지나 경로를 끝까지 잇는다."""
+    start, end = m.start(), m.end()
+    while text[end:end + 1] == " ":
+        cut = text.rfind("/", start, end) + 1
+        try:
+            names = [unicodedata.normalize("NFC", n) for n in os.listdir(_real(text[start:cut], home))]  # 맥은 한글을 자모로 나눠 저장하기도 한다
+        except OSError:
+            break
+        names = [n for n in names if len(n) > end - cut and " " in n and text.startswith(n, cut)]
+        if not names:
+            break
+        end = cut + len(max(names, key=len))
+        rest = _TAIL.match(text, end)
+        end = rest.end() if rest else end
+    return text[start:end]
+
+
+def extract_paths(text, home=None):
     out = []
     for m in _PATH.finditer(text):
-        p = m.group(0).rstrip(".:…)」』,;")
+        p = _through_spaces(text, m, home).rstrip(".:…)」』,;")
         p = re.sub(r"#.*$", "", p)
         p = re.sub(r":\d+(-\d+)?$", "", p)
         if "..." in p or "…" in p or p in ("~", "~/"):
@@ -183,18 +208,18 @@ _PARTICLES = ("에서", "으로", "에는", "에도", "에", "의", "를", "을"
 def path_exists(p, home=None):
     """있으면 True. 경로 뒤에 한국어 조사가 붙은 경우('~/Developer에서')는 조사를 떼고 다시 본다."""
     def ex(x):
-        q = os.path.expanduser(x) if home is None else x.replace("~", home, 1)
+        q = _real(x, home)
         return os.path.exists(q) or os.path.exists(q.rstrip("/"))
     if ex(p):
         return True
     return any(p.endswith(s) and len(p) > len(s) and ex(p[:-len(s)]) for s in _PARTICLES)
 
 
-def broken_refs(text, home=None):
-    """본문에서 존재하지 않는 경로를 찾는다."""
+def broken_refs(text, home=None, other_home=()):
+    """본문에서 존재하지 않는 경로를 찾는다. other_home 아래는 다른 계정의 홈이라 판정하지 않는다."""
     bp, seen = [], set()
-    for p in extract_paths(text):
-        if p in seen:
+    for p in extract_paths(text, home):
+        if p in seen or any((p + "/").startswith(o + "/") for o in other_home):
             continue
         seen.add(p)
         if not path_exists(p, home):
@@ -209,6 +234,7 @@ def broken_ref_proposals():
         recs = json.load(f)["records"]
     mem = [r["path"] for r in recs if r["axis"].startswith("memory:")]
     files = sorted({p for p in mem if "HANDOFF" not in p.split(os.sep)})
+    other_home = mcfg()["other_home_paths"]
     out = []
     for p in files:
         try:
@@ -217,7 +243,7 @@ def broken_ref_proposals():
                 mtime = os.fstat(f.fileno()).st_mtime
         except OSError:
             continue
-        paths = broken_refs(t)
+        paths = broken_refs(t, other_home=other_home)
         if paths:
             out.append({"file": p, "paths": paths, "mtime": mtime})
     return out
