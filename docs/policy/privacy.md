@@ -11,6 +11,7 @@
 | 노션 | 지정한 Markdown의 읽기 전용 사본 | `record.policy`·`record.blog`(기본 켬), `record.report`(기본 끔) |
 | GitHub | 할 일에 적힌 이슈·PR의 상태 조회(`gh`) | 할 일에 링크가 있을 때. 쓰지는 않음 |
 
+- 저장소의 노션 DB ID(`record.notion`)는 자리표시 값이다. 자기 노션의 DB와 허용 목록을 채우기 전에는 보낼 수 없다. DB의 칸 구성은 `brain/record/rows.py`와 `brain/record/policy.py`가 쓰는 이름에 맞춘다.
 - 결정, 할 일, 미결 논의, 설정 변경, 지식 초안은 노션에 보내지 않는다.
 - 노션 호출도 `claude -p`가 중계한다. 그래서 `llm_extract=false`여도 노션 전송은 모델 호출을 쓴다.
 - 작업자 한 회차의 전송을 끄려면 `--no-send`, 특정 축을 빼려면 `record.notion_skip_axes`를 쓴다.

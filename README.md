@@ -22,7 +22,7 @@ Python 3.9 이상이면 되고 외부 패키지는 없다. 훅과 정기 실행�
    bin/brain --help
    ```
 
-2. `config.json`의 `roots`를 내 문서 폴더로 바꾼다(예: `[{"path": "~/notes", "axis": "notes"}]`). `files`는 비운다. 저장소에 든 값은 예시다([설정 키](docs/api/config.md)).
+2. `config.json`의 `roots`를 내 문서 폴더로 바꾼다(예: `[{"path": "~/notes", "axis": "notes"}]`). `files`는 비운다. 저장소에 든 값은 예시이므로 축 목록(`record.axes`·`axis_hints`·`folder_axes`)도 자기 것으로 바꾸고, 쓰지 않는 `claude_app_export`는 지운다. 목록에 없는 축으로 남긴 기록은 `미정`이 된다([설정 키](docs/api/config.md)).
 
 3. 빈 기록 DB를 만들고 문서를 색인한 뒤 검색한다.
 
@@ -59,7 +59,7 @@ Python 3.9 이상이면 되고 외부 패키지는 없다. 훅과 정기 실행�
 
 ## 정기 실행
 
-손으로 쓰는 데 익숙해진 뒤 등록한다. 먼저 바뀔 내용을 본다.
+손으로 쓰는 데 익숙해진 뒤 등록한다. `jq`와 이미 있는 `~/.claude/settings.json`이 필요하다. 노션을 쓰지 않으면 `config.json`의 `record`에 `"policy": {"enabled": false}, "blog": {"enabled": false}`를 먼저 넣는다. 먼저 바뀔 내용을 본다.
 
 ```sh
 ops/register-hooks.sh --dry-run

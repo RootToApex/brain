@@ -18,7 +18,7 @@
 | `t4` | `--modes rg,bm25`, `--qs`, `--no-all`, `--tag` | 대화·기록 검색 평가 |
 | `dupes` | | 비슷한 메모 목록을 `data/dupes.md`에 씀 |
 | `promote` | `--min-dirs 2`, `--limit 20` | 규칙 승격 제안을 씀. 모델 호출 |
-| `audit` | `--transcript`, `--latest`, `--since`, `--max-items 40` | 누락 보고서를 씀. 모델 호출 |
+| `audit` | `--transcript`나 `--latest` 중 하나(필수), `--since`, `--max-items 40` | 누락 보고서를 씀. 모델 호출 |
 | `notify` | `--ack` | 새 정리 보고서 알림. `--ack`는 확인 표시 |
 
 `--include-closed`는 문서 검색에서만 쓴다. `--source conv`와 함께 쓰면 오류다.
@@ -58,7 +58,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `--kind 결정\|할일\|지식` | 종류를 좁힘 |
 | `--closed` | 닫힌 기록까지 |
 | `--all`, `--limit 40` | 표시 범위 |
-| `--note` | 조회 이력에 남길 메모 |
+| `--note` | 지식(초안·검증됨)도 함께 보기 |
 
 조회했다는 사실만 `lookups`에 남긴다.
 
@@ -92,7 +92,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | --- | --- |
 | `worker` | 작업자 한 회차. `--no-sync`, `--no-send`, `--no-extract` |
 | `review` | 주간 검토. `--no-model`은 기계 점검만 |
-| `unblock <ID…> --reason` | 차단된 구간을 대기로 |
+| `unblock <ID,ID 또는 1-3> --reason` | 차단된 구간을 대기로 |
 | `reextract <구간> --reason` | 구간을 다시 추출. `--keep-old`, `--five-hour-stop 50` |
 | `retry-queue <번호> --reason` | 막힌 전송을 대기로. 바로 보내지는 않음 |
 | `recheck-queue <번호> --reason` | `결과 미확인`의 조회 횟수를 되돌림 |
@@ -128,5 +128,5 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `audit` | 누락 없음, 또는 모델 꺼짐 | 누락이 있거나 예산으로 건너뜀 | | |
 | `promote`, `eval --regen` | 성공 | | 모델 꺼짐 | |
 
-- `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝난다.
+- `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝난다. `brain`은 파이썬 오류로 끝난다.
 - 세션 훅은 실패해도 0으로 끝난다.

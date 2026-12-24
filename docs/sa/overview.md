@@ -22,7 +22,7 @@
 | 검색 평가 | `evalset.py`, `t4.py`, `inject_eval.py` |
 | 정기 실행·훅 등록 | `ops/` |
 
-`ops/`를 뺀 경로는 `brain/` 아래다. `bin/_retired/`는 쓰지 않는 명령을 보관한 곳이다.
+`ops/`를 뺀 경로는 `brain/` 아래다.
 
 ## 기술
 
