@@ -292,6 +292,27 @@ class ShellB(Base):
         return subprocess.run(["/bin/sh", str(OPS / "register-hooks.sh"), *args], env=env, capture_output=True, text=True)
 
     @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
+    def test_printed_undo_removes_everything_and_settings_link_is_kept(self):
+        home, _, calls, env = self._install_env()
+        real = Path(self.tmp) / "dotfiles-settings.json"
+        real.write_text('{"other": 1}')
+        link = home / ".claude" / "settings.json"
+        link.unlink(missing_ok=True)
+        link.symlink_to(real)
+        r = self._register(env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(link.is_symlink())
+        self.assertIn("rec-hook.sh", real.read_text())
+        agents = home / "Library" / "LaunchAgents"
+        self.assertEqual(len(list(agents.iterdir())), 2)
+        undo = next(x for x in r.stdout.splitlines() if x.startswith("되돌리기: "))[len("되돌리기: "):]
+        subprocess.run(["/bin/sh", "-c", undo], env=env, check=True)
+        self.assertEqual(real.read_text(), '{"other": 1}')
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(list(agents.iterdir()), [])
+        self.assertEqual(calls.read_text().count("bootout"), 4)
+
+    @skipUnless(shutil.which("jq"), "훅 등록에 필요한 jq 없음")
     def test_hook_registration_deduplicates_all_five_and_is_idempotent(self):
         home, _, calls, env = self._install_env()
         settings = home / ".claude" / "settings.json"

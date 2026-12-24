@@ -3,8 +3,8 @@
 #  1) ~/.claude/settings.json 백업 → 훅 5개 추가(기존 훅은 그대로) → 훅 변경 요약 출력(설정 값은 출력 안 함)
 #     SessionStart(작업자 상태·전역 결정 주입) · UserPromptSubmit(관련 결정 주입·승인 신호)
 #     PostToolUse AskUserQuestion(선택지 답) · ConfigChange(설정 변경 시각·세션) · SessionEnd(작업자 깨우기)
-#  2) ~/.claude 설정 git(로컬, 원격 없음) — 없으면 초기화
-#  3) 수집 기준 시각(since) — 없으면 지금
+#  2) ~/.claude 설정 git(로컬, 원격 없음) — 없으면 초기화. 사용자가 만든 저장소가 이미 있으면 건드리지 않는다
+#  3) 수집 기준 시각(since) — 없으면 지금. 그보다 앞선 대화도 record.retro_run.since 부터 모은다
 #  4) launchd: 작업자 30분(com.dev.brain-record) · 주간 검토 월 09:00(com.dev.brain-record-review)
 # 되돌리기: 출력 끝의 "되돌리기" 명령.
 set -eu
@@ -12,6 +12,8 @@ OPS="$(cd "$(dirname "$0")" && pwd -P)"
 BRAIN="$(dirname "$OPS")"
 HOOK="$BRAIN/ops/hooks/rec-hook.sh"
 S="${SETTINGS:-$HOME/.claude/settings.json}"
+# 링크면 가리키는 파일을 고친다(mv 로 링크가 끊기지 않게).
+[ ! -L "$S" ] || S="$(/usr/bin/python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$S")"
 DRY=0
 for a in "$@"; do [ "$a" = "--dry-run" ] && DRY=1; done
 TS=$(date +%Y%m%d-%H%M%S)
@@ -128,5 +130,7 @@ for L in com.dev.brain-record com.dev.brain-record-review; do
 done
 launchctl kickstart "gui/$(id -u)/com.dev.brain-record" && echo "작업자 첫 실행 시작(로그 ~/.local/state/brain/launchd-record.log)"
 echo
-echo "되돌리기: ${BK:+cp '$BK' '$S' && }launchctl bootout gui/$(id -u)/com.dev.brain-record; launchctl bootout gui/$(id -u)/com.dev.brain-record-review"
+AGENTS="$HOME/Library/LaunchAgents"
+echo "되돌리기: ${BK:+cp '$BK' '$S'; }launchctl bootout gui/$(id -u)/com.dev.brain-record; launchctl bootout gui/$(id -u)/com.dev.brain-record-review; rm -f '$AGENTS/com.dev.brain-record.plist' '$AGENTS/com.dev.brain-record-review.plist'"
+[ -n "${BK:-}" ] || echo "훅은 이번에 바꾸지 않아 백업이 없다. 훅도 빼려면 $S 에서 rec-hook.sh 가 든 항목 5개를 지운다."
 echo "상태 보기: $BRAIN/bin/brain-rec status   (또는 PYTHONPATH=$BRAIN python3 -m brain.record status)"
