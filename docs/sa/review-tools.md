@@ -27,6 +27,7 @@ flowchart LR
 
 - 결과는 `data/audit-<시각>.md`와 같은 이름의 `.json`입니다. 누락이 있거나 예산 때문에 건너뛴 부분이 있으면 종료 코드 1입니다.
 - 색인에서 빠진 메모의 전문은 모델에 보내지 않습니다.
+- 인계 문서는 이름이 `HANDOFF`인 폴더의 Markdown입니다. 없으면 메모와 검색 결과만 씁니다.
 - 글자 수와 개수 기본값은 `brain/audit.py`의 `DEFAULTS`에 있습니다. 호출 비용은 [모델 호출](../policy/model-calls.md#비용-감각)을 봅니다.
 
 ## maintain — 정리 제안
@@ -37,6 +38,8 @@ flowchart LR
 | 주제는 같고 내용이 다른 메모 | 합칠 문안을 제안합니다. 원문이 잘린 문안은 버립니다 | 씀 |
 | 서로 다른 날짜에 2번 이상 반복된 지적 | 규칙 문서에 없으면 규칙 문장을 제안합니다 | 씀 |
 | 없는 경로를 적은 메모 | 최근 30일 안에 고친 메모는 경로를, 나머지는 건수만 보입니다 | 안 씀 |
+
+반복된 지적의 주제는 [dev-tools](https://github.com/RootToApex/dev-tools)의 `skill-loop`가 만든 `maintain.themes_file`에서 읽습니다. 파일이 없으면 주제 연결만 빠집니다.
 
 결과는 `data/maintain/<날짜>/`에 만듭니다(`--dry-run`이면 `<날짜>-dry/`).
 

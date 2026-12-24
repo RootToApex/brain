@@ -20,7 +20,7 @@
 | `recency_days`, `recency_boost` | 최근 문서 가산 |
 | `index_md_max_lines`, `dupe_jaccard` | 목록 줄 수, 비슷한 메모 기준 |
 | `claude_app_export` | claude.ai 내보내기 폴더. 쓰지 않으면 지웁니다 |
-| `claude_model`, `claude_timeout_sec` | `audit`·`promote`·`maintain`의 모델 |
+| `claude_model`, `claude_timeout_sec` | `audit`·`promote`의 모델과 시간 제한. `maintain`은 `sonnet`을 쓰고 시간 제한은 `maintain.timeout_sec`입니다 |
 
 ## 임베딩과 재정렬
 
@@ -42,7 +42,7 @@
 | --- | --- |
 | `llm_extract` | 모델 추출 스위치. 기본 꺼짐([모델 호출](../policy/model-calls.md)) |
 | `axes`, `axis_hints`, `folder_axes` | 축 목록과 축을 고르는 단서 |
-| `projects_glob`, `since`, `exclude_project_regex` | 수집할 대화, 시작 시각, 뺄 작업 폴더 |
+| `projects_glob`, `since`, `exclude_project_regex` | 수집할 대화, 기준 시각, 뺄 작업 폴더. 기준 시각보다 앞선 대화도 `retro_run.since`(기본 2026-01-01)부터 모읍니다 |
 | `extract_mode`, `extract_model`, `segment_chars`, `overlap_chars` | 추출 방식과 구간 크기 |
 | `max_attempts`, `retry_sec`, `run_max_sec` | 재시도와 회차 시간 상한 |
 | `night_hours`, `daytime_docs`, `daytime_docs_max_sec` | 야간 창, 낮 문서 갱신 |
@@ -55,7 +55,7 @@
 | `semantic_tick`, `semantic_dir`, `conv_days`, `conv_embed` | 대화 색인 증분과 범위 |
 | `search_text` | 기록을 풀어 쓴 검색용 문장 생성 |
 | `notion`, `notion_model`, `notion_batch`, `notion_skip_axes` | 노션 대상과 전송 |
-| `allowlist`, `uncertain_max_rounds`, `sent_stale_sec` | 쓰기 허용 목록, 결과 확인 |
+| `allowlist`, `allowlist_append`, `uncertain_max_rounds`, `sent_stale_sec` | 쓰기 허용 목록, 작업자가 만든 페이지를 목록에 더할지, 결과 확인 |
 | `policy`, `blog`, `report` | 노션에 게시할 문서 사본 |
 | `backup`, `config_git` | 백업 위치와 보관 수, 설정 추적 |
 | `review_model`, `review_overdue_days` | 주간 검토 |

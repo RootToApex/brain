@@ -14,7 +14,7 @@
 | `reranker start\|stop\|status` | | 로컬 재정렬 서버 관리. `status`는 읽기만 |
 | `claude-app-docs <내보내기> <출력>` | | 프로젝트와 메모리를 Markdown으로 변환 |
 | `chunk-audit` | `--paths`, `--split-version 1\|2`, `--store <벡터> <명세>`, `--json` | 읽기만 |
-| `eval` | `--regen` | 메모 검색 평가. `--regen`은 질문을 모델로 다시 만듦 |
+| `eval` | `--regen` | 메모 검색 평가. 질문 파일이 없거나 `--regen`이면 질문을 모델로 만듦(`record.llm_extract=true` 필요) |
 | `t4` | `--modes rg,bm25`, `--qs`, `--no-all`, `--tag` | 대화·기록 검색 평가. 기본 질문셋은 저장소에 없으므로 `--qs` 필수 |
 | `dupes` | | 비슷한 메모 목록을 `data/dupes.md`에 씀 |
 | `promote` | `--min-dirs 2`, `--limit 20` | 규칙 승격 제안을 씀. 모델 호출 |
@@ -104,7 +104,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 
 | 명령 | 하는 일 |
 | --- | --- |
-| `init` | DB를 만들고 수집을 시작할 시각을 정함. `--since`로 지정 |
+| `init` | DB를 만들고 기준 시각을 정함. `--since`로 지정. 기준 시각보다 앞선 대화도 `record.retro_run.since`(기본 2026-01-01)부터 모으며, 막으려면 `record.retro_run.enabled`를 `false`로 둠 |
 | `import-notion` | 노션 기록을 로컬로 가져옴. `--page-size 100`, `--no-bodies`, `--overwrite` |
 | `reclassify` | 모은 메시지가 정말 사용자 말인지 다시 판별. `--apply`가 없으면 미리보기 |
 | `reorder-mark` | 순서가 뒤바뀐 세션의 뒤 구간에 재추출 표시. `--apply`가 없으면 미리보기 |
@@ -117,7 +117,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `python3 -m brain.maintain` | 정리 제안. `--dry-run`, `--auto`, `--max-calls 8` |
 | `python3 -m brain.record.usage now` | 마지막으로 본 구독 사용률. 호출하지 않음 |
 | `python3 -m brain.record.usage probe\|measure` | 작은 모델 호출로 사용률을 잼 |
-| `python3 -m brain.inject_eval` | 관련 결정 주입 평가. `--questions`(필수), `--grid`나 `--config` 중 하나(필수) |
+| `python3 -m brain.inject_eval` | 관련 결정 주입 평가. `--questions`(필수), `--grid`나 `--config` 중 하나(필수). 합격 판정은 개발에 쓴 질문 번호와 문항 수에 맞춰져 있어 다른 질문셋으로는 통과하지 않으므로 점수만 참고합니다. 질문셋은 저장소에 없습니다 |
 | `python3 -m brain.inject_hub build\|latency` | 주입용 별도 벡터 만들기, 주입 지연 재기. `--projection-dir`(필수). `latency`는 `--questions`와 `--grid`나 `--config` 중 하나도 필요 |
 | `python3 -m brain.record.search_text_hub prepare\|fill\|compare\|build` | 기록 DB 사본으로 검색용 문장을 시험. `--db`, `--out`(필수). `fill`은 모델 호출. `compare`는 `--diagnostics`, `--question-ids`도 필요하고 `--tuning`의 기본 파일은 저장소에 없음 |
 
@@ -130,7 +130,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `rec` | 기록함 | 거부함. 빠진 칸을 출력 | 모르는 종류 | |
 | `recall` | 조회함 | | 모르는 축이나 종류 | |
 | `audit` | 누락 없음, 또는 모델 꺼짐 | 누락이 있거나 예산으로 건너뜀 | | |
-| `promote`, `eval --regen` | 성공 | | 모델 꺼짐 | |
+| `promote`, 질문을 새로 만드는 `eval` | 성공 | | 모델 꺼짐 | |
 
 - `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝납니다. `brain`과 `brain-rec semantic-tick`은 파이썬 오류로 끝납니다.
 - 세션 훅은 실패해도 0으로 끝납니다.
