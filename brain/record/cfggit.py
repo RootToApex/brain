@@ -15,8 +15,8 @@ from .db import meta_get, meta_set, tx
 
 AUTO_SUBJECT = "설정 자동 기록 "
 
-MARK = "# brain-record: ~/.claude 설정 추적."
-GITIGNORE = MARK + """ 허용 목록 방식 — 아래에 적은 것만 추적한다.
+MARK = "# brain-record:"
+GITIGNORE = MARK + """ ~/.claude 설정 추적. 허용 목록 방식 — 아래에 적은 것만 추적한다.
 /*
 !/.gitignore
 !/settings.json
