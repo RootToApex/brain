@@ -31,7 +31,6 @@
 ## 색인 세대
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
   A["새 세대 폴더 만들기"] --> B["조각·낱말 통계 쓰기"]
   B --> C["이전 벡터 이어 받기"]

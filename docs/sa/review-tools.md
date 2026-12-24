@@ -7,7 +7,6 @@
 `record.llm_extract=true`일 때만 돈다. 세션 기록 전체를 본다.
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
   A["대화 글만 추림"] --> B["구간별 항목 추출"]
   B --> C["중복 정리"]

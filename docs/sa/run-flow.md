@@ -5,7 +5,6 @@
 ## 작업자 한 회차
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart TD
   A["잠금 얻기"] --> B["기록 벡터 갱신"]
   B --> C["~/.claude 설정 커밋"]
@@ -64,7 +63,6 @@ flowchart TD
 ## 대화에서 기록까지
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 flowchart LR
   T["대화 기록 jsonl"] -->|수집| M["messages"]
   M -->|"24,000자씩"| S["segments"]

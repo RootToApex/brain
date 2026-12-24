@@ -5,7 +5,6 @@
 ## 관계도
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 erDiagram
   files ||--o{ messages : "file"
   segments |o--o{ messages : "seg_id"

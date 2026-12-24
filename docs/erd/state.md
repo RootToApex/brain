@@ -17,8 +17,8 @@
 ## 할 일
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 stateDiagram-v2
+  direction LR
   state "열림" as Open
   state "기다림" as Waiting
   state "끝남" as Done
@@ -38,7 +38,6 @@ stateDiagram-v2
 ## 지식
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 stateDiagram-v2
   state "초안" as Draft
   state "검증됨" as Verified
@@ -58,7 +57,6 @@ stateDiagram-v2
 ## 대화 구간
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 stateDiagram-v2
   state "대기" as Pending
   state "추출 중" as Running
@@ -78,7 +76,6 @@ stateDiagram-v2
 ## 노션 전송 요청
 
 ```mermaid
-%%{init: {"theme": "neutral"}}%%
 stateDiagram-v2
   state "대기" as Pending
   state "보냄" as Sent
