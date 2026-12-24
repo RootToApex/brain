@@ -1,4 +1,4 @@
-"""허브 전용 proj-v2 생성·실제 relevant 훅 지연 측정. 자동 서버 시작은 하지 않는다."""
+"""주입 후보 W가 쓰는 별도 벡터를 만들고(build), 관련 결정 주입에 걸리는 시간을 잰다(latency). 모델 서버를 스스로 켜지 않는다."""
 import argparse
 import json
 import os
@@ -47,8 +47,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('action', choices=['build', 'latency'])
     ap.add_argument('--projection-dir', required=True)
-    ap.add_argument('--config', help='W 고정 설정 JSON; latency에서 필요')
-    ap.add_argument('--grid', help='latency에서 W 격자별로 --repeat 횟수씩 측정')
+    ap.add_argument('--config', help='후보 W의 설정 하나를 담은 JSON. latency에서 필요')
+    ap.add_argument('--grid', help='후보 W의 설정 여러 개를 담은 JSON. 설정마다 --repeat번 잰다')
     ap.add_argument('--questions', help='latency용 조정 문항')
     ap.add_argument('--repeat', type=int, default=200)
     args = ap.parse_args(argv)

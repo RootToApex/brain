@@ -79,7 +79,11 @@ def connect(path, timeout=5, *, readonly=False):
         uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
         con = sqlite3.connect(uri, timeout=timeout, isolation_level=None, uri=True)
     else:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        # 대화 원문이 들어가므로 주인만 읽게 둔다. -wal·-shm 은 SQLite 가 DB 와 같은 권한으로 만든다.
+        os.close(os.open(path, os.O_RDWR | os.O_CREAT, 0o600))
+        if os.stat(path).st_mode & 0o077:
+            os.chmod(path, 0o600)
         con = sqlite3.connect(path, timeout=timeout, isolation_level=None)  # 자동 커밋, 트랜잭션은 BEGIN 으로 명시
     try:
         con.row_factory = sqlite3.Row

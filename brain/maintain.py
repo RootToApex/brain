@@ -438,7 +438,7 @@ class RuleIndex:
                 files["rule:" + os.path.basename(p)] = p
         self.corpus = {}
         for name, p in files.items():
-            t = _read(p)
+            t = mask_secrets(_read(p))  # 조각으로 자르기 전에 가린다
             self.corpus[name] = t
             for s, e, h, tx in chunk_lines(t.split("\n"), 30, name):
                 self.items.append((name, h, tx))

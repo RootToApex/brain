@@ -148,10 +148,12 @@ def segments(turns, size, overlap=0):
     return [((segs[i - 1][-overlap:] if i and overlap else ""), s) for i, s in enumerate(segs)]
 
 
-def latest_transcript(files=None, now=None, window=600, root="~/.claude/projects"):
+def latest_transcript(files=None, now=None, window=600, root="~/.claude/projects", record=None):
     """가장 최근 트랜스크립트. 최근 window 초 안에 수정된 게 2개 이상이면(세션 여러 개 동시 진행)
-    엉뚱한 세션을 집을 수 있으므로 거부한다."""
+    엉뚱한 세션을 집을 수 있으므로 거부한다. record 설정의 수집 제외 폴더는 고르지 않는다."""
+    from .record.collect import excluded_project
     fs = files if files is not None else glob.glob(os.path.join(expand(root), "*", "*.jsonl"))
+    fs = [f for f in fs if not excluded_project(record or {}, f)]
     if not fs:
         return None
     now = now or time.time()
@@ -166,7 +168,7 @@ def latest_transcript(files=None, now=None, window=600, root="~/.claude/projects
 
 def rules_section1(cfg):
     try:
-        t = open(expand(cfg["rules_doc"]), encoding="utf-8").read()
+        t = mask_secrets(open(expand(cfg["rules_doc"]), encoding="utf-8").read())  # 자르기 전에 가린다
     except OSError:
         return ""
     m = re.search(r"## 1\..*?(?=\n## 2\.)", t, re.S)

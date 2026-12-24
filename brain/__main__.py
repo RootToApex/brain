@@ -226,10 +226,11 @@ def main(argv=None):
         from .llm import LLM_DISABLED
         if not (args.transcript or args.latest):
             ap.error("--transcript 또는 --latest 필요")
-        if not load_config().get("record", {}).get("llm_extract", False):
+        record = load_config().get("record", {})
+        if not record.get("llm_extract", False):
             print(LLM_DISABLED, file=sys.stderr)
             return 0
-        t = args.transcript or (latest_transcript() if args.latest else None)
+        t = args.transcript or (latest_transcript(record=record) if args.latest else None)
         if not t:
             ap.error("최근 트랜스크립트를 찾지 못했습니다. --transcript로 직접 지정하세요.")
         return run(t, args.since, args.max_items)
