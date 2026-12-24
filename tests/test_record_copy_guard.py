@@ -1,5 +1,6 @@
 """로컬 md → 노션 사본: 허용 목록·오너 편집·연락처 가림. 노션은 전부 가짜."""
 import os
+import time
 from unittest import mock
 
 from tests.test_record import Base
@@ -218,6 +219,42 @@ class TMaskAddress(CopyBase):
     def test_detail_after_an_unlabeled_address_is_masked(self):
         out = self.masked("사는 곳은 서울특별시 강남구 테헤란로 123, 래미안 1차 101동 202호 (역삼동) 입니다. 그 밖에 101동 202호")
         self.assertIn("입니다. 그 밖에", out)
+
+    def test_phone_numbers_of_every_kind_are_masked(self):
+        for tel in ("02-123-4567", "02-1234-5678", "031-123-4567", "(02) 123-4567", "02)123-4567", "02.123.4567", "02 123 4567",
+                    "070-1234-5678", "0505-123-4567", "050-1234-5678", "080-123-4567", "+82-2-123-4567", "+82 70-1234-5678",
+                    "+82 (0)2-123-4567", "0212345678", "0311234567", "(010) 1234-5678", "+82 10 1234 5678"):
+            with self.subTest(tel):
+                self.assertEqual(policy.mask_contacts("전화 %s 입니다" % tel), ("전화 [전화 가림] 입니다", 1))
+                self.assertEqual(policy.mask_contacts("| 전화 | %s |" % tel), ("| 전화 | [전화 가림] |", 1))
+        self.assertEqual(policy.mask_contacts("(02-123-4567, 070-1234-5678)"), ("([전화 가림], [전화 가림])", 2))
+
+    def test_unlabeled_addresses_are_masked_whole(self):
+        for place in ("서울 강남구 테헤란로 123", "서울시 강남구 테헤란로 123", "서울특별시 강남구 테헤란로 123", "강남구 테헤란로 123",
+                      "서울 강남구 역삼동 123-4", "서울 강남구 역삼동 테헤란로 123", "서울 강남구 테헤란로 12길 34", "서울 중구 을지로 3가 45",
+                      "서울 성동구 성수동2가 12-3번지", "부산 해운대구 센텀중앙로 9999", "세종특별자치시 한누리대로 9999", "세종시 한누리대로 9999",
+                      "경기 양평군 양평읍 중앙로 9999", "경북 안동시 풍천면 도청대로 9999", "경기도 양평군 용문면 다문리 123",
+                      "경기도 양평군 용문면 다문리 산 12-3", "경기도 성남시 분당구 정자일로 9999", "성남시 분당구 정자일로 999번길 99",
+                      "서울 마포구 월드컵북로 9999 101동 1202호", "서울 마포구 상암동 101동 1202호", "서울 강남구 테헤란로 123,101동 202호",
+                      "서울 강남구 테헤란로 123, 래미안 1차 101동 202호 (역삼동)"):
+            with self.subTest(place):
+                self.assertEqual(policy.mask_contacts("집은 %s 입니다" % place), ("집은 [주소 가림] 입니다", 1))
+        self.assertEqual(policy.mask_contacts("강남구 테헤란로 123에서"), ("[주소 가림]에서", 1))
+
+    def test_numbers_that_are_not_contacts_are_kept(self):
+        for text in ("2026-12-25", "2024.02.1234", "2026-02-1234-5678", "203.0.113.10", "0.02-0.031", "0.0212345678", "02:30-04:40",
+                     "ABC-3987 02-12", "1027-1234-5678", "070건 처리", "a0212345678f", "전략으로 3배", "시간대로 2배", "서울 회사 기준으로 3",
+                     "다시 처음으로 3", "동시 작업을 병렬로 3", "연구 자료를 새로 2", "강남구 기준으로 3", "강남구 매장별로 3곳",
+                     "서울 강남구 활동 12건", "중구 관리 3", "세종 기준으로 3", "강남구 새로 2026-12-25", "강남구 새로 3,000"):
+            with self.subTest(text):
+                self.assertEqual(policy.mask_contacts(text), (text, 0))
+
+    def test_long_text_is_masked_quickly(self):
+        for piece in ("가", "0", "02-", "서울 강남구 ", "강남구 테헤란로 ", "가나시 다라구 ", "풍천면 "):
+            with self.subTest(piece):
+                start = time.perf_counter()
+                policy.mask_contacts(piece * (100_000 // len(piece)))
+                self.assertLess(time.perf_counter() - start, 5)
 
     def test_other_uses_of_the_word_are_kept(self):
         text = "- 배송 주소 검증\n- 주소 검색 API 응답 시간\n| 기능 | 설명 |\n|---|---|\n| 주소록 | 연락처 12건 |\n"
