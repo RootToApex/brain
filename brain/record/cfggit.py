@@ -15,7 +15,8 @@ from .db import meta_get, meta_set, tx
 
 AUTO_SUBJECT = "설정 자동 기록 "
 
-GITIGNORE = """# brain-record: ~/.claude 설정 추적. 허용 목록 방식 — 아래에 적은 것만 추적한다.
+MARK = "# brain-record: ~/.claude 설정 추적."
+GITIGNORE = MARK + """ 허용 목록 방식 — 아래에 적은 것만 추적한다.
 /*
 !/.gitignore
 !/settings.json
@@ -52,6 +53,18 @@ def git(d, *args, check=True):
 
 def is_repo(d):
     return os.path.isdir(os.path.join(d, ".git"))
+
+
+def is_managed(d):
+    """이 도구가 만든 저장소인가. 사용자가 따로 만든 저장소에는 추적 제외 규칙이 없어 대화 기록까지 커밋될 수 있다."""
+    for p in (os.path.join(d, ".gitignore"), os.path.join(d, ".git", "info", "exclude")):
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                if f.readline().startswith(MARK):
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def init_repo(d, author):
@@ -142,6 +155,8 @@ def run(con, c, allowed_ids):
     d = g["dir"]
     if not is_repo(d):
         return {"skip": "설정 git 없음(등록 스크립트에서 초기화)"}
+    if not is_managed(d):
+        return {"skip": "사용자가 만든 git 저장소라 자동 커밋하지 않음"}
     current = autocommit(d, g["author"]) or {}
     excluded = current.get("excluded", [])
     if excluded:

@@ -196,6 +196,16 @@ class ConfigGitB(Base):
         tracked = set(cfggit.git(str(d), "ls-files").split())
         self.assertEqual(tracked, {".gitignore", "hooks/a.sh"})
 
+    def test_repo_made_by_user_is_never_committed(self):
+        d = Path(self.tmp) / "own"
+        (d / "projects" / "p").mkdir(parents=True)
+        cfggit.git(str(d), "init", "-q")
+        (d / "projects" / "p" / "s.jsonl").write_text("{}\n")
+        self.assertFalse(cfggit.init_repo(str(d), self.author))
+        c = dict(self.c, config_git=dict(self.c["config_git"], dir=str(d)))
+        self.assertIn("skip", cfggit.run(self.con, c, self.ids))
+        self.assertEqual(cfggit.git(str(d), "ls-files"), "")
+
     def test_excluded_secret_already_in_index_is_unstaged(self):
         sample = "fixture ghp_" + "d" * 36 + "\n"
         (self.d / "hooks" / "staged.txt").write_text(sample)
