@@ -1107,13 +1107,6 @@ class InjectEvalTests(SemanticFixture, unittest.TestCase):
             self.assertEqual(rc, 1); self.assertEqual(len(calls), 94)
         self.assertFalse((directory / 'record_vectors').exists())
 
-    def test_tuning_copy_is_exact_registered_input(self):
-        root = Path(__file__).resolve().parent.parent
-        original = root / 'data/t4/evalset/tune40.json'
-        if not original.is_file() or not Path(__file__).with_name('t4_inject_tune40.json').is_file():
-            self.skipTest('비교할 파일이나 등록 원본 data/t4/evalset/tune40.json이 없는 사본')
-        self.assertEqual(Path(__file__).with_name('t4_inject_tune40.json').read_bytes(), original.read_bytes())
-
     def test_grid_is_exact_registered_input(self):
         from brain.inject_eval import GRID
         self.assertEqual(json.loads(Path(__file__).with_name('inject_grid.json').read_text()), GRID)

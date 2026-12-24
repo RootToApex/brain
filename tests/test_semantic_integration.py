@@ -27,7 +27,7 @@ class SemanticIntegrationTests(SemanticFixture, unittest.TestCase):
         old = self.store()
         self.tick([self.message()], 1000)
         self.con.execute("UPDATE records SET status='철회됨' WHERE page_id='a'"); self.con.commit()
-        # A의 reader는 worker 갱신 전에도 최신 상태를 적용한다.
+        # 기록 벡터를 읽는 쪽은 worker 갱신 전에도 최신 상태를 적용한다.
         current = vectors.record_vector_rows(self.con, self.cfg)
         self.assertEqual([r['page_id'] for r in vectors.matching_rows(current, old)], ['b'])
         for mode in ('semantic', 'bm25'):
@@ -35,7 +35,7 @@ class SemanticIntegrationTests(SemanticFixture, unittest.TestCase):
             hits = hooks.relevant(self.con, rc, '현재 기록 제목 현재 기록 본문', cfg=self.cfg,
                                   store=old, embed_fn=self.fake)
             self.assertNotIn('DEC-a', [hit[0] for hit in hits])
-        # D의 merge/compaction과 E의 분할 전환을 겹친 뒤 C도 같은 최신 DB를 읽는다.
+        # 낮 갱신의 merge/compaction과 문서 분할 전환을 겹친 뒤 관련 보기도 같은 최신 DB를 읽는다.
         self.tick([self.message('낮 대화 수정')], 1030)
         conv.compact(self.cfg['record']['semantic_dir'], self.cfg)
         doc = dict(path='fixture.md', heading='문서', text='문서 현재 기록 ' * 500, start=1, end=1, axis='문서', mtime=0)
@@ -97,14 +97,14 @@ class SemanticIntegrationTests(SemanticFixture, unittest.TestCase):
 
     def test_each_feature_can_be_disabled_independently(self):
         self.add(); self.sync(); before = Path(self.cfg['record']['db']).read_bytes()
-        # B만 끄면 A와 D는 그대로 재사용된다.
+        # 의미 주입만 끄면 기록 벡터와 낮 갱신은 그대로 재사용된다.
         cfg = copy.deepcopy(self.cfg); cfg['record']['inject_mode'] = 'bm25'
-        with patch('brain.record.inject_vec.semantic_relevant', side_effect=AssertionError('B 꺼짐')):
+        with patch('brain.record.inject_vec.semantic_relevant', side_effect=AssertionError('의미 주입 꺼짐')):
             hooks.relevant(self.con, cfg['record'], '현재 기록', cfg=cfg)
         self.assertEqual(vectors.sync_records(self.con, cfg, embed_fn=self.fake)['new'], 0)
         self.assertEqual(semantic.tick(cfg, out_dir=cfg['record']['semantic_dir'], messages=[self.message()],
                                        embed_fn=self.fake, now=1000)['new'], 1)
-        # A만 끄면 B는 장애 폴백, D의 대화는 계속 증분 변환한다.
+        # 기록 벡터만 끄면 의미 주입은 장애 폴백, 낮 갱신의 대화는 계속 증분 변환한다.
         cfg = copy.deepcopy(self.cfg); cfg['record']['vectors'] = False
         self.assertTrue(vectors.sync_records(self.con, cfg, embed_fn=self.fake)['disabled'])
         audit = {}
@@ -112,26 +112,26 @@ class SemanticIntegrationTests(SemanticFixture, unittest.TestCase):
         self.assertTrue(audit['fallback']); self.assertIn('vectors_disabled', audit['reason'])
         self.assertEqual(semantic.tick(cfg, out_dir=cfg['record']['semantic_dir'], messages=[self.message('새 대화')],
                                        embed_fn=self.fake, now=1030)['new'], 1)
-        # D 선택은 worker에서만 낮 tick을 막고 A 갱신은 유지한다.
+        # 낮 갱신을 끄면 worker에서만 낮 tick을 막고 기록 벡터 갱신은 유지한다.
         cfg = copy.deepcopy(self.cfg); cfg['record']['semantic_tick'] = False
-        with patch('brain.load_config', return_value=cfg), patch.object(semantic, 'tick', side_effect=AssertionError('D 꺼짐')):
+        with patch('brain.load_config', return_value=cfg), patch.object(semantic, 'tick', side_effect=AssertionError('낮 갱신 꺼짐')):
             result = {}; worker._sync_vectors(self.con, cfg['record'], result)
         self.assertEqual(result['record_vectors']['new'], 0)
-        # C의 --no-related는 주 검색 결과를 보존한다.
+        # 관련 보기의 --no-related는 주 검색 결과를 보존한다.
         from brain.__main__ import main
         hit = dict(path='fixture.md', text='본문', heading='문서', score=1)
         with patch.object(search, 'search', return_value=[hit]), \
-             patch.object(related, 'annotate', side_effect=AssertionError('C 꺼짐')), redirect_stdout(io.StringIO()) as output:
+             patch.object(related, 'annotate', side_effect=AssertionError('관련 보기 꺼짐')), redirect_stdout(io.StringIO()) as output:
             main(['search', '현재 기록', '--no-related', '--json'])
         self.assertEqual(json.loads(output.getvalue()), [hit])
-        # E만 v1으로 돌리면 A/B/D 입력 해시와 저장소는 변하지 않는다.
+        # 문서 분할만 v1으로 돌리면 기록 벡터·의미 주입·낮 갱신의 입력 해시와 저장소는 변하지 않는다.
         original = self.store()['generation']
         cfg = copy.deepcopy(self.cfg); cfg['splitter_version'] = 1
         source = Path(self.tmp.name) / 'doc.md'; source.write_text('긴 본문' * 1000)
         with patch('brain.indexer.DATA', self.tmp.name + '/docs-index'), \
              patch('brain.indexer.collect', return_value=[(str(source), '문서')]), \
              patch('brain.indexer.record_chunks', return_value=[]), \
-             patch('brain.indexer.split_to_budget', side_effect=AssertionError('E 꺼짐')):
+             patch('brain.indexer.split_to_budget', side_effect=AssertionError('새 문서 분할 꺼짐')):
             from brain import indexer
             cfg.update(max_file_bytes=10000, chunk_max_lines=80, index_md_max_lines=300)
             indexer._build(cfg)

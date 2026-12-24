@@ -121,7 +121,7 @@ class SearchFix(unittest.TestCase):
                 self.assertEqual(rank.call_args.args[0], expected)
 
     def test_record_question_noise_can_displace_answer(self):
-        # B에서 고정: 제목/mtime 동일, 본문 길이 유사. 수정 후 fixture를 재선정하지 않는다.
+        # 고치기 전 코드에서 고정한 자료다: 제목/mtime 동일, 본문 길이 유사. 고친 뒤 자료를 다시 고르지 않는다.
         answer = chunk("answer", "폴더 이름 " + "중립 " * 58)
         noise = [chunk("n%d" % i, "뭐로 하기로 했지 " * 20 + "여분%d" % i) for i in range(6)]
         neutral = [chunk("f%d" % i, "무관 " * 60 + str(i)) for i in range(30)]
@@ -299,7 +299,7 @@ class SearchFix(unittest.TestCase):
         with mock.patch("builtins.sorted", side_effect=capture):
             out = conv.ce_rerank("q", rs, CFG, post=self.post, blend=True)
         self.assertEqual([r["uuid"] for r in out], ["a", "u"])
-        # 순서만 검사하면 B의 동점도 통과하므로 실제 RRF 비교 키의 엄격한 차이를 검사한다.
+        # 순서만 검사하면 고치기 전의 동점도 통과하므로 실제 RRF 비교 키의 엄격한 차이를 검사한다.
         self.assertLess(keys[-1][0][0], keys[-1][1][0])
         code = [piece("a", "assistant"), piece("u", "user")]
         with mock.patch("builtins.sorted", side_effect=capture):
