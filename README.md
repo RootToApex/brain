@@ -24,6 +24,16 @@ Python 3.9 이상이면 되고 외부 패키지는 없다. 훅과 정기 실행�
 
 2. `config.json`의 `roots`를 내 문서 폴더로 바꾼다(예: `[{"path": "~/notes", "axis": "notes"}]`). `files`는 비운다. 저장소에 든 값은 예시이므로 축 목록(`record.axes`·`axis_hints`·`folder_axes`)도 자기 것으로 바꾸고, 쓰지 않는 `claude_app_export`는 지운다. 목록에 없는 축으로 남긴 기록은 `미정`이 된다([설정 키](docs/api/config.md)).
 
+   다음 값도 개인 값이므로 쓰기 전에 바꾼다. `record.*`와 `maintain.*`은 코드에 든 기본값이라 `config.json`에 같은 키를 적어 덮어쓴다.
+
+   | 키 | 바꿀 것 |
+   | --- | --- |
+   | `rules_doc` | 내 규칙 문서 경로 |
+   | `memory_exclude_dir_regex`, `record.exclude_project_regex` | 색인과 수집에서 뺄 작업 폴더 |
+   | `record.notion`, `record.notion_skip_axes` | 노션 데이터베이스와 보기 ID, 보내지 않을 축 |
+   | `record.policy`, `record.blog`, `record.report` | 노션에 사본을 올릴 문서. 앞의 둘은 기본으로 켜져 있으니 쓰지 않으면 `enabled`를 `false`로 |
+   | `maintain.project_aliases`, `maintain.ended_projects`, `maintain.other_home_paths`, `maintain.themes_file` | 정리 제안에 쓰는 프로젝트 이름과 경로 |
+
 3. 빈 기록 DB를 만들고 문서를 색인한 뒤 검색한다.
 
    ```sh

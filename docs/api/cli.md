@@ -15,7 +15,7 @@
 | `claude-app-docs <내보내기> <출력>` | | 프로젝트와 메모리를 Markdown으로 변환 |
 | `chunk-audit` | `--paths`, `--split-version 1\|2`, `--store <벡터> <명세>`, `--json` | 읽기만 |
 | `eval` | `--regen` | 메모 검색 평가. `--regen`은 질문을 모델로 다시 만듦 |
-| `t4` | `--modes rg,bm25`, `--qs`, `--no-all`, `--tag` | 대화·기록 검색 평가 |
+| `t4` | `--modes rg,bm25`, `--qs`, `--no-all`, `--tag` | 대화·기록 검색 평가. 기본 질문셋은 저장소에 없으므로 `--qs` 필수 |
 | `dupes` | | 비슷한 메모 목록을 `data/dupes.md`에 씀 |
 | `promote` | `--min-dirs 2`, `--limit 20` | 규칙 승격 제안을 씀. 모델 호출 |
 | `audit` | `--transcript`나 `--latest` 중 하나(필수), `--since`, `--max-items 40` | 누락 보고서를 씀. 모델 호출 |
@@ -37,7 +37,8 @@
 | `--status 유효\|미확정` | 원하는 상태. `유효`는 확인을 통과해야 됨 |
 | `--reason`, `--scope`, `--alternatives` | 이유, 적용 범위, 고려한 대안 |
 | `--supersedes`, `--partial-remaining` | 대체할 결정, 일부 대체일 때 남은 범위 |
-| `--related`, `--id`, `--withdraw-reason` | 관련 결정, 대상 기록, 철회 이유 |
+| `--related`, `--withdraw-reason` | 관련 결정, 철회 이유 |
+| `--id` | 새로 만들지 않고 이미 있는 할 일의 조건을 고침. `--next`·`--done`·`--wait-date`·`--wait-until`과 함께 씀 |
 | `--ktype`, `--remaining` | 지식의 종류, 남은 문제 |
 | `--wait-date`, `--wait-until` | 할 일의 시작 날짜, 시작 조건 |
 | `--doc`, `--doc-applied`, `--doc-evidence` | 함께 고칠 문서와 반영 근거. `--doc`은 반복 가능 |
@@ -97,7 +98,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `retry-queue <번호> --reason` | 막힌 전송을 대기로. 바로 보내지는 않음 |
 | `recheck-queue <번호> --reason` | `결과 미확인`의 조회 횟수를 되돌림 |
 | `semantic-tick` | 대화 색인 증분 갱신 한 번. `--json`, `--fixture` |
-| `search-text` | 검색용 문장 생성. `--dry-run`은 예상량만 |
+| `search-text` | 검색용 문장 생성. 설정이 꺼져 있으면 `--enable`을 줄 때만 생성. `--dry-run`은 예상량만. 대상은 `--ids`, `--limit`, `--sample`·`--seed 1026`으로 좁히고 `--review-out`은 원문과 생성문을 새 파일에 저장 |
 
 ### 준비와 이전
 
@@ -116,6 +117,9 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `python3 -m brain.maintain` | 정리 제안. `--dry-run`, `--auto`, `--max-calls 8` |
 | `python3 -m brain.record.usage now` | 마지막으로 본 구독 사용률. 호출하지 않음 |
 | `python3 -m brain.record.usage probe\|measure` | 작은 모델 호출로 사용률을 잼 |
+| `python3 -m brain.inject_eval` | 관련 결정 주입 평가. `--questions`(필수), `--grid`나 `--config` 중 하나(필수) |
+| `python3 -m brain.inject_hub build\|latency` | 주입용 별도 벡터 만들기, 주입 지연 재기. `--projection-dir`(필수). `latency`는 `--questions`와 `--grid`나 `--config` 중 하나도 필요 |
+| `python3 -m brain.record.search_text_hub prepare\|fill\|compare\|build` | 기록 DB 사본으로 검색용 문장을 시험. `--db`, `--out`(필수). `fill`은 모델 호출. `compare`는 `--diagnostics`, `--question-ids`도 필요하고 `--tuning`의 기본 파일은 저장소에 없음 |
 
 ## 종료 코드
 
@@ -128,5 +132,5 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `audit` | 누락 없음, 또는 모델 꺼짐 | 누락이 있거나 예산으로 건너뜀 | | |
 | `promote`, `eval --regen` | 성공 | | 모델 꺼짐 | |
 
-- `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝난다. `brain`은 파이썬 오류로 끝난다.
+- `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝난다. `brain`과 `brain-rec semantic-tick`은 파이썬 오류로 끝난다.
 - 세션 훅은 실패해도 0으로 끝난다.

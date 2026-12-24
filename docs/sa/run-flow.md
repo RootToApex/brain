@@ -52,7 +52,7 @@ flowchart TD
 | 훅 | 하는 일 |
 | --- | --- |
 | `SessionStart` | 작업자 상태, '항상 읽기' 결정, 전역 결정을 세션에 넣음 |
-| `UserPromptSubmit` | 질문과 관련된 결정·지식을 최대 3개 넣음. 짧은 승인 표현이면 직전 제안과 답을 보존 |
+| `UserPromptSubmit` | 질문과 관련된 결정·지식을 최대 5개(`record.inject_max`, 예시 설정은 3개) 넣음. 짧은 승인 표현이면 직전 제안과 답을 보존 |
 | `PostToolUse`(`AskUserQuestion`) | 선택지 질문과 고른 답을 보존 |
 | `ConfigChange` | 설정이 바뀐 시각과 세션을 기록 |
 | `SessionEnd` | 작업자를 깨움 |

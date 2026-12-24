@@ -51,6 +51,7 @@
 | `start_inject_chars` | 세션 시작에 넣을 최대 글자 수 |
 | `approval_signals`, `approval_max_chars` | 승인 표현 파일과 최대 길이 |
 | `vectors`, `vector_dir` | 기록 벡터 사용과 위치 |
+| `projection_vector_dir` | `inject_candidate`가 `W`일 때 쓰는 별도 벡터 위치. `vector_dir`과 달라야 하며 기본값은 없다 |
 | `semantic_tick`, `semantic_dir`, `conv_days`, `conv_embed` | 대화 색인 증분과 범위 |
 | `search_text` | 기록을 풀어 쓴 검색용 문장 생성 |
 | `notion`, `notion_model`, `notion_batch`, `notion_skip_axes` | 노션 대상과 전송 |
@@ -72,6 +73,7 @@
 | --- | --- |
 | `BRAIN_REC_CONFIG` | `record` 설정을 덮어쓸 JSON 파일 |
 | `BRAIN_HOOK_FAIL_FILE` | 훅 실패 기록 위치 |
+| `BRAIN_ROOT` | 세션 훅이 쓸 저장소 위치. 없으면 훅 파일의 위치로 정한다 |
 | `CLAUDE_CODE_SESSION_ID` | `rec`가 인용을 찾을 세션. Claude Code가 넣는다 |
 | `SETTINGS`, `BACKUP_DIR` | `ops/register-hooks.sh`가 고칠 설정 파일과 백업 위치 |
 
