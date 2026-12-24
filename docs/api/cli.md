@@ -1,6 +1,6 @@
 # 명령줄
 
-명령과 인자, 바꾸는 것, 종료 코드를 다룬다. 모든 명령에 `--help`가 있다.
+명령과 인자, 바꾸는 것, 종료 코드를 다룹니다. 모든 명령에 `--help`가 있습니다.
 
 ## bin/brain
 
@@ -21,11 +21,11 @@
 | `audit` | `--transcript`나 `--latest` 중 하나(필수), `--since`, `--max-items 40` | 누락 보고서를 씀. 모델 호출 |
 | `notify` | `--ack` | 새 정리 보고서 알림. `--ack`는 확인 표시 |
 
-`--include-closed`는 문서 검색에서만 쓴다. `--source conv`와 함께 쓰면 오류다.
+`--include-closed`는 문서 검색에서만 씁니다. `--source conv`와 함께 쓰면 오류입니다.
 
 ## bin/rec — 기록
 
-`bin/rec <종류> --title … --content … --evidence …` 꼴이다. 종류는 `결정`·`할일`·`지식`·`번복`·`철회`·`미결`이다.
+`bin/rec <종류> --title … --content … --evidence …` 꼴입니다. 종류는 `결정`·`할일`·`지식`·`번복`·`철회`·`미결`입니다.
 
 | 인자 | 쓰임 |
 | --- | --- |
@@ -52,7 +52,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 
 ## bin/recall — 찾기
 
-`bin/recall <축> [낱말…]`. 등록하지 않은 축은 거부한다.
+`bin/recall <축> [낱말…]`. 등록하지 않은 축은 거부합니다.
 
 | 인자 | 쓰임 |
 | --- | --- |
@@ -61,7 +61,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `--all`, `--limit 40` | 표시 범위 |
 | `--note` | 지식(초안·검증됨)도 함께 보기 |
 
-조회했다는 사실만 `lookups`에 남긴다.
+조회했다는 사실만 `lookups`에 남깁니다.
 
 ## bin/brain-rec — 관리
 
@@ -69,7 +69,7 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 
 | 명령 | 하는 일 |
 | --- | --- |
-| `status` | 작업자, 대기열, 확인할 일. 날짜가 된 할 일을 연다 |
+| `status` | 작업자, 대기열, 확인할 일. 날짜가 된 할 일을 엽니다 |
 | `show <ID>` | 기록 하나를 근거까지 |
 | `history <낱말이나 결정 ID>` | 결정이 바뀐 순서와 이유 |
 | `context <ID>` | 근거가 된 대화의 앞뒤. `--n 6`, `--more` |
@@ -132,5 +132,5 @@ bin/rec 결정 --title "배포는 저녁에 한다" --content "시험 통과 뒤
 | `audit` | 누락 없음, 또는 모델 꺼짐 | 누락이 있거나 예산으로 건너뜀 | | |
 | `promote`, `eval --regen` | 성공 | | 모델 꺼짐 | |
 
-- `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝난다. `brain`과 `brain-rec semantic-tick`은 파이썬 오류로 끝난다.
-- 세션 훅은 실패해도 0으로 끝난다.
+- `brain-rec`·`rec`·`recall`은 `config.json`을 읽을 수 없으면 `설정 오류`를 내고 1로 끝납니다. `brain`과 `brain-rec semantic-tick`은 파이썬 오류로 끝납니다.
+- 세션 훅은 실패해도 0으로 끝납니다.
