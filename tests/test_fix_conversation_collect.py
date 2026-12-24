@@ -9,7 +9,7 @@ from array import array
 from contextlib import redirect_stdout
 from unittest import mock
 
-from brain import conv
+from brain import HOME_PROJECT, conv
 from brain.record import collect, hooks, rows, semantic, status, usage, worker
 from brain.record.__main__ import cmd_reclassify
 from brain.record.db import connect, meta_get, meta_set
@@ -234,7 +234,7 @@ class ExcludedProject(Base):
 class RetroBoundary(Base):
     def test_segment_across_start_time_keeps_its_live_message_waiting(self):
         since = "2026-10-12T00:00:00Z"
-        proj = "-Users-dev-Developer--archive-testDemo"
+        proj = HOME_PROJECT + "-Developer--archive-testDemo"
         write_tr(self.tmp, "a.jsonl", [line("before", "user", "기준 직전", ts="2026-10-11T23:59:00Z", sid="A"),
                                        line("after", "user", "기준 직후 결정", ts="2026-10-12T00:01:00Z", sid="A")], proj=proj)
         write_tr(self.tmp, "b.jsonl", [line("old1", "user", "옛말", ts="2026-10-10T00:00:00Z", sid="B"),

@@ -17,7 +17,7 @@ import time
 import unicodedata
 from contextlib import contextmanager
 
-from . import DATA, ROOT, expand, load_config, short
+from . import DATA, HOME, HOME_PROJECT, ROOT, expand, load_config, project_dir_name, short
 from .dupes import find_groups, load_memory_docs
 from .llm import LLM_DISABLED, extract_json
 from .record.check import mask_secrets
@@ -163,7 +163,7 @@ def build_dupe_proposals(docs, cfg):
 
 # ───────────────────────── 4. 깨진 참조 ─────────────────────────
 _TAIL = re.compile(r"[^\s`'\"<>()\[\]{}|,;*?$\\]+")
-_PATH = re.compile(r"(?<![\w/.])(?:~|/Users/dev)/" + _TAIL.pattern)
+_PATH = re.compile(r"(?<![\w/.])(?:~|" + re.escape(HOME) + ")/" + _TAIL.pattern)
 
 
 def _real(p, home=None):
@@ -284,10 +284,6 @@ def load_themes(cfg):
 
 
 # ───────────────────────── 2-1. 복사본 보관 스크립트 (기계로 끝남) ─────────────────────────
-def _enc(p):
-    return re.sub(r"[^A-Za-z0-9]", "-", p)
-
-
 def _workspace_missing(namespace):
     """세션 기록에서 네임스페이스에 해당하는 작업 경로 하나를 확인한 경우만 판정한다."""
     name = os.path.basename(namespace)
@@ -303,7 +299,7 @@ def _workspace_missing(namespace):
                     except ValueError:
                         continue
                     cwd = row.get("cwd") if isinstance(row, dict) else None
-                    if isinstance(cwd, str) and os.path.isabs(cwd) and _enc(cwd) == name:
+                    if isinstance(cwd, str) and os.path.isabs(cwd) and project_dir_name(cwd) == name:
                         paths.add(cwd)
                     if len(paths) > 1:
                         return False
@@ -482,7 +478,7 @@ def recent_session(dirs, days, base, now=None):
     """그 프로젝트 폴더들의 세션 기록(*.jsonl)이 최근 days 일 안에 있으면 True."""
     now = now or time.time()
     for d in dirs:
-        full = "-Users-dev" if d == "~" else "-Users-dev-" + d
+        full = HOME_PROJECT if d == "~" else HOME_PROJECT + "-" + d
         for f in glob.glob(os.path.join(expand(base), full, "*.jsonl")):
             try:
                 if now - os.stat(f).st_mtime <= days * 86400:

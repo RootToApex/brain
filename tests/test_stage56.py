@@ -755,10 +755,6 @@ class TLimit(unittest.TestCase):
         limit_hit({"terminal_reason": "completed"}, "hit your session limit")  # 정상 종료면 문구가 있어도 무시
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TConvLocalSearch(unittest.TestCase):
     """기본 혼합 검색 · 교차 재정렬(섞기·실패 시 원래 순서)."""
 
@@ -809,3 +805,7 @@ class TConvLocalSearch(unittest.TestCase):
     def test_deep_search_survives_no_model_no_server(self):
         rs = conv.deep_search("폴더 이름 뭐로 하기로 했지", 3, corpus=self.cp, cfg=self.cfg)
         self.assertEqual(rs[0]["uuid"], "u1")
+
+
+if __name__ == "__main__":
+    unittest.main()

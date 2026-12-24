@@ -1,9 +1,19 @@
 """세컨드 브레인 CLI (표준 라이브러리만)."""
 import json
 import os
+import re
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
+
+
+def project_dir_name(path):
+    """작업 폴더의 절대 경로 → ~/.claude/projects 아래 폴더 이름. 영문자·숫자가 아닌 글자는 '-' 가 된다."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+HOME = os.path.expanduser("~")
+HOME_PROJECT = project_dir_name(HOME)  # 홈에서 연 세션의 폴더 이름. 홈 아래 폴더는 이 뒤에 '-' 로 이어진다
 
 
 class ConfigError(ValueError):

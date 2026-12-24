@@ -10,6 +10,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from test_record import Base, fake_extract, line, mkdec, rp, write_tr  # noqa: E402
+from brain import HOME_PROJECT  # noqa: E402
 from brain.record import __main__ as m  # noqa: E402
 from brain.record import extract, hooks, local, rows, send  # noqa: E402
 
@@ -279,10 +280,10 @@ class TRetroSkipFolders(Base):
     def test_skip(self):
         from brain.record import usage
         since = "2026-10-12T00:00:00Z"
-        self.seg("-Users-dev-Developer--archive-testDemo", "2026-08-01T00:00:00Z")      # 이름에 -archive-
-        self.seg("-Users-dev-Developer-projects-testDemo", "2026-08-01T00:00:00Z")         # 축 매핑
-        self.seg("-Users-dev-Developer-docs", "2026-08-01T00:00:00Z")               # 소급이지만 활성 폴더
-        self.seg("-Users-dev-Developer--archive-testDemo", "2026-10-13T00:00:00Z")      # 라이브
+        self.seg(HOME_PROJECT + "-Developer--archive-testDemo", "2026-08-01T00:00:00Z")      # 이름에 -archive-
+        self.seg(HOME_PROJECT + "-Developer-projects-testDemo", "2026-08-01T00:00:00Z")         # 축 매핑
+        self.seg(HOME_PROJECT + "-Developer-docs", "2026-08-01T00:00:00Z")               # 소급이지만 활성 폴더
+        self.seg(HOME_PROJECT + "-Developer--archive-testDemo", "2026-10-13T00:00:00Z")      # 라이브
         self.assertEqual(usage.skip_retro_segments(self.con, self.c, since), 2)
         got = [(r[0], r[1]) for r in self.con.execute("SELECT status, reason FROM segments ORDER BY id")]
         self.assertEqual(got[0], ("성공", usage.SKIP_REASON))

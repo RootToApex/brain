@@ -5,7 +5,7 @@
   python3 -m brain.record recall <축> [작업어 ...] [--note] [--kind 할일] [--all]   # 로컬 원본: 결정 + 열린 할 일(+지식)
   python3 -m brain.record history DEC-12 | context DEC-12 [--n 6] [--more]
   python3 -m brain.record done TSK-3 --evidence .. | drop TSK-3 --reason .. | supersede DEC-1 --by DEC-9 --reason ..
-  python3 -m brain.record wait TSK-3 --open --evidence .. | retract DEC-12 --reason ..
+  python3 -m brain.record wait TSK-3 --date YYYY-MM-DD 또는 --until .. 또는 --open | retract DEC-12 --reason ..
   python3 -m brain.record reextract 1-22 --reason .. | fill-note-content
   python3 -m brain.record show DEC-12 | note-verify KNW-3 | set-axis DEC-12 <축> | import-notion [--overwrite]
   python3 -m brain.record confirm DEC-12 --quote "오너 원문" | confirm DEC-12 --decider 허브 --evidence .. | demote DEC-12[,DEC-13] --reason ..

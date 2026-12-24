@@ -7,7 +7,7 @@ import json
 import os
 import re
 
-from .. import ROOT, ConfigError, load_config, read_config
+from .. import HOME_PROJECT, ROOT, ConfigError, load_config, read_config
 
 DEFAULTS = {
     "llm_extract": False,                             # 전체 재독 추출·정기 모델 검토는 명시적으로 켤 때만
@@ -56,10 +56,10 @@ DEFAULTS = {
     },
     # 대화 작업 폴더 이름(~/.claude/projects/ 아래) → 축 힌트. 추출 프롬프트에 폴더 이름과 함께 넘긴다
     "folder_axes": {
-        "-Users-dev-Developer-projects-ACME": "ACME",
-        "-Users-dev-Developer-projects-brain": "tools",
-        "-Users-dev-Developer-notes": "notes",
-        "-Users-dev-Developer-projects-testDemo": "testDemo",
+        HOME_PROJECT + "-Developer-projects-ACME": "ACME",
+        HOME_PROJECT + "-Developer-projects-brain": "tools",
+        HOME_PROJECT + "-Developer-notes": "notes",
+        HOME_PROJECT + "-Developer-projects-testDemo": "testDemo",
     },
     "title_prefix": "",                                # 시험 때 "[시험] "
     "test_only_prefix": "",                            # 비어 있지 않으면 이 접두어로 시작하는 행만 갱신(시험용)

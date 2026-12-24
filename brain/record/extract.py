@@ -404,10 +404,10 @@ def session_label(c, seg):
 
 def extract_segment(con, c, seg, mode=None):
     """구간 하나 추출. 성공이면 (후보 수, meta), 실패면 예외(ClaudeError/ValueError) — 처리 지점은 그대로.
-    mode: slim(기본 — 오너 발화 중심 + 트러블슈팅 따로) / full(구간 전체, 모든 종류)."""
+    mode(생략하면 설정 extract_mode): full(기본 — 구간 전체, 모든 종류) / slim(오너 발화 중심 + 트러블슈팅 따로)."""
     if not c.get("llm_extract", False):
         raise ClaudeError("설정", "전체 추출 꺼짐(설정)")
-    mode = mode or c.get("extract_mode", "slim")
+    mode = mode or c.get("extract_mode", "full")
     hints_ax = "; ".join("%s = %s" % (k, v) for k, v in (c.get("axis_hints") or {}).items() if k in c["axes"]) or "-"
     axes = " / ".join(c["axes"] + ["미정"])
     model = c["extract_model"] if mode == "full" else c.get("slim_model", c["extract_model"])

@@ -17,7 +17,7 @@
  ],
  "rules_dir": "~/.claude/rules",
  "memory_glob": "~/.claude/projects/*/memory",
- "memory_exclude_dir_regex": "^-private-|^-Users-dev-playground",
+ "memory_exclude_dir_regex": "^-private-|^-(Users|home)-[^-]+-playground",
  "exclude_dirs": [
   "node_modules",
   ".git",
@@ -66,6 +66,6 @@
   "inject_deadline_sec": 1.0,
   "vector_dir": "~/.local/state/brain/record_vectors",
   "search_text": {"enabled": false},
-  "exclude_project_regex": "^-private-|brain-claude-cwd$|^-Users-dev-playground"
+  "exclude_project_regex": "^-private-|brain-claude-cwd$|^-(Users|home)-[^-]+-playground"
  }
 }

@@ -1,4 +1,4 @@
-"""index: 소스 수집 → data/index.json, data/chunks.jsonl, data/INDEX.md"""
+"""index: 소스 수집 → data/documents-<세대>/ 의 index.json·chunks.jsonl·INDEX.md. 다 만든 세대만 data/documents.json 이 가리킨다."""
 import glob
 import hashlib
 import json
@@ -13,7 +13,7 @@ from array import array
 from collections import defaultdict
 from contextlib import closing, contextmanager, nullcontext
 
-from . import DATA, expand, load_config, short
+from . import DATA, HOME_PROJECT, expand, load_config, short
 from .claude_app import DOC_NAME, export_doc_names
 from .text import (LEGACY_TERMS_FILE, TERMS_FILE, TERMS_VERSION, chunk_lines, chunk_terms, headings,
                    pack_term_numbers, parse_frontmatter, split_to_budget)
@@ -24,9 +24,9 @@ DAYTIME_DOCS_COMPLETE = 'daytime_docs_complete'
 
 def _mem_axis(dirname):
     s = dirname
-    if s.startswith("-Users-dev-"):
-        s = s[len("-Users-dev-"):]
-    elif s == "-Users-dev":
+    if s.startswith(HOME_PROJECT + "-"):
+        s = s[len(HOME_PROJECT) + 1:]
+    elif s == HOME_PROJECT:
         s = "~"
     return "memory:" + s
 

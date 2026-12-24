@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from brain import HOME_PROJECT, project_dir_name  # noqa: E402
 from brain import maintain as M  # noqa: E402
 from brain.text import trigrams  # noqa: E402
 
@@ -187,7 +188,7 @@ class T(unittest.TestCase):
         self.assertEqual(M.scope_of(["Developer-notes", "Developer-docs"]), ("전역", None))
         self.assertEqual(M.scope_of(["Developer-projects-testDemo", "Developer-notes"])[0], "전역")  # 여러 곳 → 전역
         with tempfile.TemporaryDirectory() as td:
-            d = os.path.join(td, "-Users-dev-Developer-webapp-web-app-project")
+            d = os.path.join(td, HOME_PROJECT + "-Developer-webapp-web-app-project")
             os.makedirs(d)
             f = os.path.join(d, "s.jsonl")
             with open(f, "w") as fh:
@@ -261,7 +262,7 @@ class T(unittest.TestCase):
                 def top(self, q, k=3):
                     return []
             # 세션 기록 생성
-            d = os.path.join(td, "-Users-dev-Developer-projects-testdemo")
+            d = os.path.join(td, HOME_PROJECT + "-Developer-projects-testdemo")
             os.makedirs(d)
             with open(os.path.join(d, "s.jsonl"), "w") as fh:
                 fh.write("{}")
@@ -657,14 +658,14 @@ class MaintainRegressions(unittest.TestCase):
         archive = {"name": "note", "keep": str(self.root / "keep.md"), "archive": []}
         for relative in paths:
             cwd = str(self.root / relative)
-            session = Path(".claude/projects") / M._enc(cwd)
+            session = Path(".claude/projects") / project_dir_name(cwd)
             if relative != "unknown":
                 self.write(session / "session.jsonl", json.dumps({"cwd": cwd}) + "\n")
             note = self.write(session / "memory/note.md", "복사본")
             archive["archive"].append({"path": str(note)})
         alias = self.root / "Developer/ambiguous/name"
         alias.mkdir(parents=True)
-        session = Path(".claude/projects") / M._enc(str(alias))
+        session = Path(".claude/projects") / project_dir_name(str(alias))
         self.write(session / "other.jsonl", json.dumps({"cwd": str(alias)}) + "\n")
         self.index()
         self.patch(M, "build_dupe_proposals", return_value=([archive], []))

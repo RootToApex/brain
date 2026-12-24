@@ -8,7 +8,7 @@ from . import load_config
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="brain", description="세컨드 브레인 CLI")
     sp = ap.add_subparsers(dest="cmd", required=True)
-    ix = sp.add_parser("index", help="문서 색인 (data/index.json, chunks.jsonl, INDEX.md)")
+    ix = sp.add_parser("index", help="문서 색인 (data/documents-<세대>/ 의 index.json, chunks.jsonl, INDEX.md)")
     ix.add_argument("--embed", action="store_true", help="임베딩도 증분 갱신(ollama bge-m3)")
     s = sp.add_parser("search", help="하이브리드(BM25+임베딩 RRF) 검색")
     s.add_argument("--mode", choices=["bm25", "vec", "hybrid"], default="hybrid")
